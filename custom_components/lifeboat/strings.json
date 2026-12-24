@@ -73,9 +73,7 @@
       }
     },
     "abort": {
-      "standby_reconfigure": "A standby is changed with Configure.",
-      "reauth_successful": "Re-authentication was successful.",
-      "reconfigure_successful": "Reconfiguration was successful."
+      "standby_reconfigure": "A standby is changed with Configure."
     }
   },
   "options": {

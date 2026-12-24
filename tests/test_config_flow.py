@@ -217,12 +217,12 @@ async def test_a_standby_cannot_be_reconfigured(hass: HomeAssistant, standby: Mo
     assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "standby_reconfigure")
 
 
-def test_every_step_error_and_abort_reason_has_a_string() -> None:
+def test_the_strings_are_exactly_the_steps_errors_and_abort_reasons() -> None:
     component = Path(config_flow.__file__).parent
     strings = json.loads((component / "strings.json").read_text())
     assert strings == json.loads((component / "translations" / "en.json").read_text())
 
-    # Read from the source, so that a new one cannot be forgotten.
+    # Read from the source, so that a new one cannot be forgotten. Home Assistant itself has the texts for a finished reauth or reconfigure.
     produced: dict[tuple[str, str], set[str]] = defaultdict(set)
     for top in ast.parse(Path(config_flow.__file__).read_text()).body:
         flows = {"StandbyOptionsFlow": ["options"], "_standby_errors": ["config", "options"]}.get(getattr(top, "name", ""), ["config"])
@@ -238,20 +238,16 @@ def test_every_step_error_and_abort_reason_has_a_string() -> None:
                         found["step"].add(step)
                     case ast.keyword(arg="reason", value=ast.Constant(value=str(reason))):
                         found["abort"].add(reason)
-                    case ast.Call(func=ast.Attribute(attr="async_update_reload_and_abort")):
-                        found["abort"].add("reconfigure_successful" if function.name == "async_step_reconfigure" else "reauth_successful")
                     case ast.Dict(values=values):
                         found["error"].update(value.value for value in values if function.name.startswith(("async_step", "_standby_errors")) and isinstance(value, ast.Constant))
                     case ast.Assign(targets=[ast.Subscript(value=ast.Name(id="errors"))], value=ast.Constant(value=str(error))):
                         found["error"].add(error)
                     case ast.Return(value=value) if function.name == "_async_check_standby":
-                        found["error"].update(part.value for part in ast.walk(value) if isinstance(part, ast.Constant) and isinstance(part.value, str) and part.value in {"invalid_auth", "cannot_connect", "protocol"})
+                        found["error"].update(part.value for part in ast.walk(value) if isinstance(part, ast.Constant) and isinstance(part.value, str))
             for flow in flows:
                 for section, keys in found.items():
                     produced[flow, section] |= keys
     produced["config", "error"] |= set(config_flow._ERROR_CODES.values())  # noqa: SLF001
 
-    assert produced["config", "step"] >= {"primary", "standby", "reconfigure", "reauth_confirm", "user"}
-    assert produced["config", "abort"] == {"standby_reconfigure", "reauth_successful", "reconfigure_successful"}
-    for (flow, section), keys in produced.items():
-        assert keys <= set(strings[flow].get(section, {})), (flow, section)
+    assert {section: set(texts) for section, texts in strings["config"].items()} == {section: produced["config", section] for section in ("step", "error", "abort")}
+    assert {section: set(texts) for section, texts in strings["options"].items()} == {section: produced["options", section] for section in ("step", "error")}
