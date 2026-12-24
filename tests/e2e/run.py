@@ -27,7 +27,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import aiohttp
@@ -336,7 +336,14 @@ class Notifications:
 
     async def _post(self, request: web.Request) -> web.Response:
         body = await request.json()
-        entry = {"time": time.monotonic(), "at": f"{datetime.now():%H:%M:%S}", "title": body.pop("title", None), "message": body.pop("message", None), "data": body}
+        entry = {
+            "time": time.monotonic(),
+            "at": f"{datetime.now():%H:%M:%S}",
+            "utc": datetime.now(UTC).isoformat(),
+            "title": body.pop("title", None),
+            "message": body.pop("message", None),
+            "data": body,
+        }
         self.received.append(entry)
         log(f"NOTIFICATION {entry['title']!r}: {entry['message']!r} {entry['data']}")
         return web.Response()
@@ -683,15 +690,36 @@ async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssis
         check(key not in await host.logs(service), f"the key is not in the log of {service}")
 
 
+async def clock_offset(host: Host) -> timedelta:
+    """How far the host's clock is ahead of this one."""
+    before = datetime.now(UTC)
+    there = datetime.fromtimestamp(float(await host.arun("date +%s.%N")), UTC)
+    return there - (before + (datetime.now(UTC) - before) / 2)
+
+
+def last_heartbeat(logs: str, before: datetime) -> datetime | None:
+    """When the standby received the last heartbeat before then, by its log."""
+    received = re.findall(r"(?m)^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\+00:00) .*Received .*'type': 'lifeboat/heartbeat'", ANSI.sub("", logs))
+    return next((at for stamp in reversed(received) if (at := datetime.fromisoformat(stamp)) < before), None)
+
+
 def complaints(logs: str) -> list[str]:
     """The log records in which Lifeboat warns, or in whose traceback it appears."""
     records = re.split(r"(?m)^(?=\d{4}-\d\d-\d\d )", ANSI.sub("", logs))
-    # Home Assistant adds, at debug level, the traceback of every action that fails as it should, such as the test alert with a missing notify action.
-    return [
-        record[:600]
-        for record in records
-        if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|custom_components/lifeboat", record) and not re.match(r".* DEBUG .*\[homeassistant\.components\.websocket_api\.", record)
-    ]
+    return [record[:600] for record in records if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|custom_components/lifeboat", record) and not _expected(record)]
+
+
+def _expected(record: str) -> bool:
+    """Whether this is the traceback Home Assistant adds, at debug level, to the one action the test makes fail. That of any other failed action is in such a record only, so nothing else is let through."""
+    return bool(re.match(r".* DEBUG .*\[homeassistant\.components\.websocket_api\.", record)) and f"test_alert_failed: {MISSING_ACTION}" in record
+
+
+# What complaints() has to find: an action that fails without the test having asked for it, as Home Assistant logs it.
+UNEXPECTED = """2026-01-01 00:00:00.000+00:00 DEBUG (MainThread) [homeassistant.components.websocket_api.http.connection] [1]
+Traceback (most recent call last):
+  File "/config/custom_components/lifeboat/keeper.py", line 1, in send_test_alert
+custom_components.lifeboat.link.StandbyError: test_alert_failed: notify.e2e: no answer in time
+"""
 
 
 # The alerts, as the user of the primary sees them.
@@ -740,7 +768,8 @@ async def alerts(args: argparse.Namespace, primary: HomeAssistant, standby: Home
         issues = (await primary.ws("repairs/list_issues"))["issues"]
         return next((found for found in issues if (found["domain"], found["issue_id"]) == ("lifeboat", "alert_not_ready")), None)
 
-    await set_notify_actions(standby, ["notify.e2e", MISSING_ACTION])
+    # The missing one first: a standby that gave up at the first failure would leave the phone without its message.
+    await set_notify_actions(standby, [MISSING_ACTION, "notify.e2e"])
     chosen = time.monotonic()
     await send_test_alert(primary, notifications, fails_with=MISSING_ACTION)
     if args.fast:
@@ -762,10 +791,9 @@ async def alerts(args: argparse.Namespace, primary: HomeAssistant, standby: Home
         check(await until(gone, 20, 1), "the issue goes away with the first report without the problem")
 
 
-async def pair_again_as_new(host: Host, primary: HomeAssistant, standby: HomeAssistant, notifications: Notifications, light_id: str) -> None:
+async def pair_again_as_new(host: Host, primary: HomeAssistant, standby: HomeAssistant, light_id: str) -> None:
     """A primary that has lost its records must find the standby's pairing on the real Matter servers, not make a second one."""
     log("--- Adding Lifeboat to the primary anew")
-    count = len(notifications.received)
     since = await host.now()
     (entry,) = await primary.ws("config_entries/get", domain="lifeboat")
     async with primary.session.delete(f"{primary.url}/api/config/config_entries/entry/{entry['entry_id']}", headers=primary._headers) as response:
@@ -780,7 +808,6 @@ async def pair_again_as_new(host: Host, primary: HomeAssistant, standby: HomeAss
     check("'type': 'lifeboat/find_matter'" in sent and "'type': 'lifeboat/adopt_matter'" not in sent, "the standby was asked for the light, not paired with it again")
     check(await fabrics(primary, light_id) == ["Home", "Lifeboat"], "the light has the one pairing of the standby", await fabrics(primary, light_id))
     check(await standby.state_is("binary_sensor.lifeboat_primary", "on", 60), "standby hears the primary again")
-    check(notifications.titles(count) == [], "and nothing was notified", notifications.titles(count))
 
 
 # The rig.
@@ -958,16 +985,26 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
 
     log("--- Killing the primary")
     count = len(notifications.received)
+    ahead = await clock_offset(host)
+    killed_at = datetime.now(UTC) + ahead
     await host.arun(f"docker kill {PREFIX}-ha-primary")
-    killed = time.monotonic()
 
     async def alerted(title: str, since: int):
         return title in notifications.titles(since)
 
     check(await until(lambda: alerted("Home is down", count), 300), "one 'down' alert arrives within 5 minutes", notifications.titles(count))
-    log(f"      after {time.monotonic() - killed:.0f} s")
-    due = down_after + timing.get("EVALUATE_INTERVAL", 15) + 10
-    check(time.monotonic() - killed <= due, f"and no later than {due} s after the kill, as without the test alert", f"{time.monotonic() - killed:.0f} s")
+    if received := notifications.received[count:]:
+        # By the host's clock, which the standby's log is written by.
+        alerted_at = datetime.fromisoformat(received[0]["utc"]) + ahead
+        heartbeat = last_heartbeat(await host.logs("ha-standby"), before=alerted_at)
+        require(heartbeat, "the standby's log has the heartbeats it received")
+        silence, since_kill = (alerted_at - heartbeat).total_seconds(), (alerted_at - killed_at).total_seconds()
+        log(f"      {silence:.1f} s after the last heartbeat, {since_kill:.1f} s after the kill")
+        # The standby looks every EVALUATE_INTERVAL and gives each probe 5 s. The margins are for those and for the two clocks.
+        earliest, latest = down_after - 2, down_after + timing.get("EVALUATE_INTERVAL", 15) + 7
+        check(earliest <= silence <= latest, f"it comes {earliest} to {latest} s after the last heartbeat, as without the test alert", f"{silence:.1f} s")
+        early = down_after - timing.get("HEARTBEAT_INTERVAL", 30) - 5
+        check(since_kill >= early, f"and not before {early} s after the kill", f"{since_kill:.1f} s")
     check(await standby.state_is("binary_sensor.lifeboat_primary", "off", 10), "standby shows the primary as down")
     await switch_light("on", watch_primary=False)
     await switch_light("off", watch_primary=False)
@@ -975,7 +1012,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     await switch_lock("lock", "locked", watch_primary=False)
     if page:
         since = re.search(r"since (\d\d:\d\d)", notifications.received[count]["message"] if len(notifications.received) > count else "")
-        outage = f"Home is down since {since[1] if since else '??'}. These controls still work without it."
+        outage = f"Home has been down since {since[1] if since else '??'}. These controls still work without it."
         await page.shows("ha-alert", outage, "the open page turns to the alert by itself, with the time of the notification")
         await page.shot("down")
         await page.check_widths()
@@ -993,8 +1030,12 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
 
     log("--- Starting the primary again")
     count = len(notifications.received)
+    restarted = time.monotonic()
     await host.arun(f"docker start {PREFIX}-ha-primary")
     check(await until(lambda: alerted("Home is back", count), 400), "a 'back' message arrives", notifications.titles(count))
+    took = time.monotonic() - restarted
+    check(took <= 90, "within 90 s of the start of the primary", f"after {took:.0f} s")
+    log(f"      after {took:.0f} s")
     check(await standby.state_is("binary_sensor.lifeboat_primary", "on", 10), "standby shows the primary as up")
     if page:
         await page.shows("hui-tile-card", "Connected", "the open page turns back to the tile by itself")
@@ -1019,7 +1060,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     await asyncio.sleep(down_after + 30)
     check(notifications.titles(count) == [], "a normal restart sends nothing", notifications.titles(count))
 
-    await pair_again_as_new(host, primary, standby, notifications, light_id)
+    await pair_again_as_new(host, primary, standby, light_id)
 
     log("--- Taking the label off the light")
     await primary.add_label(light_id, [])
@@ -1050,6 +1091,11 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         # The primary was killed and restarted, but none of that is an error of Lifeboat's.
         errors = complaints(await host.logs(service))
         check(errors == [], f"{instance.label}: Lifeboat logged no warnings or errors", errors[:3])
+    check(len(complaints(UNEXPECTED)) == 1, "which a failure nobody asked for would have broken")
+    # Every message of the whole run, so that one that came late, twice or out of turn is noticed wherever it came from.
+    outage = ["Home is down", "Home is back"]
+    expected = ["Lifeboat test alert"] * 3 + outage + (outage if key else [])
+    check(notifications.titles() == expected, f"the phone got {len(expected)} messages in all, and these", notifications.titles())
 
 
 # The page, in a browser.
