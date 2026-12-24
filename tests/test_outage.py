@@ -102,3 +102,79 @@ def test_restart_while_down_stays_quiet() -> None:
     assert detector.evaluate(9999, CLOSED) is None
     assert detector.down_since == 50
     assert detector.heartbeat(10000) is Event.CAME_BACK
+
+
+def test_restored_down_since_never_affects_timing() -> None:
+    # down_since comes from the wall clock, not the detector's monotonic one.
+    up = OutageDetector(1000, Status.UP, down_since=None)
+    assert up.evaluate(1599, CLOSED) is None
+    assert up.evaluate(1600, CLOSED) is Event.WENT_DOWN
+
+    stale = OutageDetector(1000, Status.UP, down_since=9_999_999)
+    assert stale.evaluate(1600, OPEN) is None
+    assert stale.evaluate(1899, OPEN) is None
+    assert stale.evaluate(1900, OPEN) is Event.LINK_BROKE
+
+    down = OutageDetector(1000, Status.DOWN, down_since=9_999_999)
+    assert down.down_since == 9_999_999
+    assert down.evaluate(1000, OPEN) is None
+    assert down.evaluate(1899, OPEN) is None
+    assert down.evaluate(1900, OPEN) is Event.LINK_BROKE
+    assert down.down_since is None
+
+
+def went_down() -> OutageDetector:
+    """A paired detector that declared the primary down at time 180."""
+    detector = paired()
+    detector.evaluate(180, CLOSED)
+    return detector
+
+
+def test_down_with_open_port_breaks_link_after_900s() -> None:
+    detector = went_down()
+    assert detector.evaluate(1000, OPEN) is None
+    assert detector.evaluate(1899, OPEN) is None
+    assert detector.status is Status.DOWN
+    assert detector.evaluate(1900, OPEN) is Event.LINK_BROKE
+    assert detector.status is Status.LINK_BROKEN
+    assert detector.down_since is None
+    assert detector.evaluate(1930, OPEN) is None
+    assert detector.heartbeat(1960) is Event.LINK_RESTORED
+
+
+def test_heartbeat_before_link_broke_is_came_back() -> None:
+    detector = went_down()
+    detector.evaluate(1000, OPEN)
+    detector.evaluate(1899, OPEN)
+    assert detector.heartbeat(1899) is Event.CAME_BACK
+
+
+def test_closed_port_restarts_the_count() -> None:
+    detector = went_down()
+    detector.evaluate(1000, OPEN)
+    detector.evaluate(1500, CLOSED)
+    assert detector.evaluate(1600, OPEN) is None
+    assert detector.evaluate(2499, OPEN) is None
+    assert detector.evaluate(2500, OPEN) is Event.LINK_BROKE
+
+
+def test_no_router_pauses_the_count() -> None:
+    detector = went_down()
+    # Without a router, a sighting cannot start the count.
+    detector.evaluate(900, Probe(primary_port_open=True, router_ok=False))
+    detector.evaluate(1000, OPEN)
+    assert detector.evaluate(1300, NO_ROUTER) is None
+    assert detector.evaluate(1400, NO_ROUTER) is None
+    # The 200 s without a router do not count, so 900 s of open port is reached at 2100.
+    assert detector.evaluate(1500, OPEN) is None
+    assert detector.evaluate(2099, OPEN) is None
+    assert detector.evaluate(2100, OPEN) is Event.LINK_BROKE
+
+
+def test_count_does_not_carry_into_the_next_outage() -> None:
+    detector = went_down()
+    detector.evaluate(1000, OPEN)
+    detector.heartbeat(1100)
+    assert detector.evaluate(1280, CLOSED) is Event.WENT_DOWN
+    assert detector.evaluate(2000, OPEN) is None
+    assert detector.status is Status.DOWN
