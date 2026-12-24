@@ -17,6 +17,7 @@ from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig,
 from .const import CONF_ADDRESS, CONF_AWAY_HINT, CONF_LABEL, CONF_NOTIFY_ACTIONS, CONF_ROLE, CONF_ROUTER_HOST, DEFAULT_LABEL, DOMAIN, PROTOCOL, ROLE_PRIMARY, ROLE_STANDBY
 from .link import Connection, InvalidAuth, StandbyError, StandbyUnavailable, async_hello
 from .plan import find_label
+from .watch import async_router_answers
 
 _TOKEN_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 _ERROR_CODES = {"unauthorized": "not_admin", "unknown_command": "lifeboat_missing", "not_standby": "lifeboat_missing"}
@@ -70,6 +71,15 @@ def _clean(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
     return data, errors
 
 
+async def _async_validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """The same after a look at the network. Before the standby is asked anything: it takes over what the hello says."""
+    data, errors = _clean(user_input)
+    # With a wrong one, the standby would never report an outage. That this server reaches it does not mean that the standby does, which says so itself later on.
+    if data[CONF_ROUTER_HOST] and not errors and not await async_router_answers(data[CONF_ROUTER_HOST]):
+        errors[CONF_ROUTER_HOST] = "router_unreachable"
+    return data, errors
+
+
 async def _async_check_standby(hass: HomeAssistant, data: Mapping[str, Any]) -> str | None:
     """Say hello once, and name what is wrong if it does not work."""
     try:
@@ -98,7 +108,7 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_primary(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            data, errors = _clean(user_input)
+            data, errors = await _async_validate(user_input)
             if not errors:
                 if error := await _async_check_standby(self.hass, data):
                     errors = {"base": error}
@@ -116,7 +126,7 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="standby_reconfigure")
         errors: dict[str, str] = {}
         if user_input is not None:
-            data, errors = _clean(user_input)
+            data, errors = await _async_validate(user_input)
             # Not created here: a mistyped name would become a label that no device has.
             if find_label(self.hass, data[CONF_LABEL]) is None:
                 errors[CONF_LABEL] = "label_not_found"

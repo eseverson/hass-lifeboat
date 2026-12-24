@@ -4,6 +4,7 @@ import ast
 import json
 from collections import defaultdict
 from pathlib import Path
+from unittest.mock import patch
 
 import probatio
 import pytest
@@ -103,6 +104,19 @@ async def test_the_options_refuse_an_action_that_is_not_notify(hass: HomeAssista
     assert standby.options["notify_actions"] == ["notify.phone"]
 
 
+@pytest.fixture(autouse=True)
+def routers():
+    """What answers on a router's DNS port, as this server sees it, and what has been asked."""
+    answering = {"router.test"}
+
+    async def tcp_open(host: str, port: int, timeout: float = 5) -> bool:
+        assert port == 53
+        return host in answering
+
+    with patch("custom_components.lifeboat.watch.tcp_open", tcp_open):
+        yield answering
+
+
 async def start_primary(hass: HomeAssistant):
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "primary"})
@@ -180,6 +194,34 @@ async def test_primary_urls_are_checked(hass: HomeAssistant, server: FakeStandby
     result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server, **{field: value}))
     assert result["errors"] == {field: "invalid_url"}
     assert server.connections == 0
+
+
+@pytest.mark.parametrize("value", ["ruoter.test", "http://router.test", "router.test:53"])
+async def test_setup_refuses_a_router_address_that_does_not_answer(hass: HomeAssistant, server: FakeStandby, pauses, value: str) -> None:
+    result = await start_primary(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server, router_host=value))
+    assert (result["type"], result["errors"]) == (FlowResultType.FORM, {"router_host": "router_unreachable"})
+    assert suggestions(result)["router_host"] == value
+    # The standby would take it over from the hello.
+    assert server.connections == 0
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server, router_host=" "))
+    assert (result["type"], result["data"]["router_host"]) == (FlowResultType.CREATE_ENTRY, "")
+    await hass.async_block_till_done()
+
+
+async def test_reconfigure_refuses_a_router_address_that_does_not_answer(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry, routers: set[str]) -> None:
+    lr.async_get(hass).async_create("critical")
+    before = dict(primary_entry.data)
+    result = await primary_entry.start_reconfigure_flow(hass)
+    data = {"url": server.url, "label": "critical", "address": "http://primary.test:8123", "router_host": "192.0.2.1"}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], data)
+    assert (result["type"], result["errors"]) == (FlowResultType.FORM, {"router_host": "router_unreachable"})
+    assert (server.connections, dict(primary_entry.data)) == (0, before)
+    routers.add("192.0.2.1")
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], data)
+    assert result["reason"] == "reconfigure_successful"
+    assert primary_entry.data["router_host"] == "192.0.2.1"
+    await hass.async_block_till_done()
 
 
 async def test_reauth_asks_only_for_the_token(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:

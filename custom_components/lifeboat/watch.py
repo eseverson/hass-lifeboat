@@ -56,6 +56,11 @@ async def tcp_open(host: str, port: int, timeout: float = 5) -> bool:
     return True
 
 
+async def async_router_answers(host: str) -> bool:
+    """Whether the router can be reached, judged by its DNS port."""
+    return await tcp_open(host, ROUTER_PORT)
+
+
 async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
     """Raise if a phone's push service cannot be reached: mobile_app only logs that, so the alert would be lost without a retry."""
     domain, _, service = action.partition(".")
@@ -209,7 +214,7 @@ class Watcher:
         await self._async_apply(self._detector.evaluate(monotonic(), self._probe))
 
     async def _async_router_ok(self, primary: Primary) -> bool:
-        return not primary.router_host or await tcp_open(primary.router_host, ROUTER_PORT)
+        return not primary.router_host or await async_router_answers(primary.router_host)
 
     async def _async_apply(self, event: Event | None) -> None:
         """Follow the detector: keep wall-clock times, alert, and save."""

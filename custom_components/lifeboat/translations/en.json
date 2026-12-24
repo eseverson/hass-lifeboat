@@ -3,6 +3,7 @@
     "error": {
       "invalid_notify_action": "Each notify action must have the form notify.name.",
       "invalid_url": "Enter a URL that starts with http:// or https://.",
+      "router_unreachable": "Nothing answers at this address on port 53 (DNS). Enter the router's IP address, or leave the field empty.",
       "label_not_found": "There is no label with this name. Create it and give it to the devices first, or enter the name of another one.",
       "cannot_connect": "Could not connect to the standby.",
       "invalid_auth": "The standby rejected the token.",
@@ -44,7 +45,7 @@
           "token": "A long-lived access token of an administrator on the standby.",
           "label": "Devices with this label are kept controllable from the standby.",
           "address": "The URL at which the standby reaches this server.",
-          "router_host": "Optional. The standby raises no outage alert while the router is unreachable too."
+          "router_host": "Optional, but without it the standby takes a loss of its own network for an outage of this server. With it, no outage is reported while the router does not answer either. An IP address is best, because a name may not resolve during an outage. It has to answer on port 53 (DNS)."
         }
       },
       "reconfigure": {
@@ -59,7 +60,7 @@
           "url": "The standby's Home Assistant, for example http://standby.local:8123.",
           "label": "Devices with this label are kept controllable from the standby. After a change, Lifeboat asks before it unpairs devices that only have the old label.",
           "address": "The URL at which the standby reaches this server.",
-          "router_host": "Optional. The standby raises no outage alert while the router is unreachable too."
+          "router_host": "Optional, but without it the standby takes a loss of its own network for an outage of this server. With it, no outage is reported while the router does not answer either. An IP address is best, because a name may not resolve during an outage. It has to answer on port 53 (DNS)."
         }
       },
       "reauth_confirm": {
