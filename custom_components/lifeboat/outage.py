@@ -54,6 +54,9 @@ class OutageDetector:
         # While down: when the primary's port was first seen open, and since when the router has hidden it.
         self._open_since: float | None = None
         self._blind_since: float | None = None
+        # Time without the router says nothing about the primary, so the link count restarts when it returns.
+        self._router_lost = False
+        self._router_back = started
 
     def heartbeat(self, now: float) -> Event | None:
         """Record a heartbeat from the primary."""
@@ -63,6 +66,7 @@ class OutageDetector:
         self._last_heartbeat = now
         self._deadline = now + DOWN_AFTER
         self._open_since = self._blind_since = None
+        self._router_lost = False
         if previous is Status.DOWN:
             return Event.CAME_BACK
         if previous is Status.LINK_BROKEN:
@@ -75,6 +79,11 @@ class OutageDetector:
 
     def evaluate(self, now: float, probe: Probe) -> Event | None:
         """Update the status once heartbeats are overdue."""
+        if not probe.router_ok:
+            self._router_lost = True
+        elif self._router_lost:
+            self._router_lost = False
+            self._router_back = now
         if self.status is Status.DOWN:
             return self._evaluate_down(now, probe)
         if self.status is Status.UNKNOWN or now < self._deadline:
@@ -88,7 +97,7 @@ class OutageDetector:
             return Event.WENT_DOWN
         if self.status is Status.LINK_BROKEN:
             return None
-        if now - self._last_heartbeat >= LINK_BROKEN_AFTER:
+        if now - max(self._last_heartbeat, self._router_back) >= LINK_BROKEN_AFTER:
             self.status = Status.LINK_BROKEN
             return Event.LINK_BROKE
         self.status = Status.WAITING

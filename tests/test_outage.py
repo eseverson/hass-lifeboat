@@ -106,10 +106,6 @@ def test_restart_while_down_stays_quiet() -> None:
 
 def test_restored_down_since_never_affects_timing() -> None:
     # down_since comes from the wall clock, not the detector's monotonic one.
-    up = OutageDetector(1000, Status.UP, down_since=None)
-    assert up.evaluate(1599, CLOSED) is None
-    assert up.evaluate(1600, CLOSED) is Event.WENT_DOWN
-
     stale = OutageDetector(1000, Status.UP, down_since=9_999_999)
     assert stale.evaluate(1600, OPEN) is None
     assert stale.evaluate(1899, OPEN) is None
@@ -121,6 +117,41 @@ def test_restored_down_since_never_affects_timing() -> None:
     assert down.evaluate(1899, OPEN) is None
     assert down.evaluate(1900, OPEN) is Event.LINK_BROKE
     assert down.down_since is None
+
+
+def test_restored_waiting_starts_over() -> None:
+    detector = OutageDetector(1000, Status.WAITING)
+    assert detector.evaluate(1599, CLOSED) is None
+    assert detector.status is Status.WAITING
+    assert detector.evaluate(1600, CLOSED) is Event.WENT_DOWN
+    assert detector.down_since == 1000
+
+
+def test_restored_link_broken_does_not_alert_again() -> None:
+    detector = OutageDetector(1000, Status.LINK_BROKEN)
+    assert detector.evaluate(9999, OPEN) is None
+    assert detector.status is Status.LINK_BROKEN
+    assert detector.heartbeat(10000) is Event.LINK_RESTORED
+
+
+def test_router_returning_restarts_the_link_count() -> None:
+    detector = paired()
+    # The standby's own network was gone for longer than the link limit.
+    for now in (30, 500, 1000):
+        assert detector.evaluate(now, NO_ROUTER) is None
+    assert detector.evaluate(1015, OPEN) is None
+    assert detector.status is Status.WAITING
+    assert detector.evaluate(1914, OPEN) is None
+    assert detector.evaluate(1915, OPEN) is Event.LINK_BROKE
+
+
+def test_heartbeat_after_router_return_sets_the_link_count() -> None:
+    detector = paired()
+    detector.evaluate(30, NO_ROUTER)
+    detector.evaluate(45, OPEN)
+    detector.heartbeat(100)
+    assert detector.evaluate(999, OPEN) is None
+    assert detector.evaluate(1000, OPEN) is Event.LINK_BROKE
 
 
 def went_down() -> OutageDetector:
