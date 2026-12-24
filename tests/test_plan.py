@@ -373,3 +373,13 @@ def test_labeled_device_with_mixed_platforms_is_one_target(home: Home) -> None:
     home.entity("fan.mqtt", "mqtt", device)
 
     assert home.targets() == [Target(device, Kind.MATTER, ("switch.matter",), None)]
+
+
+@pytest.mark.parametrize("platform", ["matter", "tplink"])
+async def test_labeled_helper_is_never_substituted(hass: HomeAssistant, home: Home, platform: str) -> None:
+    await async_get_integration(hass, "template")
+    device = home.device(platform, "plug")
+    home.entity("switch.plug", platform, device)
+    home.entity("switch.helper", "template", device, labeled=True)
+
+    assert home.targets() == [Target("switch.helper", Kind.UNSUPPORTED, ("switch.helper",), HELPER)]

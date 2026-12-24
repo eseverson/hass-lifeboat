@@ -194,12 +194,16 @@ def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEnt
     """The target for a device, plus one for each directly labeled entity that it cannot cover."""
     if not selected:
         return [Target(device_id, Kind.UNSUPPORTED, (), REASON_NO_ENTITIES)]
+    # A labeled helper is never swapped for another entity, which need not do what it does: the reason says what to label instead.
+    helpers = [entry for entry in selected if entry.entity_id in direct and _is_helper(hass, entry.platform)]
+    targets = [_unsupported(hass, entry.entity_id, [entry]) for entry in helpers]
+    if not (selected := [entry for entry in selected if entry not in helpers]):
+        return targets
     real = [entry for entry in selected if not _is_helper(hass, entry.platform)]
     if (kind := _best_kind(real) or _best_kind(paired)) is None:
-        return [_unsupported(hass, device_id, real or selected)]
+        return [*targets, _unsupported(hass, device_id, real or selected)]
 
     provided = {entry.entity_id: entry for entry in selected if entry.platform == kind}
-    targets: list[Target] = []
     for entry in selected:
         if entry.platform == kind or entry.entity_id not in direct:
             continue
