@@ -193,8 +193,8 @@ true""",
         self.run(f"mkdir -m 700 {WORK}", shielded=True)
 
     async def compose_up(self) -> None:
-        # Interrupting this script does not stop the command on the host, so it leaves its process group for clean() to kill. The order matters: clean() writes `stop` and then reads the group, so a start that it misses sees `stop`.
-        await self.arun(f"cd {WORK} && setsid -w sh -c 'echo $$ > up.pid && [ ! -e stop ] && exec docker compose up -d'", timeout=1800)
+        # Interrupting this script does not stop the command on the host, so it leaves its process group for clean() to kill, and removes it when done, since the number can then be given to something else. The order matters: clean() writes `stop` and then reads the group, so a start that it misses sees `stop`.
+        await self.arun(f"cd {WORK} && setsid -w sh -c 'echo $$ > up.pid && [ ! -e stop ] && docker compose up -d; status=$?; rm -f up.pid; exit $status'", timeout=1800)
 
     def clean(self) -> list[str]:
         """Remove everything a run creates, and return what is still there. A second Ctrl-C does not reach these commands."""
@@ -742,6 +742,8 @@ class Page:
         if asked:
             await self.page.screenshot(path=self.directory / "page-confirm-unlock.png")
             await self.answer("Cancel")
+            # Had Cancel unlocked, the next tap would not ask and there would be no OK to tap.
+            check(devices.commands[sent:] == [], "canceling sends nothing", devices.commands[sent:])
             await self.tap(LOCK["name"])
             await self.answer("OK")
         check(await standby.state_is(LOCK["entity_id"], "unlocked", 15), "confirming unlocks")
