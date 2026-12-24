@@ -2,12 +2,15 @@
 
 import asyncio
 import logging
+from datetime import timedelta
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
-from pytest_homeassistant.common import MockConfigEntry, async_mock_service
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
 from custom_components.lifeboat.watch import tcp_open
 
@@ -347,3 +350,54 @@ async def test_tcp_open(socket_enabled: None) -> None:
     server.close()
     await server.wait_closed()
     assert not await tcp_open("127.0.0.1", port)
+
+
+async def test_tcp_open_with_a_malformed_hostname() -> None:
+    # What asyncio raises for a name like "primary..test"; the harness blocks DNS, so it cannot be provoked here.
+    with patch("asyncio.open_connection", side_effect=UnicodeError("label empty or too long")):
+        assert not await tcp_open("primary..test", 8123)
+
+
+async def test_the_router_is_probed_on_its_dns_port(hass: HomeAssistant, paired, world: World, phone) -> None:
+    await world.advance(hass, 15)
+    assert ("router.test", 53) in world.probed
+
+
+async def test_a_hanging_action_is_given_up_and_retried(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, caplog: pytest.LogCaptureFixture) -> None:
+    attempts: list[ServiceCall] = []
+    cancelled: list[bool] = []
+
+    async def hanging(call: ServiceCall) -> None:
+        attempts.append(call)
+        if len(attempts) == 1:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+    hass.services.async_register("notify", "phone", hanging)
+    world.open_hosts.discard("primary.test")
+    world.mono += 180
+    world.wall += 180
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=16))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert len(attempts) == 1
+    # Past the 60 s limit on the call, then past the retry pause.
+    await world.advance(hass, 60)
+    assert cancelled == [True]
+    await world.advance(hass, 60)
+    assert len(attempts) == 2
+    await world.advance(hass, 60)
+    assert len(attempts) == 2
+    assert any("notify.phone" in record.getMessage() and "TimeoutError" in record.getMessage() for record in caplog.records)
+
+
+async def test_a_push_url_without_a_hostname_is_not_probed(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World) -> None:
+    MockConfigEntry(domain="mobile_app", data={"device_name": "Pixel 9", "webhook_id": "abc", "app_data": {"push_url": "not a url"}}).add_to_hass(hass)
+    calls = async_mock_service(hass, "notify", "mobile_app_pixel_9")
+    notify_through(hass, standby, "notify.mobile_app_pixel_9")
+    await go_down(hass, world)
+    assert titles(calls) == ["noir is down"]
+    assert {host for host, _ in world.probed} == {"primary.test", "router.test"}

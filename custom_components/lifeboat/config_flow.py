@@ -1,5 +1,6 @@
 """Set up Lifeboat: pick a role, then configure it."""
 
+import re
 from typing import Any
 
 import probatio as vol
@@ -21,6 +22,13 @@ def _standby_schema(hass: HomeAssistant) -> vol.Schema:
     )
 
 
+def _standby_errors(user_input: dict[str, Any]) -> dict[str, str]:
+    # The selector takes typed values, and anything else would fail only when an alert is due.
+    if all(re.fullmatch(r"notify\.[a-z0-9_]+", action) for action in user_input[CONF_NOTIFY_ACTIONS]):
+        return {}
+    return {CONF_NOTIFY_ACTIONS: "invalid_notify_action"}
+
+
 class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
     """Add Lifeboat to this instance."""
 
@@ -30,9 +38,11 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_menu(step_id="user", menu_options=[ROLE_STANDBY])
 
     async def async_step_standby(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        if user_input is not None:
+        errors: dict[str, str] = {}
+        if user_input is not None and not (errors := _standby_errors(user_input)):
             return self.async_create_entry(title="Lifeboat standby", data={CONF_ROLE: ROLE_STANDBY}, options=user_input)
-        return self.async_show_form(step_id="standby", data_schema=_standby_schema(self.hass))
+        schema = self.add_suggested_values_to_schema(_standby_schema(self.hass), user_input or {})
+        return self.async_show_form(step_id="standby", data_schema=schema, errors=errors)
 
     @staticmethod
     @callback
@@ -45,6 +55,8 @@ class StandbyOptionsFlow(OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         # No reload afterwards: the options are read when an alert is sent, and a reload would restart the startup grace.
-        if user_input is not None:
+        errors: dict[str, str] = {}
+        if user_input is not None and not (errors := _standby_errors(user_input)):
             return self.async_create_entry(data=user_input)
-        return self.async_show_form(step_id="init", data_schema=self.add_suggested_values_to_schema(_standby_schema(self.hass), self.config_entry.options))
+        schema = self.add_suggested_values_to_schema(_standby_schema(self.hass), user_input or self.config_entry.options)
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

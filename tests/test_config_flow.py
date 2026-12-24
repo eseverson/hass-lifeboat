@@ -1,5 +1,6 @@
 """Tests for the config and options flows."""
 
+import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
@@ -70,3 +71,22 @@ async def test_the_issue_is_raised_at_setup_and_removed_with_the_entry(hass: Hom
     assert not issue.is_fixable
     await hass.config_entries.async_remove(entry.entry_id)
     assert no_actions_issue(hass) is None
+
+
+@pytest.mark.parametrize("action", ["phone", "mobile_app.phone", "notify.", "notify.my phone"])
+async def test_a_typed_action_must_be_a_notify_action(hass: HomeAssistant, action: str) -> None:
+    result = await start_standby(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"notify_actions": ["notify.phone", action]})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"notify_actions": "invalid_notify_action"}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"notify_actions": ["notify.phone"]})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+
+
+async def test_the_options_refuse_an_action_that_is_not_notify(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    result = await hass.config_entries.options.async_init(standby.entry_id)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"notify_actions": ["phone"]})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"notify_actions": "invalid_notify_action"}
+    assert standby.options["notify_actions"] == ["notify.phone"]

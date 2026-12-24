@@ -19,7 +19,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
-from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DASHBOARD_PATH, DOMAIN, EVALUATE_INTERVAL, NOTIFY_RETRY, ROUTER_PORT
+from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DASHBOARD_PATH, DOMAIN, EVALUATE_INTERVAL, NOTIFY_RETRY, NOTIFY_TIMEOUT, ROUTER_PORT
 from .outage import Event, OutageDetector, Probe, Status
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,7 +47,8 @@ async def tcp_open(host: str, port: int, timeout: float = 5) -> bool:
     try:
         async with asyncio.timeout(timeout):
             _, writer = await asyncio.open_connection(host, port)
-    except OSError:  # Includes TimeoutError.
+    # OSError includes TimeoutError; UnicodeError is a hostname that cannot be encoded.
+    except (OSError, UnicodeError):
         return False
     writer.close()
     with suppress(OSError):
@@ -66,8 +67,7 @@ async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
         # A phone connected by local push gets the alert over the LAN, with or without the internet.
         if entry.data.get("webhook_id") in hass.data.get("mobile_app", {}).get("push_channel", {}):
             return
-        if url := entry.data.get("app_data", {}).get("push_url"):
-            parts = urlsplit(url)
+        if (parts := urlsplit(entry.data.get("app_data", {}).get("push_url") or "")).hostname:
             # The URL can carry a secret, so it stays out of the message.
             if not await tcp_open(parts.hostname, parts.port or 443):
                 raise HomeAssistantError("The push service cannot be reached")
@@ -216,12 +216,13 @@ class Watcher:
         # An action removed from the options while its alert was still pending is given up on.
         while action in self.entry.options.get(CONF_NOTIFY_ACTIONS, []):
             try:
-                await _async_check_push_service(self.hass, action)
-                await self.hass.services.async_call(domain, service, pending["payload"], blocking=True)
+                async with asyncio.timeout(NOTIFY_TIMEOUT):
+                    await _async_check_push_service(self.hass, action)
+                    await self.hass.services.async_call(domain, service, pending["payload"], blocking=True)
                 break
             # A notify action can fail in any way its integration likes, and the alert must still get out.
             except Exception as err:  # noqa: BLE001
-                _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, err)
+                _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, str(err) or type(err).__name__)
                 level = logging.DEBUG
             await asyncio.sleep(NOTIFY_RETRY)
         # A newer alert may have replaced this one while the call was finishing.

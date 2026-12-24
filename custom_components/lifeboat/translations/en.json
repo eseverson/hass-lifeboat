@@ -1,5 +1,8 @@
 {
   "config": {
+    "error": {
+      "invalid_notify_action": "Each notify action must have the form notify.name."
+    },
     "step": {
       "user": {
         "title": "Set up Lifeboat",
@@ -22,6 +25,9 @@
     }
   },
   "options": {
+    "error": {
+      "invalid_notify_action": "Each notify action must have the form notify.name."
+    },
     "step": {
       "init": {
         "title": "Standby",

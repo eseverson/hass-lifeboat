@@ -5,7 +5,6 @@ from typing import Final
 DOMAIN: Final = "lifeboat"
 DEFAULT_LABEL: Final = "critical"
 DASHBOARD_PATH: Final = "/lifeboat"
-FABRIC_LABEL: Final = "Lifeboat"
 
 # Both instances speak this; they may be months apart, so it only changes on an incompatible change.
 PROTOCOL: Final = 1
@@ -27,6 +26,8 @@ CONF_AWAY_HINT: Final = "away_hint"
 # In seconds.
 EVALUATE_INTERVAL: Final = 15
 NOTIFY_RETRY: Final = 60
+# A call that hangs would otherwise block its retries for good.
+NOTIFY_TIMEOUT: Final = 60
 
 # The router is checked on its DNS port.
 ROUTER_PORT: Final = 53
