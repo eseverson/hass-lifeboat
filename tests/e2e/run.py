@@ -140,6 +140,7 @@ RELAY = {"entity_id": "switch.garage_relay", "name": "Garage relay", "area": "Ga
 SERIAL = {"entity_id": "switch.cellar_serial", "name": "Cellar serial", "area": "Cellar"}
 # By name, how the coverage sensor on the primary has to say each was tested.
 EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored", RELAY["name"]: "live"}
+NO_ANSWER = "The standby got no answer from the device"
 REFUSED = {SERIAL["name"]: "Serial adapter: a second connection could take it away from this server"}
 
 MQTT_DEVICES = {
@@ -216,12 +217,13 @@ class Host:
         return self.run("sh -s", data=script.encode(), **kwargs)
 
     def leftovers(self) -> list[str]:
-        """The containers, volumes and directory of a run that exist on the host."""
+        """The containers, volumes, networks and directory of a run that exist on the host."""
         # Fails, and does not find nothing, if Docker cannot be asked.
         return self.script(
             f"""containers=$(docker ps -a --format '{{{{.Names}}}}') || exit 1
 volumes=$(docker volume ls -q) || exit 1
-printf '%s\\n' "$containers" "$volumes" | grep '^{PREFIX}'
+networks=$(docker network ls --format '{{{{.Name}}}}') || exit 1
+printf '%s\\n' "$containers" "$volumes" "$networks" | grep '^{PREFIX}'
 ls -d {WORK} 2>/dev/null
 true""",
             shielded=True,
@@ -261,6 +263,7 @@ if [ -f {WORK}/compose.yml ]; then (cd {WORK} && docker compose down -v -t 20 --
 # In case the compose file never arrived or compose failed.
 docker ps -aq --filter name=^{PREFIX} | xargs -r docker rm -f -v
 docker volume ls -q --filter name=^{PREFIX} | xargs -r docker volume rm
+docker network ls -q --filter name=^{PREFIX} | xargs -r docker network rm
 sudo rm -rf {WORK}""",
             ok=False,
             shielded=True,
@@ -521,7 +524,8 @@ async def coverage(primary: HomeAssistant, devices: list[dict], limit: float, wh
 
     async def probe():
         nonlocal last
-        last = await primary.state("sensor.lifeboat_coverage")
+        if (last := await primary.state("sensor.lifeboat_coverage")) is None:
+            return False
         attributes = last["attributes"]
         found = {device["name"]: device["evidence"] for device in attributes["devices"] if device["covered"]}
         others = {device["name"]: device["reason"] for device in attributes["devices"] if not device["covered"]}
@@ -536,12 +540,13 @@ async def lose_the_light(host: Host, primary: HomeAssistant, standby: HomeAssist
     entry: dict = {}
 
     async def light_entry():
-        state = await primary.state("sensor.lifeboat_coverage")
+        if (state := await primary.state("sensor.lifeboat_coverage")) is None:
+            return None
         entry.update(next(device for device in state["attributes"]["devices"] if device["name"] == LIGHT["name"]), count=state["state"], total=state["attributes"]["total"])
         return entry
 
     async def lost():
-        return not (await light_entry())["covered"]
+        return (found := await light_entry()) is not None and not found["covered"]
 
     async def reported():
         return f"coverage_lost_{light_id}" in [issue["issue_id"] for issue in (await primary.ws("repairs/list_issues"))["issues"]]
@@ -555,9 +560,12 @@ async def lose_the_light(host: Host, primary: HomeAssistant, standby: HomeAssist
         here = await standby.state(LIGHT["entity_id"])
         require(found, "the sensor drops the light that no longer answers", entry)
         log(f"      after {time.monotonic() - paused:.0f} s: {entry['reason']!r}; the standby's own light entity reads {here['state']!r}")
+        # Any other reason could come from what the standby remembers, with the read itself still answered from a cache.
+        require(entry["reason"] == NO_ANSWER, "because the standby's read got no answer", entry["reason"])
+        check(here["state"] != "unavailable", "while the standby's light entity does not yet show anything wrong", here["state"])
         check((entry["count"], entry["total"], entry["evidence"]) == ("2", 3, "live"), "coverage reads 2 of 3, from a live test", entry)
         sent = ANSI.sub("", await host.logs("ha-standby", since))
-        check(re.search(r'Sending .*"ok":false,"evidence":"live"', sent), "the standby's own test of the light failed")
+        check(re.search(rf'Sending .*"ok":false,"evidence":"live","reason":"{NO_ANSWER}"', sent), "the standby's own test of the light failed for that reason")
         check(await until(reported, 240, 5), "and the loss is reported as a repair issue")
     finally:
         await host.arun(f"docker unpause {PREFIX}-light")

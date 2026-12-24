@@ -10,7 +10,6 @@ x-home-assistant: &home-assistant
 # Compiled from its YAML and then run as a program on this host; only with --esphome.
 x-esphome: &esphome
   image: ghcr.io/esphome/esphome:2026.12.2
-  network_mode: host
   profiles: [esphome]
   entrypoint: ["sh", "-c", "esphome compile device.yaml && exec .esphome/build/*/.pioenvs/*/program"]
   working_dir: /config
@@ -68,6 +67,9 @@ services:
     container_name: lifeboat-e2e-esphome-switch
     volumes:
       - ./esphome/switch:/config
+    # The host platform listens on every address it has, so it gets a network of its own, and only loopback reaches it.
+    ports:
+      - 127.0.0.1:6053:6053
 
   # Has a serial proxy, which only one connection can use.
   esphome-serial:
@@ -75,6 +77,8 @@ services:
     container_name: lifeboat-e2e-esphome-serial
     volumes:
       - ./esphome/serial:/config
+    ports:
+      - 127.0.0.1:6054:6054
 
 volumes:
   matter-primary:
