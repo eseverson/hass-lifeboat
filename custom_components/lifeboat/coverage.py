@@ -159,16 +159,20 @@ class Coverage:
             self._names = _valid(_NAMES, data.get("names")) or {}
         self.entry.async_on_unload(self.keeper.async_listen(self._async_keeper_changed))
 
-    async def stop(self) -> None:
-        """End everything. The results stay valid for as long as they are."""
-        if self._stopped:
-            return
+    @callback
+    def halt(self) -> None:
+        """Start nothing any more, and cancel a running test."""
         self._stopped = True
         for cancel in (self._cancel_expiry, *self._losses.values(), *(plan.cancel for plan in self._plans.values())):
             if cancel is not None:
                 cancel()
-        if self._task is not None and not self._task.done():
+        if self._task is not None:
             self._task.cancel()
+
+    async def stop(self) -> None:
+        """Wait until everything has ended, and save. The results stay valid for as long as they are."""
+        self.halt()
+        if self._task is not None:
             await asyncio.wait([self._task])
         for issue_id in self._issues:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)

@@ -173,6 +173,20 @@ async def test_removing_the_entry_clears_the_issues(hass: HomeAssistant, primary
     assert issue(hass, "standby_unreachable") is None
 
 
+async def test_no_heartbeat_follows_the_goodbye(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/goodbye"] = None
+    await until(lambda: pauses.waiting)
+    stopping = hass.async_create_task(link.stop())
+    await until(lambda: server.types()[-1] == "goodbye")
+    # The next one is due while the goodbye is still on its way.
+    if pauses.waiting:
+        await pauses.end()
+    await asyncio.sleep(0.05)
+    assert server.types()[-1] == "goodbye"
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=4))
+    await stopping
+
+
 async def test_goodbye_is_given_up_after_5_s(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:
     server.replies["lifeboat/goodbye"] = None
     stopping = hass.async_create_task(link.stop())

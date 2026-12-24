@@ -15,6 +15,7 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
+from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_integration
 from matter_server.common.errors import NodeNotResolving
 from pytest_homeassistant.common import MockConfigEntry, MockUser
@@ -1545,6 +1546,31 @@ async def test_unloading_during_a_pairing_is_recovered_later(house: Household) -
     await house.keeper.reconcile()
     assert house.keeper.adopted == {lock: house.record(lock, "7", 2)}
     assert len(house.sent("adopt_matter")) == 1
+
+
+async def test_the_goodbye_waits_for_nothing(house: Household, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    house.add()
+    house.server.replies["lifeboat/adopt_matter"] = None
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("adopt_matter"))
+    disk, save = asyncio.Event(), Store.async_save
+
+    async def slowly(self: Store[Any], data: Any) -> None:
+        await disk.wait()
+        await save(self, data)
+
+    monkeypatch.setattr(Store, "async_save", slowly)
+    stopping = house.hass.async_create_task(house.entry.runtime_data.stop())
+    try:
+        # Home Assistant may be about to kill what does not end in time, and a restart without a goodbye is soon taken for an outage.
+        await until(lambda: house.server.types()[-1] == "goodbye")
+        assert not stopping.done()
+    finally:
+        disk.set()
+        await stopping
+    assert house.server.types()[-1] == "goodbye"
+    # Stopping is no failure of the pairing.
+    assert "The lock" not in " ".join(record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING)
 
 
 async def test_unloading_ends_a_call_to_the_matter_server(house: Household, monkeypatch: pytest.MonkeyPatch) -> None:

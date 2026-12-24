@@ -197,18 +197,21 @@ class Keeper(MatterSharing, EntrySharing):
             _LOGGER.warning("The record of the label cannot be read, so devices without the configured one are only released after a confirmation: %s", err)
             return None
 
-    async def stop(self) -> None:
-        """End everything. A pairing in flight goes on at the standby, and is found there the next time."""
-        if self._stopped:
-            return
+    @callback
+    def halt(self) -> None:
+        """Start nothing any more, and cancel what is running. A pairing in flight goes on at the standby, and is found there the next time."""
         self._stopped = True
         for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe):
             if cancel is not None:
                 cancel()
-        if tasks := list(self._tasks):
-            for task in tasks:
-                task.cancel()
-            await asyncio.wait(tasks)
+        for task in self._tasks:
+            task.cancel()
+
+    async def stop(self) -> None:
+        """Wait until everything has ended, and save."""
+        self.halt()
+        if self._tasks:
+            await asyncio.wait(self._tasks)
         for issue_id in list(self._issues):
             self._clear_issue(issue_id)
         # Again, in case that interrupted it.
@@ -566,14 +569,16 @@ class PrimaryData:
     coverage: Coverage
 
     async def stop(self) -> None:
-        """Stop testing and sharing, then say goodbye."""
+        """Say goodbye and end everything. The goodbye waits for nothing: without it, a restart is soon taken for an outage."""
+        self.coverage.halt()
+        self.keeper.halt()
         try:
-            await self.coverage.stop()
+            await self.link.stop()
         finally:
             try:
-                await self.keeper.stop()
+                await self.coverage.stop()
             finally:
-                await self.link.stop()
+                await self.keeper.stop()
 
 
 type PrimaryConfigEntry = ConfigEntry[PrimaryData]
