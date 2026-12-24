@@ -56,6 +56,10 @@ FAST = {
     "RETRY_AFTER": 60,
     "MISSING_RETRY": 10,
     "NOTIFY_RETRY": 10,
+    # For the tests behind the coverage sensor: the daily one, the later retries of a failed one, and the wait until a loss is reported.
+    "RUN_INTERVAL": 60,
+    "TEST_FAILED_RETRY": 90,
+    "LOSS_REPORTED_AFTER": 150,
 }
 
 CONFIGURATION = """\
@@ -92,6 +96,8 @@ notify:
 LIGHT = {"entity_id": "light.porch_lamp", "name": "Porch lamp", "area": "Porch"}
 LOCK = {"entity_id": "lock.side_entrance", "name": "Side door", "area": "Hallway"}
 BUTTON = {"entity_id": "button.feed_the_cat", "name": "Cat feeder", "area": "Kitchen"}
+# By name, how the coverage sensor on the primary has to say each was tested.
+EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored"}
 
 MQTT_DEVICES = {
     "lock": {
@@ -464,18 +470,59 @@ async def fabrics(primary: HomeAssistant, device_id: str) -> list[str]:
     return sorted(fabric["fabric_label"] or "" for fabric in diagnostics["active_fabrics"])
 
 
-async def coverage(primary: HomeAssistant, covered: int, total: int, limit: float) -> None:
-    if await primary.state("sensor.lifeboat_coverage") is None:
-        log("SKIP  coverage: this build has no sensor.lifeboat_coverage")
-        return
+async def coverage(primary: HomeAssistant, devices: list[dict], limit: float, when: str) -> None:
+    """Require the sensor on the primary to count exactly these devices, all covered, each by its own kind of evidence."""
+    wanted = {device["name"]: EVIDENCE[device["name"]] for device in devices}
     last = None
 
     async def probe():
         nonlocal last
         last = await primary.state("sensor.lifeboat_coverage")
-        return last["state"] == str(covered) and last["attributes"]["total"] == total
+        attributes = last["attributes"]
+        found = {device["name"]: device["evidence"] for device in attributes["devices"] if device["covered"]}
+        return (last["state"], attributes["total"], found) == (str(len(wanted)), len(wanted), wanted)
 
-    check(await until(probe, max(limit, 1), 5), f"coverage reads {covered} of {total} within 3 minutes of labeling", last)
+    require(await until(probe, max(limit, 1), 3), f"coverage {when}: {len(wanted)} of {len(wanted)}, {wanted}", last)
+
+
+async def lose_the_light(host: Host, primary: HomeAssistant, standby: HomeAssistant, light_id: str) -> None:
+    """The light stops answering while both servers run. Only a test that really asks the device can notice."""
+    entry: dict = {}
+
+    async def light_entry():
+        state = await primary.state("sensor.lifeboat_coverage")
+        entry.update(next(device for device in state["attributes"]["devices"] if device["name"] == LIGHT["name"]), count=state["state"], total=state["attributes"]["total"])
+        return entry
+
+    async def lost():
+        return not (await light_entry())["covered"]
+
+    async def reported():
+        return f"coverage_lost_{light_id}" in [issue["issue_id"] for issue in (await primary.ws("repairs/list_issues"))["issues"]]
+
+    since = await host.now()
+    # Paused, and not stopped: it says no goodbye, so the Matter server goes on thinking that all is well.
+    await host.arun(f"docker pause {PREFIX}-light")
+    paused = time.monotonic()
+    try:
+        found = await until(lost, 240, 2)
+        here = await standby.state(LIGHT["entity_id"])
+        require(found, "the sensor drops the light that no longer answers", entry)
+        log(f"      after {time.monotonic() - paused:.0f} s: {entry['reason']!r}; the standby's own light entity reads {here['state']!r}")
+        check((entry["count"], entry["total"], entry["evidence"]) == ("2", 3, "live"), "coverage reads 2 of 3, from a live test", entry)
+        sent = ANSI.sub("", await host.logs("ha-standby", since))
+        check(re.search(r'Sending .*"ok":false,"evidence":"live"', sent), "the standby's own test of the light failed")
+        check(await until(reported, 240, 5), "and the loss is reported as a repair issue")
+    finally:
+        await host.arun(f"docker unpause {PREFIX}-light")
+    back = time.monotonic()
+    await coverage(primary, [LIGHT, LOCK, BUTTON], 300, "with the light back")
+    log(f"      after {time.monotonic() - back:.0f} s")
+
+    async def cleared():
+        return not await reported()
+
+    check(await until(cleared, 30), "and the repair issue is gone")
 
 
 # The rig.
@@ -559,7 +606,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     require(await mirrored(standby, "matter", "light", LIGHT, 180), "light reached the standby")
     log(f"      after {time.monotonic() - labeled:.0f} s")
     check(await fabrics(primary, light_id) == ["Home", "Lifeboat"], "light carries the standby's pairing", await fabrics(primary, light_id))
-    await coverage(primary, 1, 1, 180 - (time.monotonic() - labeled))
+    await coverage(primary, [LIGHT], 180 - (time.monotonic() - labeled), "within 3 minutes of labeling")
 
     async def switch_light(wanted: str, watch_primary: bool) -> None:
         before = len(re.findall(f"OnOff is now {wanted.upper()}", await host.logs("light")))
@@ -587,7 +634,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         return all(item["entity_id"] in content for item in (LIGHT, LOCK, BUTTON))
 
     check(await until(page_lists_all, 60), "the standby's page lists the light, the lock and the button")
-    await coverage(primary, 3, 3, 180)
+    await coverage(primary, [LIGHT, LOCK, BUTTON], 180, "with all three labeled")
 
     async def switch_lock(action: str, wanted: str, watch_primary: bool) -> None:
         await standby.call(f"lock.{action}", LOCK["entity_id"])
@@ -628,6 +675,14 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     check(await until(green, 30), "and the tile green")
     if page:
         await page.shows("hui-tile-card", "Connected", "the open page follows")
+
+    if args.fast:
+        log("--- Losing the light while both servers run")
+        await lose_the_light(host, primary, standby, light_id)
+        await switch_light("on", watch_primary=True)
+        await switch_light("off", watch_primary=True)
+    else:
+        log("Not run without --fast, as the next test of a covered device is a day away: a lost device")
 
     check(notifications.received == [], "nothing was notified during setup", notifications.titles())
 
@@ -706,7 +761,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         return LIGHT["entity_id"] not in content and LOCK["entity_id"] in content
 
     check(await until(page_dropped, 60), "the page drops the light and keeps the lock")
-    await coverage(primary, 2, 2, 180)
+    await coverage(primary, [LOCK, BUTTON], 180, "after unlabeling the light")
     check(await mirrored(standby, "mqtt", "lock", LOCK, 5), "the lock is as before")
     if page:
         await page.shot("after-unlabel")
