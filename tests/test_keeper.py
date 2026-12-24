@@ -70,7 +70,7 @@ async def test_pairing_stores_the_node_and_the_new_index(house: Household, hass_
     [([], True), (["Other"], True), ([], False), (["Other"], False), (["Lifeboat", "Lifeboat"], False)],
     ids=["nothing new", "another label", "nothing new, old standby", "another label, old standby", "two with the label, old standby"],
 )
-async def test_an_unclear_pairing_is_a_failure_but_keeps_the_node(house: Household, caplog: pytest.LogCaptureFixture, joins: list[str], tells_index: bool) -> None:
+async def test_an_unclear_pairing_is_a_failure_but_keeps_the_node(house: Household, joins: list[str], tells_index: bool) -> None:
     lock = house.add()
     house.joins = joins
     house.tells_index = tells_index
@@ -89,7 +89,71 @@ async def test_an_unclear_pairing_is_a_failure_but_keeps_the_node(house: Househo
     assert house.keeper.adopted == {}
     assert house.client.made("remove_matter_fabric") == []
     # Nobody knows whether the standby's pairing is really gone.
-    assert [record for record in caplog.records if record.levelno == logging.WARNING and "The lock" in record.getMessage() and "may remain" in record.getMessage()]
+    issue = house.issue(f"pairing_may_remain_{lock}")
+    assert issue.is_fixable
+    assert issue.translation_placeholders == {"device": "The lock"}
+
+
+async def leave_unclear_pairing(house: Household, labels: dict[int, str]) -> str:
+    """Release a device whose pairing with the standby was never told apart, and return its device ID."""
+    lock = house.add(labels=labels)
+    house.joins = []
+    await house.start()
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+    return lock
+
+
+async def test_a_pairing_that_may_remain_is_shown_until_the_user_has_looked(house: Household) -> None:
+    lock = await leave_unclear_pairing(house, {1: "Google", 3: "noir"})
+    # The record is gone, so nothing else would bring it up again.
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    issue = house.issue(f"pairing_may_remain_{lock}")
+    assert issue.is_persistent
+    result = await house.confirm(issue.issue_id)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert house.issue(issue.issue_id) is None
+    # That was no permission to take a slot.
+    assert house.keeper._last_slot == set()  # noqa: SLF001
+
+
+async def test_removing_the_entry_also_removes_the_issue_about_a_pairing_that_may_remain(house: Household) -> None:
+    lock = await leave_unclear_pairing(house, {1: "Google", 3: "noir"})
+    await house.hass.config_entries.async_remove(house.entry.entry_id)
+    assert house.issue(f"pairing_may_remain_{lock}") is None
+
+
+async def test_no_pairing_of_the_standby_remains_where_there_is_only_our_own(house: Household) -> None:
+    lock = await leave_unclear_pairing(house, {3: "noir"})
+    assert house.issue(f"pairing_may_remain_{lock}") is None
+
+
+async def test_nobody_is_sent_to_a_device_that_is_gone(house: Household) -> None:
+    lock = house.add()
+    house.joins = []
+    await house.start()
+    house.home.devices.async_remove_device(lock)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+    assert house.issue(f"pairing_may_remain_{lock}") is None
+
+
+async def test_a_pairing_may_remain_on_a_device_that_does_not_answer(house: Household) -> None:
+    lock = house.add()
+    house.joins = []
+    await house.start()
+    house.node(lock).available = False
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+    assert house.issue(f"pairing_may_remain_{lock}") is not None
 
 
 async def test_the_standby_knows_which_of_two_pairings_is_its_own(house: Household) -> None:

@@ -23,6 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 REPLACED_ISSUE: Final = "standby_replaced"
 LAST_SLOT_ISSUE: Final = "last_slot"
 NO_SLOT_ISSUE: Final = "no_slot"
+MAY_REMAIN_ISSUE: Final = "pairing_may_remain"
 
 REASON_NAME: Final = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
 REASON_NAME_TAKEN: Final = "The device already has a pairing with the standby's name. If that is left over from a standby that no longer exists, remove it under Manage fabrics on the device's page, otherwise give the standby a unique name (Settings > System > General) and restart it"
@@ -74,7 +75,7 @@ class MatterSharing(ABC):
     def _names(self, device_ids: list[str]) -> str: ...
 
     @abstractmethod
-    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None: ...
+    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, lasting: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None: ...
 
     @abstractmethod
     def _clear_issue(self, issue_id: str) -> None: ...
@@ -281,12 +282,16 @@ class MatterSharing(ABC):
         return pairings
 
     async def _ensure_removed(self, device_id: str, records: dict[str, Adopted]) -> None:
-        """Raise unless the recorded pairing is off the device, removing it if necessary."""
-        if records[device_id].fabric_index is None:
-            _LOGGER.warning("%s: a pairing of the standby may remain on the device, because it was never clear which one it is", self._name(device_id))
-            return
+        """Raise unless the recorded pairing is off the device, removing it if necessary. One that was never told apart is left to the user."""
         # Without Matter running, the device may only be out of sight.
         if dr.async_get(self.hass).async_get(device_id) is None and why_kept(self.hass, Kind.MATTER, device_id) is None:
+            return
+        if records[device_id].fabric_index is None:
+            with suppress(MatterFailed):
+                pairings = await async_pairings(self.hass, device_id)
+                if pairings.labels.keys() == {pairings.own}:
+                    return
+            self._raise_issue(f"{MAY_REMAIN_ISSUE}_{device_id}", MAY_REMAIN_ISSUE, {"device": self._name(device_id)}, fixable=True, lasting=True)
             return
         pairings = await self._read_pairings(device_id)
         held = records[device_id]

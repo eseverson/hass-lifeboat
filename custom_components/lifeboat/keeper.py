@@ -472,14 +472,18 @@ class Keeper(MatterSharing, EntrySharing):
         return ", ".join(sorted(self._name(device_id) for device_id in device_ids))
 
     @callback
-    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None:
-        self._issues[issue_id] = device_id
+    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, lasting: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None:
+        """Show an issue until it is cleared. A lasting one is about something that nothing here remembers, so it stays until the user confirms it or removes the entry."""
+        if not lasting:
+            self._issues[issue_id] = device_id
         ir.async_create_issue(
             self.hass,
             DOMAIN,
             issue_id,
             data={ATTR_DEVICE_ID: device_id, **(data or {})},
+            config_entry_id=self.entry.entry_id,
             is_fixable=fixable,
+            is_persistent=lasting,
             severity=ir.IssueSeverity.WARNING,
             translation_key=translation_key,
             translation_placeholders=placeholders,

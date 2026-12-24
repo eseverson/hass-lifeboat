@@ -7,10 +7,12 @@ from homeassistant.const import ATTR_DEVICE_ID
 from homeassistant.core import HomeAssistant
 
 from .keeper import LABEL_CHANGED_ISSUE, async_get_keeper
+from .matter_sharing import MAY_REMAIN_ISSUE
 
 
 async def async_create_fix_flow(hass: HomeAssistant, issue_id: str, data: dict[str, Any] | None) -> RepairsFlow:
-    return KeeperRepairFlow()
+    # There the user does the work, and only says that it is done.
+    return ConfirmRepairFlow() if issue_id.startswith(MAY_REMAIN_ISSUE) else KeeperRepairFlow()
 
 
 class KeeperRepairFlow(ConfirmRepairFlow):

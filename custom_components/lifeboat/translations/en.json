@@ -166,6 +166,17 @@
       "title": "{device} has no free pairing slot",
       "description": "{device} is already paired with as many controllers as it supports, so the standby cannot control it. Remove a controller you no longer use from the device. Lifeboat looks again at least once a day."
     },
+    "pairing_may_remain": {
+      "title": "The standby may still be paired with {device}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Have you removed the standby's pairing from {device}?",
+            "description": "{device} was taken back from the standby, but it was never clear which of the device's pairings is the standby's, so Lifeboat could not check that it is gone. A pairing that is left over takes up one of the few slots of the device, and lets the standby control it.\n\nOpen the page of {device} under Settings > Devices & services and choose Manage fabrics. Lifeboat's standby is a Home Assistant too, so it is listed there like this server. If there is such an entry that you can remove and that belongs to no other Home Assistant of yours, remove it. This server's own entry cannot be removed there.\n\nConfirm once you have looked."
+          }
+        }
+      }
+    },
     "standby_replaced": {
       "title": "The standby was replaced",
       "fix_flow": {
