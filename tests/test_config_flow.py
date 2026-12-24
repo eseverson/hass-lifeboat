@@ -2,6 +2,7 @@
 
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.lifeboat.const import DOMAIN
@@ -44,3 +45,28 @@ async def test_options_can_change_and_clear(hass: HomeAssistant, standby: MockCo
     assert standby.options == {"notify_actions": ["notify.tablet"], "away_hint": ""}
     # A reload would restart the startup grace and delay detection.
     assert standby.runtime_data is watcher
+
+
+def no_actions_issue(hass: HomeAssistant) -> ir.IssueEntry | None:
+    return ir.async_get(hass).async_get_issue(DOMAIN, "no_notify_actions")
+
+
+async def test_an_issue_says_that_nobody_is_alerted(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    assert no_actions_issue(hass) is None
+    for actions, expected in (([], True), (["notify.phone"], False)):
+        result = await hass.config_entries.options.async_init(standby.entry_id)
+        await hass.config_entries.options.async_configure(result["flow_id"], {"notify_actions": actions})
+        await hass.async_block_till_done()
+        assert (no_actions_issue(hass) is not None) is expected
+
+
+async def test_the_issue_is_raised_at_setup_and_removed_with_the_entry(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, data={"role": "standby"})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    issue = no_actions_issue(hass)
+    assert issue.severity is ir.IssueSeverity.WARNING
+    assert not issue.is_fixable
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert no_actions_issue(hass) is None

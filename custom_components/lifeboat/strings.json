@@ -42,5 +42,11 @@
         "name": "Primary"
       }
     }
+  },
+  "issues": {
+    "no_notify_actions": {
+      "title": "Nobody is told about an outage",
+      "description": "Lifeboat has no notify action, so it cannot alert you when the main server goes down. Choose at least one in the Lifeboat options."
+    }
   }
 }

@@ -234,6 +234,85 @@ async def test_a_probe_still_running_at_unload_is_ignored(hass: HomeAssistant, s
     assert not phone
 
 
+class Push:
+    """A notify action that fails until told otherwise."""
+
+    def __init__(self, hass: HomeAssistant, name: str) -> None:
+        self.reachable = False
+        self.delivered: list[str] = []
+        hass.services.async_register("notify", name, self._call)
+
+    async def _call(self, call: ServiceCall) -> None:
+        if not self.reachable:
+            raise HomeAssistantError("no internet")
+        self.delivered.append(call.data["title"])
+
+
+def notify_through(hass: HomeAssistant, standby: MockConfigEntry, *actions: str) -> None:
+    hass.config_entries.async_update_entry(standby, options={"notify_actions": list(actions), "away_hint": ""})
+
+
+async def test_an_undelivered_alert_survives_a_restart(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    push = Push(hass, "tablet")
+    notify_through(hass, standby, "notify.phone", "notify.tablet")
+    await go_down(hass, world)
+    assert hass_storage["lifeboat.standby"]["data"]["pending"]["actions"] == ["notify.tablet"]
+
+    assert await hass.config_entries.async_unload(standby.entry_id)
+    push.reachable = True
+    assert await hass.config_entries.async_setup(standby.entry_id)
+    await hass.async_block_till_done()
+    await world.advance(hass, 60)
+    await world.advance(hass, 60)
+    assert push.delivered == ["noir is down"]
+    assert titles(phone) == ["noir is down"]
+    assert hass_storage["lifeboat.standby"]["data"]["pending"] is None
+
+
+async def test_a_restored_alert_is_dropped_once_back(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, hass_storage: dict[str, Any]) -> None:
+    push = Push(hass, "phone")
+    await go_down(hass, world)
+    assert await hass.config_entries.async_reload(standby.entry_id)
+    await hass.async_block_till_done()
+    await paired("lifeboat/heartbeat")
+    assert hass_storage["lifeboat.standby"]["data"]["pending"]["payload"]["title"] == "noir is back"
+    push.reachable = True
+    await world.advance(hass, 60)
+    await world.advance(hass, 60)
+    assert push.delivered == ["noir is back"]
+    assert hass_storage["lifeboat.standby"]["data"]["pending"] is None
+
+
+def add_phone(hass: HomeAssistant, push_url: str) -> None:
+    MockConfigEntry(domain="mobile_app", data={"device_name": "Pixel 9", "app_data": {"push_url": push_url, "push_token": "secret-token"}}).add_to_hass(hass)
+
+
+@pytest.mark.parametrize(("push_url", "port"), [("https://push.test/secret-path", 443), ("http://push.test:8080/secret-path", 8080)])
+async def test_a_mobile_app_alert_waits_for_the_push_service(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, caplog: pytest.LogCaptureFixture, push_url: str, port: int) -> None:
+    add_phone(hass, push_url)
+    calls = async_mock_service(hass, "notify", "mobile_app_pixel_9")
+    notify_through(hass, standby, "notify.mobile_app_pixel_9")
+    await go_down(hass, world)
+    assert not calls
+    assert ("push.test", port) in world.probed
+    assert "Could not notify through notify.mobile_app_pixel_9" in caplog.text
+
+    world.open_hosts.add("push.test")
+    await world.advance(hass, 60)
+    await world.advance(hass, 60)
+    assert titles(calls) == ["noir is down"]
+    lifeboat_log = " ".join(record.getMessage() for record in caplog.records if record.name.startswith("custom_components.lifeboat"))
+    assert "secret" not in lifeboat_log and "push.test" not in lifeboat_log
+
+
+async def test_an_unknown_mobile_app_action_is_called_directly(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World) -> None:
+    add_phone(hass, "https://push.test/secret-path")
+    calls = async_mock_service(hass, "notify", "mobile_app_someone_else")
+    notify_through(hass, standby, "notify.mobile_app_someone_else")
+    await go_down(hass, world)
+    assert titles(calls) == ["noir is down"]
+
+
 async def test_tcp_open(socket_enabled: None) -> None:
     server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]

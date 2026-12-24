@@ -31,7 +31,10 @@ class World:
     wall: float = datetime(2026, 12, 23, 14, 5, tzinfo=UTC).timestamp()
     open_hosts: set[str] = field(default_factory=lambda: {"primary.test", "router.test"})
 
+    probed: list[tuple[str, int]] = field(default_factory=list)
+
     async def tcp_open(self, host: str, port: int, timeout: float = 5) -> bool:
+        self.probed.append((host, port))
         return host in self.open_hosts
 
     async def advance(self, hass: HomeAssistant, seconds: float) -> None:

@@ -9,12 +9,15 @@ from datetime import datetime, timedelta
 from time import monotonic
 from time import time as wall_time
 from typing import Any
+from urllib.parse import urlsplit
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
+from homeassistant.util import slugify
 
 from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DASHBOARD_PATH, DOMAIN, EVALUATE_INTERVAL, NOTIFY_RETRY, ROUTER_PORT
 from .outage import Event, OutageDetector, Probe, Status
@@ -52,6 +55,22 @@ async def tcp_open(host: str, port: int, timeout: float = 5) -> bool:
     return True
 
 
+async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
+    """Raise if a phone's push service cannot be reached: mobile_app only logs that, so the alert would be lost without a retry."""
+    domain, _, service = action.partition(".")
+    if domain != "notify":
+        return
+    for entry in hass.config_entries.async_entries("mobile_app"):
+        if slugify(f"mobile_app_{entry.data.get('device_name')}") != service:
+            continue
+        if url := entry.data.get("app_data", {}).get("push_url"):
+            parts = urlsplit(url)
+            # The URL can carry a secret, so it stays out of the message.
+            if not await tcp_open(parts.hostname, parts.port or 443):
+                raise HomeAssistantError("The push service cannot be reached")
+        return
+
+
 def _duration(seconds: float) -> str:
     """Spell out how long an outage lasted."""
     hours, minutes = divmod(max(1, round(seconds / 60)), 60)
@@ -72,6 +91,8 @@ class Watcher:
         self._detector = OutageDetector(monotonic())
         self._store = standby_store(hass)
         self._saved: dict[str, Any] | None = None
+        # The alert still being sent: its payload and the actions that have not accepted it.
+        self._pending: dict[str, Any] | None = None
         self._deliveries: set[asyncio.Task[None]] = set()
         self._listeners: set[Callable[[], None]] = set()
         self._stopped = False
@@ -82,14 +103,18 @@ class Watcher:
 
     async def async_start(self) -> None:
         """Resume from storage and start the evaluation loop."""
+        pending = None
         if data := await self._store.async_load():
             self._saved = data
             self.primary = Primary(**data["primary"]) if data["primary"] else None
             self.since = data["since"]
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), Status(data["status"]), self._down_since)
+            pending = data.get("pending")
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=EVALUATE_INTERVAL)))
         self.entry.async_on_unload(self._stop)
+        if pending:
+            self._send(pending["payload"], pending["actions"])
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -143,6 +168,8 @@ class Watcher:
             "down_since": self._down_since,
             "since": self.since,
             "primary": asdict(self.primary) if self.primary else None,
+            # Copied, so that a later change to the list still differs from what was saved.
+            "pending": {**self._pending, "actions": list(self._pending["actions"])} if self._pending else None,
         }
         if data != self._saved:
             self._saved = data
@@ -168,24 +195,38 @@ class Watcher:
                 title = "Lifeboat is working again"
                 message = f"Contact with {name} is restored."
         payload = {"title": title, "message": message, "data": {"url": DASHBOARD_PATH, "clickAction": DASHBOARD_PATH}}
-        for action in self.entry.options.get(CONF_NOTIFY_ACTIONS, []):
-            task = self.entry.async_create_background_task(self.hass, self._async_deliver(action, payload), f"{DOMAIN} {action}")
+        self._send(payload, self.entry.options.get(CONF_NOTIFY_ACTIONS, []))
+
+    @callback
+    def _send(self, payload: dict[str, Any], actions: list[str]) -> None:
+        pending = {"payload": payload, "actions": list(actions)} if actions else None
+        self._pending = pending
+        for action in actions:
+            task = self.entry.async_create_background_task(self.hass, self._async_deliver(action, pending), f"{DOMAIN} {action}")
             self._deliveries.add(task)
             task.add_done_callback(self._deliveries.discard)
 
-    async def _async_deliver(self, action: str, payload: dict[str, Any]) -> None:
+    async def _async_deliver(self, action: str, pending: dict[str, Any]) -> None:
         """Call one notify action until it succeeds."""
         domain, _, service = action.partition(".")
         level = logging.WARNING
         while True:
             try:
-                await self.hass.services.async_call(domain, service, payload, blocking=True)
-                return
+                await _async_check_push_service(self.hass, action)
+                await self.hass.services.async_call(domain, service, pending["payload"], blocking=True)
+                break
             # A notify action can fail in any way its integration likes, and the alert must still get out.
             except Exception as err:  # noqa: BLE001
                 _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, err)
                 level = logging.DEBUG
             await asyncio.sleep(NOTIFY_RETRY)
+        # A newer alert may have replaced this one while the call was finishing.
+        if self._pending is not pending:
+            return
+        pending["actions"].remove(action)
+        if not pending["actions"]:
+            self._pending = None
+        await self._async_save()
 
     @callback
     def _cancel_deliveries(self) -> None:
