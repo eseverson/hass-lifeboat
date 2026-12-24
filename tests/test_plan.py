@@ -184,7 +184,7 @@ def test_labeled_entity_without_a_counterpart_is_unsupported(home: Home) -> None
     home.entity("light.matter", "matter", device)
     home.entity("switch.tplink", "tplink", device, labeled=True)
 
-    assert home.targets() == [Target(device, Kind.UNSUPPORTED, ("switch.tplink",), "tplink devices are not supported")]
+    assert home.targets() == [Target("switch.tplink", Kind.UNSUPPORTED, ("switch.tplink",), "tplink devices are not supported")]
 
 
 def test_labeled_entity_of_a_lower_kind_keeps_that_kind(home: Home) -> None:
@@ -253,13 +253,13 @@ async def test_helper_without_a_device(hass: HomeAssistant, home: Home, platform
     assert home.targets() == [Target("switch.helper", Kind.UNSUPPORTED, ("switch.helper",), HELPER)]
 
 
-async def test_helper_on_a_device_is_not_swapped_for_the_device(hass: HomeAssistant, home: Home) -> None:
+async def test_helper_without_a_counterpart_is_reported_by_itself(hass: HomeAssistant, home: Home) -> None:
     await async_get_integration(hass, "switch_as_x")
     device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
     home.entity("switch.plug", "matter", device)
     home.entity("light.plug", "switch_as_x", device, labeled=True)
 
-    assert home.targets() == [Target(device, Kind.UNSUPPORTED, ("light.plug",), HELPER)]
+    assert home.targets() == [Target("light.plug", Kind.UNSUPPORTED, ("light.plug",), HELPER)]
 
 
 async def test_helper_beside_a_labeled_device_is_dropped(hass: HomeAssistant, home: Home) -> None:
@@ -325,3 +325,51 @@ def test_mqtt_entity_without_a_device(home: Home) -> None:
     home.entity("switch.yaml", "mqtt", labeled=True)
 
     assert home.targets() == [Target("switch.yaml", Kind.MQTT, ("switch.yaml",), None)]
+
+
+def test_substitution_is_per_labeled_entity(home: Home) -> None:
+    device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.matter", "matter", device)
+    home.entity("sensor.matter", "matter", device, labeled=True)
+    home.entity("switch.tplink", "tplink", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MATTER, ("sensor.matter", "switch.matter"), None)]
+
+
+def test_substitution_on_another_device_of_a_bridge(home: Home) -> None:
+    bridge = home.device("matter", "bridge", identifier=f"{NODE}-MatterNodeDevice")
+    first = home.device("matter", "first", identifier=f"{NODE}-2", via_device_id=bridge)
+    second = home.device("matter", "second", identifier=f"{NODE}-3", via_device_id=bridge)
+    home.entity("light.first", "matter", first, labeled=True)
+    home.entity("switch.second", "matter", second)
+    home.entity("switch.tplink", "tplink", second, labeled=True)
+
+    assert home.targets() == [Target(bridge, Kind.MATTER, ("light.first", "switch.second"), None)]
+
+
+def test_a_counterpart_already_labeled_is_listed_once(home: Home) -> None:
+    device = home.device("mqtt", "plug")
+    home.entity("switch.mqtt", "mqtt", device, labeled=True)
+    home.entity("switch.tplink", "tplink", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MQTT, ("switch.mqtt",), None)]
+
+
+def test_labeled_entity_without_a_counterpart_beside_a_covered_one(home: Home) -> None:
+    device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.matter", "matter", device, labeled=True)
+    home.entity("light.tplink", "tplink", device, labeled=True)
+
+    assert sorted(home.targets(), key=lambda target: target.kind) == [
+        Target(device, Kind.MATTER, ("switch.matter",), None),
+        Target("light.tplink", Kind.UNSUPPORTED, ("light.tplink",), "tplink devices are not supported"),
+    ]
+
+
+def test_labeled_device_with_mixed_platforms_is_one_target(home: Home) -> None:
+    device = home.device("matter", "plug", labeled=True, identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.matter", "matter", device)
+    home.entity("light.tplink", "tplink", device)
+    home.entity("fan.mqtt", "mqtt", device)
+
+    assert home.targets() == [Target(device, Kind.MATTER, ("switch.matter",), None)]

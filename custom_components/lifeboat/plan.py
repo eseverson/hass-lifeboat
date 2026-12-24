@@ -75,6 +75,7 @@ def find_targets(hass: HomeAssistant, label: str) -> list[Target]:
     entities = er.async_get(hass)
     selected: dict[str, dict[str, er.RegistryEntry]] = {}
     without_device: list[er.RegistryEntry] = []
+    direct: set[str] = set()
 
     for labeled in dr.async_entries_for_label(devices, label):
         # As in service calls, a label on a device covers its child devices.
@@ -90,9 +91,10 @@ def find_targets(hass: HomeAssistant, label: str) -> list[Target]:
         if entry.device_id is None:
             without_device.append(entry)
         elif (device := devices.async_get(entry.device_id)) is not None and not device.disabled:
+            direct.add(entry.entity_id)
             selected.setdefault(_paired_device_id(hass, device), {})[entry.entity_id] = entry
 
-    targets = [_classify(hass, device_id, list(chosen.values()), _paired_entities(hass, device_id)) for device_id, chosen in selected.items()]
+    targets = [target for device_id, chosen in selected.items() for target in _classify(hass, device_id, list(chosen.values()), direct, _paired_entities(hass, device_id))]
     targets += [_without_device(hass, entry) for entry in without_device]
     return sorted(targets, key=lambda target: target.device_id)
 
@@ -179,36 +181,50 @@ def _best_kind(entries: Iterable[er.RegistryEntry]) -> Kind | None:
     return next((kind for kind in Kind if kind in platforms), None)
 
 
-def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEntry], paired: list[er.RegistryEntry]) -> Target:
-    """Pick the kind for a device from its selected entities, falling back to all it has."""
+def _reason(hass: HomeAssistant, entries: list[er.RegistryEntry]) -> str:
+    platforms = [entry.platform for entry in entries if not _is_helper(hass, entry.platform)]
+    return f"{min(platforms)} devices are not supported" if platforms else REASON_HELPER
 
-    def unsupported(entries: list[er.RegistryEntry], reason: str) -> Target:
-        return Target(device_id, Kind.UNSUPPORTED, _entity_ids(entries), reason)
 
+def _unsupported(hass: HomeAssistant, target_id: str, entries: list[er.RegistryEntry]) -> Target:
+    return Target(target_id, Kind.UNSUPPORTED, _entity_ids(entries), _reason(hass, entries))
+
+
+def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEntry], direct: set[str], paired: list[er.RegistryEntry]) -> list[Target]:
+    """The target for a device, plus one for each directly labeled entity that it cannot cover."""
     if not selected:
-        return unsupported([], REASON_NO_ENTITIES)
-    if not (real := [entry for entry in selected if not _is_helper(hass, entry.platform)]):
-        return unsupported(selected, REASON_HELPER)
+        return [Target(device_id, Kind.UNSUPPORTED, (), REASON_NO_ENTITIES)]
+    real = [entry for entry in selected if not _is_helper(hass, entry.platform)]
+    if (kind := _best_kind(real) or _best_kind(paired)) is None:
+        return [_unsupported(hass, device_id, real or selected)]
 
-    usable = real
-    if (kind := _best_kind(real)) is None and (kind := _best_kind(paired)) is not None:
+    provided = {entry.entity_id: entry for entry in selected if entry.platform == kind}
+    targets: list[Target] = []
+    for entry in selected:
+        if entry.platform == kind or entry.entity_id not in direct:
+            continue
         # Only the kind's own entities will exist on the standby, so take the ones that do the same job there.
-        wanted = {(entry.device_id, entry.domain) for entry in real}
-        usable = [entry for entry in paired if _is_control(entry) and (entry.device_id, entry.domain) in wanted]
-    if not (provided := [entry for entry in usable if entry.platform == kind]):
-        return unsupported(real, f"{min(entry.platform for entry in real)} devices are not supported")
+        counterparts = [other for other in paired if other.platform == kind and _is_control(other) and (other.device_id, other.domain) == (entry.device_id, entry.domain)]
+        provided.update((other.entity_id, other) for other in counterparts)
+        if not counterparts:
+            targets.append(_unsupported(hass, entry.entity_id, [entry]))
 
-    if kind is Kind.ESPHOME and _is_bluetooth_proxy(hass, provided):
-        return unsupported(provided, REASON_BLUETOOTH_PROXY)
-    return Target(device_id, kind, _entity_ids(provided), None)
+    if not provided:
+        # What only the device label picked has no target of its own, so the device reports it.
+        if rest := [entry for entry in selected if entry.entity_id not in direct]:
+            targets.append(_unsupported(hass, device_id, rest))
+    elif kind is Kind.ESPHOME and _is_bluetooth_proxy(hass, list(provided.values())):
+        targets.append(Target(device_id, Kind.UNSUPPORTED, _entity_ids(provided.values()), REASON_BLUETOOTH_PROXY))
+    else:
+        targets.append(Target(device_id, kind, _entity_ids(provided.values()), None))
+    return targets
 
 
 def _without_device(hass: HomeAssistant, entry: er.RegistryEntry) -> Target:
     # Discovery creates it on the standby too, and the coverage test reports it if not.
     if entry.platform == "mqtt":
         return Target(entry.entity_id, Kind.MQTT, (entry.entity_id,), None)
-    reason = REASON_HELPER if _is_helper(hass, entry.platform) else f"{entry.platform} devices are not supported"
-    return Target(entry.entity_id, Kind.UNSUPPORTED, (entry.entity_id,), reason)
+    return _unsupported(hass, entry.entity_id, [entry])
 
 
 def _is_bluetooth_proxy(hass: HomeAssistant, entries: list[er.RegistryEntry]) -> bool:
@@ -216,5 +232,5 @@ def _is_bluetooth_proxy(hass: HomeAssistant, entries: list[er.RegistryEntry]) ->
     return any(entry.config_entry_id in sources for entry in entries)
 
 
-def _entity_ids(entries: list[er.RegistryEntry]) -> tuple[str, ...]:
+def _entity_ids(entries: Iterable[er.RegistryEntry]) -> tuple[str, ...]:
     return tuple(sorted(entry.entity_id for entry in entries))
