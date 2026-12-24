@@ -14,7 +14,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util.hass_dict import HassKey
 
 from .matter import async_fabric_id, async_is_other_device
-from .plan import Adopted, Kind, Target, paired_entities
+from .plan import ENTRY_KINDS, Adopted, Kind, Target, paired_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -200,6 +200,8 @@ def async_entities_of(hass: HomeAssistant, kind: str, refs: Collection[str]) -> 
 
 def _belongs(entry: er.RegistryEntry, refs: Collection[str], fabric: str | None) -> bool:
     """Whether an entity of this instance is of a device that the primary refers to like this. Without a fabric, Matter is not running and only the node counts."""
+    if entry.platform in ENTRY_KINDS:
+        return entry.config_entry_id in refs
     if entry.platform != Kind.MATTER:
         return entry.unique_id in refs
     match = _MATTER_UNIQUE_ID.fullmatch(entry.unique_id)

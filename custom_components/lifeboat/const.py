@@ -67,6 +67,10 @@ RELEASE_TIMEOUT: Final = 75
 # How long a device has to answer the standby's test. A lock that sleeps can take several seconds.
 TEST_TIMEOUT: Final = 20
 
+# WLED and ESPHome, in seconds. Installing what an integration needs can take minutes on a small computer. The standby answers before the primary gives up.
+ENTRY_TIMEOUT: Final = 300
+SETUP_TIMEOUT: Final = 285
+
 # When the primary has a device tested, in seconds: daily, after a failure once after RETRY_AFTER, and then like this until it works.
 TEST_FAILED_RETRY: Final = 3600
 # How long a successful test counts.

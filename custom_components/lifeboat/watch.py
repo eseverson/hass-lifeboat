@@ -89,6 +89,8 @@ class Watcher:
         self.primary: Primary | None = None
         # The entities the primary shares, in the order the page lists them.
         self.shown: list[str] = []
+        # The config entries that Lifeboat created here. Only these are deleted when the primary takes a device back.
+        self.created: list[str] = []
         # Wall-clock time of the last change between reachable and down.
         self.since: float | None = None
         # Wall-clock copy of the detector's down_since, which is on the monotonic clock.
@@ -125,6 +127,7 @@ class Watcher:
             self.primary = Primary(**data["primary"]) if data["primary"] else None
             self.since = data["since"]
             self.shown = data.get("shown", [])
+            self.created = data.get("created", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), Status(data["status"]), self._down_since)
             pending = data.get("pending")
@@ -148,6 +151,10 @@ class Watcher:
     async def async_set_shown(self, shown: list[str]) -> None:
         self.shown = list(shown)
         self._notify()
+        await self._async_save()
+
+    async def async_set_created(self, created: list[str]) -> None:
+        self.created = list(created)
         await self._async_save()
 
     async def async_heartbeat(self) -> None:
@@ -207,6 +214,7 @@ class Watcher:
             "since": self.since,
             "primary": asdict(self.primary) if self.primary else None,
             "shown": self.shown,
+            "created": self.created,
             # Copied, so that a later change to the list still differs from what was saved.
             "pending": {**self._pending, "actions": list(self._pending["actions"])} if self._pending else None,
         }

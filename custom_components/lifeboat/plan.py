@@ -11,6 +11,8 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integration
 
+from .entries import async_why_exclusive
+
 
 class Kind(StrEnum):
     """How a device can be shared, best first."""
@@ -103,7 +105,7 @@ _MATTER_PREFIX: Final = "deviceid_"
 _MATTER_NODE_PART: Final = "MatterNodeDevice"
 
 # The standby connects to these per config entry, sub-devices and all.
-_PAIRED_PER_ENTRY: Final = frozenset({"esphome", "wled"})
+ENTRY_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED})
 
 
 def find_label(hass: HomeAssistant, configured: str) -> str | None:
@@ -270,7 +272,7 @@ def _matter_node(device: dr.AnyDeviceEntry) -> str | None:
 
 def _paired_per_entry(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> bool:
     entry = hass.config_entries.async_get_entry(device.config_entry_id)
-    return entry is not None and entry.domain in _PAIRED_PER_ENTRY
+    return entry is not None and entry.domain in ENTRY_KINDS
 
 
 def _main_device_id(devices: dr.DeviceRegistry, config_entry_id: str) -> str:
@@ -362,6 +364,8 @@ def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEnt
             targets.append(_unsupported(hass, device_id, rest))
     elif kind is Kind.ESPHOME and _is_bluetooth_proxy(hass, list(provided.values())):
         targets.append(Target(device_id, Kind.UNSUPPORTED, _entity_ids(provided.values()), REASON_BLUETOOTH_PROXY))
+    elif (reason := async_why_exclusive(hass, device_id)) is not None:
+        targets.append(Target(device_id, Kind.UNSUPPORTED, _entity_ids(provided.values()), reason))
     else:
         targets.append(Target(device_id, kind, _entity_ids(provided.values()), None))
     return targets

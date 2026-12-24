@@ -24,6 +24,7 @@ from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
 from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL
+from .entry_sharing import EntrySharing
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import MatterSharing
 from .naming import async_describe, async_name
@@ -72,7 +73,7 @@ def _pick(described: dict[str, list[dict[str, Any]]], entity_ids: Collection[str
     return {device_id: found for device_id, group in described.items() if (found := [entity["entity_id"] for item in group for entity in item["entities"] if entity["entity_id"] in entity_ids])}
 
 
-class Keeper(MatterSharing):
+class Keeper(MatterSharing, EntrySharing):
     """Share the labeled devices with the standby, take back the others, and remember what the standby holds."""
 
     def __init__(self, hass: HomeAssistant, entry: PrimaryConfigEntry, link: StandbyLink) -> None:
@@ -251,7 +252,9 @@ class Keeper(MatterSharing):
             self._explain_kept({})
             self.targets = [Target(device_id, Kind.UNSUPPORTED, (), KEPT_NO_LABEL) for device_id, held in self.adopted.items() if not held.releasing]
             self._notify(False)
-            await self._share_matter(Changes([], [device_id for device_id, held in self.adopted.items() if held.releasing]))
+            begun = [device_id for device_id, held in self.adopted.items() if held.releasing]
+            await self._share_matter(Changes([], begun))
+            await self._share_entries([], begun)
             return
         self._clear_issue(LABEL_ISSUE)
         targets = find_targets(self.hass, label.label_id)
@@ -265,6 +268,7 @@ class Keeper(MatterSharing):
         await self._async_save()
         await self._share_matter(changes)
         await self._share_mqtt(targets, changes.release)
+        await self._share_entries(targets, changes.release)
         await self._describe(targets)
 
     @callback

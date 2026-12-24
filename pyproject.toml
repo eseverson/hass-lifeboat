@@ -6,7 +6,19 @@ requires-python = ">=3.14.2"
 
 [dependency-groups]
 test = [
-    # The harness does not install integration requirements: the manifest depends on frontend, and hello reads the Matter client.
+    # The harness does not install integration requirements. The tests run the real ESPHome and WLED integrations; ESPHome depends on Assist and FFmpeg.
+    "aioesphomeapi==46.30.0",
+    "bleak-esphome==4.0.0",
+    "esphome-dashboard-api==1.4.0",
+    "gazetteer-matcher==1.1.0",
+    "ha-ffmpeg==3.2.2",
+    "hassil==3.13.1",
+    "home-assistant-intents==2026.12.1",
+    "mutagen==1.48.1",
+    "pymicro-vad==1.0.1",
+    "pyspeex-noise==1.0.2",
+    "wled==1.1.1",
+    # The manifest depends on frontend, and hello reads the Matter client.
     "home-assistant-frontend==20261125.7",
     "matter-python-client==1.6.1",
     # The bluetooth extra pins habluetooth; without it a newer one resolves and every test errors in the harness.
@@ -16,6 +28,8 @@ test = [
 [tool.uv]
 # Makes a bare `uv run pytest` use the project's pytest, not one installed system-wide.
 default-groups = ["test"]
+# aioesphomeapi needs a version of cryptography that is not built for Intel Macs.
+environments = ["sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

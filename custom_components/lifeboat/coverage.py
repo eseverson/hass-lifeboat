@@ -21,7 +21,7 @@ from .keeper import Keeper, PrimaryConfigEntry
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import REASON_REPLACED
 from .naming import async_name, entity_key
-from .plan import Adopted, Kind, Target
+from .plan import ENTRY_KINDS, Adopted, Kind, Target
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -449,3 +449,6 @@ class Coverage:
         result = self._results[device_id] = Result(subject.standby_ref, subject.entities, wall_time(), evidence if evidence in ("live", "mirrored") else None, reason, failures)
         self._plan(device_id, subject, result.interval, waits=plan.waits)
         self._update()
+        if reason is not None and self.keeper.adopted[device_id].kind in ENTRY_KINDS:
+            # The standby may have lost the device or have an old address of it. A run puts both right.
+            self.keeper.async_request()

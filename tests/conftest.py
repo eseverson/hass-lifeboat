@@ -6,16 +6,18 @@ import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.lifeboat.const import DOMAIN
 
+from .fake_devices import NEW_PSK, NOISE_PSK, ESPHomeNetwork, FakeReconnectLogic, WLEDNetwork
 from .fake_matter import CODE, QR_CODE, FakeMatterClient, FakeMatterHelpers
 from .fake_standby import TOKEN, FakeStandby, Pauses
 from .home import Home
@@ -101,7 +103,7 @@ async def primary(hass: HomeAssistant, hass_ws_client, standby: MockConfigEntry)
 
 @pytest.fixture
 async def server(socket_enabled: None, caplog: pytest.LogCaptureFixture):
-    """A standby for the primary to connect to. No test may log its token or a pairing code."""
+    """A standby for the primary to connect to. No test may log its token, a pairing code or the key of a device."""
     caplog.set_level(logging.DEBUG, "custom_components.lifeboat")
     caplog.set_level(logging.DEBUG, "homeassistant")
     server = FakeStandby()
@@ -109,7 +111,7 @@ async def server(socket_enabled: None, caplog: pytest.LogCaptureFixture):
     yield server
     await server.close()
     for when in ("setup", "call"):
-        assert not [record for record in caplog.get_records(when) if any(secret in caplog.handler.format(record) for secret in (TOKEN, CODE, QR_CODE))]
+        assert not [record for record in caplog.get_records(when) if any(secret in caplog.handler.format(record) for secret in (TOKEN, CODE, QR_CODE, NOISE_PSK, NEW_PSK))]
 
 
 @pytest.fixture
@@ -143,6 +145,43 @@ def matter(hass: HomeAssistant, home: Home, monkeypatch: pytest.MonkeyPatch):
     entry.mock_state(hass, ConfigEntryState.LOADED)
     yield helpers
     entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+@pytest.fixture
+async def wled(hass: HomeAssistant):
+    """The WLED devices in reach of Home Assistant's own integration."""
+    network = WLEDNetwork()
+    with (
+        patch("homeassistant.components.wled.config_flow.WLED", network.client),
+        patch("homeassistant.components.wled.coordinator.WLED", network.client),
+        patch("homeassistant.components.wled.coordinator.WLEDReleases", network.releases),
+    ):
+        yield network
+        await _unload(hass, "wled")
+
+
+@pytest.fixture
+async def esphome(hass: HomeAssistant, mock_bluetooth: None, mock_async_zeroconf: MagicMock):
+    """The ESPHome devices in reach of Home Assistant's own integration."""
+    network = ESPHomeNetwork()
+    with (
+        patch("homeassistant.components.esphome.config_flow.APIClient", network.client),
+        patch("homeassistant.components.esphome.manager.APIClient", network.client),
+        patch("homeassistant.components.esphome.manager.ReconnectLogic", FakeReconnectLogic),
+        # It comes with Assist, which wants a folder and a program.
+        patch("homeassistant.components.tts._init_tts_cache_dir", return_value=""),
+        patch("homeassistant.components.tts._get_cache_files", return_value={}),
+        patch("homeassistant.components.ffmpeg.FFVersion.get_version", return_value="7.0"),
+    ):
+        assert await async_setup_component(hass, "homeassistant", {})
+        yield network
+        await _unload(hass, "esphome")
+
+
+async def _unload(hass: HomeAssistant, domain: str) -> None:
+    for entry in hass.config_entries.async_loaded_entries(domain):
+        await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
 
 @pytest.fixture

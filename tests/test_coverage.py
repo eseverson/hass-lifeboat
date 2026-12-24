@@ -199,7 +199,7 @@ async def test_a_device_that_is_not_shared_counts_as_not_covered(house: Househol
     await house.start()
     assert (state(house).state, state(house).attributes["total"]) == ("0", 3)
     assert verdict(house) == (False, "No pairing slot is free: remove a controller you no longer use from the device")
-    assert verdict(house, "Strip") == (False, "Waiting to be paired")
+    assert verdict(house, "Strip") == (False, "This server has no connection to the device yet")
     # One without a device goes by its own name.
     assert verdict(house, "Fan") == (False, "demo devices are not supported")
     assert asked(house) == []
