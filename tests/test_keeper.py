@@ -29,8 +29,8 @@ from .home import Home
 from .household import Household
 
 STORE = "lifeboat.primary"
-NAME = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
-NAME_TAKEN = "The device already has a pairing with the standby's name. If that is left over from a standby that no longer exists, remove it under Manage fabrics on the device's page, otherwise give the standby a unique name (Settings > System > General) and restart it"
+NAME = "Give the standby Home Assistant a unique name (Settings > System > Home information) and restart it"
+NAME_TAKEN = "The device already has a pairing with the standby's name. If that is left over from a standby that no longer exists, remove it under Manage fabrics on the device's page, otherwise give the standby a unique name (Settings > System > Home information) and restart it"
 OWN_FABRIC = "00000000000000AA"
 MINUTES = 60
 DAY = 86400

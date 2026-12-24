@@ -27,7 +27,7 @@ from custom_components.lifeboat.outage import Status
 from .conftest import HELLO, World
 
 SENSOR = "binary_sensor.lifeboat_primary"
-EMPTY = 'Nothing is set up yet. Label a device "critical" on the main server.'
+EMPTY = 'Nothing is set up yet. On the main server, give your devices the label chosen for Lifeboat, "critical" by default.'
 FULL = {"columns": "full"}
 # Without a text of its own the frontend adds "Are you sure you want to run action ..." under the question.
 BLANK = "\u00a0"
