@@ -204,6 +204,7 @@ async def test_reauth_works_with_an_incompatible_standby(hass: HomeAssistant, se
 
 
 async def test_reconfigure_changes_everything_but_the_token(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:
+    lr.async_get(hass).async_create("Vital")
     result = await primary_entry.start_reconfigure_flow(hass)
     assert [str(key) for key in result["data_schema"].schema] == ["url", "label", "address", "router_host"]
     assert suggestions(result) == {"url": server.url, "label": "critical", "address": "http://primary.test:8123", "router_host": "router.test"}
@@ -214,7 +215,7 @@ async def test_reconfigure_changes_everything_but_the_token(hass: HomeAssistant,
     await hass.async_block_till_done()
 
 
-async def test_the_label_is_created_if_it_is_missing(hass: HomeAssistant, server: FakeStandby, pauses) -> None:
+async def test_setup_creates_the_label_if_it_is_missing(hass: HomeAssistant, server: FakeStandby, pauses) -> None:
     def names() -> list[str]:
         return [label.name for label in lr.async_get(hass).async_list_labels()]
 
@@ -227,13 +228,26 @@ async def test_the_label_is_created_if_it_is_missing(hass: HomeAssistant, server
     assert names() == ["Vital"]
     await hass.async_block_till_done()
 
-    entry = result["result"]
-    for label, expected in (("vital", ["Vital"]), ("Essential", ["Vital", "Essential"])):
-        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
-        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"url": server.url, "label": label, "address": "http://primary.test:8123"})
-        assert result["reason"] == "reconfigure_successful"
-        assert names() == expected
-        await hass.async_block_till_done()
+
+async def test_reconfigure_refuses_a_label_that_does_not_exist(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:
+    labels = lr.async_get(hass)
+    label = labels.async_create("Critical")
+    before = dict(primary_entry.data)
+    result = await primary_entry.start_reconfigure_flow(hass)
+    data = {"url": server.url, "label": "critcal", "address": "http://primary.test:8123"}
+    # A new, empty label would release every device.
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], data)
+    assert (result["type"], result["errors"]) == (FlowResultType.FORM, {"label": "label_not_found"})
+    assert suggestions(result)["label"] == "critcal"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {**data, "url": "standby"})
+    assert result["errors"] == {"url": "invalid_url", "label": "label_not_found"}
+    assert dict(primary_entry.data) == before
+    assert list(labels.async_list_labels()) == [label]
+    assert server.received == []
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {**data, "label": "critical"})
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
 
 
 async def test_a_standby_cannot_be_reconfigured(hass: HomeAssistant, standby: MockConfigEntry) -> None:

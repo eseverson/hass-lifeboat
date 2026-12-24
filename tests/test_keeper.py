@@ -643,6 +643,122 @@ async def test_the_replaced_issue_goes_away_with_the_last_old_pairing(house: Hou
     assert house.issue("standby_replaced") is None
 
 
+async def test_a_renamed_standby_keeps_its_records(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = house.add()
+    await house.start()
+    house.hello(matter_label="Standby")
+    await house.keeper.reconcile()
+    # The new name has not reached the device yet.
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 2, "Lifeboat")}
+    house.node(lock).available = False
+    await house.keeper.reconcile()
+    house.node(lock).available = True
+    house.labels(lock)[2] = "Standby"
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 2, "Standby")}
+    assert hass_storage[STORE]["data"]["adopted"][lock]["fabric_label"] == "Standby"
+    assert house.keeper.problems == {}
+    assert len(house.sent("adopt_matter")) == 1
+    assert house.sent("release_matter") == []
+
+    # Reading the device is only necessary until the names match.
+    before = len(house.client.calls)
+    await house.keeper.reconcile()
+    assert len(house.client.calls) == before
+
+
+@pytest.mark.parametrize(
+    ("labels", "own", "name"),
+    [
+        ({1: "Google", 2: "Apple", 3: "noir"}, 3, "Standby"),
+        ({1: "Google", 3: "noir", 4: "Standby"}, 3, "Standby"),
+        ({1: "Google", 2: "Standby"}, 2, "Standby"),
+        ({1: "Google", 2: "standby", 3: "noir"}, 3, "Standby"),
+        ({1: "Google", 2: "", 3: "noir"}, 3, ""),
+        ({1: "Google", 2: "", 3: "noir"}, 3, None),
+    ],
+    ids=["another name", "another index", "our own", "other case", "empty name", "unknown name"],
+)
+async def test_a_record_follows_only_the_new_name_at_its_own_index(house: Household, labels: dict[int, str], own: int, name: str | None) -> None:
+    lock = house.add()
+    await house.start()
+    house.hello(matter_label=name)
+    house.node(lock).device.labels = labels
+    house.node(lock).own = own
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 2, "Lifeboat")}
+    assert house.client.made("remove_matter_fabric") == []
+
+
+async def test_after_a_rename_an_unreachable_device_does_not_hold_up_the_others(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.hello(matter_label="Standby")
+    house.joins = ["Standby"]
+    house.node(lock).available = False
+    light = house.add("light")
+    await house.keeper.reconcile()
+    assert house.keeper.adopted[lock].fabric_label == "Lifeboat"
+    assert house.keeper.adopted[light].fabric_label == "Standby"
+
+
+async def test_a_release_after_a_rename_leaves_nothing_behind(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.hello(matter_label="Standby")
+
+    def release(_message: dict[str, Any]) -> dict[str, Any]:
+        # The name arrives at the last moment, and the standby could not reach the device.
+        house.labels(lock)[2] = "Standby"
+        return {}
+
+    house.server.replies["lifeboat/release_matter"] = release
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert house.labels(lock) == {1: "Google", 3: "noir"}
+    assert house.keeper.adopted == {}
+
+
+async def test_remove_orphaned_pairing_after_a_rename(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.hello(matter_label="Standby")
+    await house.keeper.reconcile()
+    house.server.replies["lifeboat/hello"] = "not_standby"
+    await house.server.drop()
+    # Nothing has looked at the device since.
+    house.labels(lock)[2] = "Standby"
+    await house.remove_orphaned(lock)
+    assert house.labels(lock) == {1: "Google", 3: "noir"}
+    assert house.keeper.adopted == {}
+
+
+async def test_a_standby_replaced_after_a_rename_is_cleaned_up(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.hello(matter_label="Standby")
+    house.labels(lock)[2] = "Standby"
+    await house.keeper.reconcile()
+    await replace_standby(house)
+    await house.confirm("standby_replaced")
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert house.labels(lock) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+
+
+async def test_the_name_of_a_new_standby_is_no_rename(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    await replace_standby(house, "Standby")
+    # The new standby's own pairing, made by hand after the old one had been removed.
+    house.labels(lock)[2] = "Standby"
+    with pytest.raises(HomeAssistantError):
+        await house.remove_orphaned(lock)
+    await house.confirm("standby_replaced")
+    assert house.client.made("remove_matter_fabric") == []
+    assert house.labels(lock)[2] == "Standby"
+
+
 async def test_a_new_standby_without_old_pairings_needs_no_confirmation(house: Household) -> None:
     lock = house.add(labeled=False)
     await house.start()

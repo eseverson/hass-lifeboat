@@ -3,6 +3,7 @@
     "error": {
       "invalid_notify_action": "Each notify action must have the form notify.name.",
       "invalid_url": "Enter a URL that starts with http:// or https://.",
+      "label_not_found": "There is no label with this name. Create it first, or enter the name of an existing one.",
       "cannot_connect": "Could not connect to the standby.",
       "invalid_auth": "The standby rejected the token.",
       "not_admin": "The token does not belong to an administrator.",

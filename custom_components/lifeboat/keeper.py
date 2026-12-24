@@ -3,7 +3,8 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from contextlib import suppress
+from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 from typing import Any, Final
 
@@ -212,6 +213,11 @@ class Keeper:
             # A device waiting to be paired again keeps the reason for that.
             self.problems.update({device_id: problem for device_id in (*release, *adopt) if device_id not in self._waiting})
             return
+        for device_id in held:
+            if self.adopted[device_id].fabric_label not in (None, self.link.info.matter_label):
+                # The new name reaches a device some time after hello, so the next run looks again.
+                with suppress(MatterFailed):
+                    await self._read_pairings(device_id)
         for device_id in list(self._replaced):
             if await self._failed(device_id, self._remove_replaced):
                 self._follow_up()
@@ -336,23 +342,34 @@ class Keeper:
         return standby_ref, None if index in before.labels else index
 
     async def _release_matter(self, device_id: str) -> None:
-        held = self.adopted[device_id]
-        await self._call_matter("lifeboat/release_matter", timeout=RELEASE_TIMEOUT, node_id=int(held.standby_ref[0]))
+        await self._call_matter("lifeboat/release_matter", timeout=RELEASE_TIMEOUT, node_id=int(self.adopted[device_id].standby_ref[0]))
         # The standby also forgets a device it could not reach.
-        await self._ensure_removed(device_id, held)
+        await self._ensure_removed(device_id, self.adopted)
         del self.adopted[device_id]
         await self._async_save()
 
     async def _remove_replaced(self, device_id: str) -> None:
-        await self._ensure_removed(device_id, self._replaced[device_id])
+        await self._ensure_removed(device_id, self._replaced)
         del self._replaced[device_id]
         await self._async_save()
 
-    async def _ensure_removed(self, device_id: str, held: Adopted) -> None:
-        """Raise unless the recorded pairing is off the device, removing it if necessary."""
-        if held.fabric_index is None or dr.async_get(self.hass).async_get(device_id) is None:
-            return
+    async def _read_pairings(self, device_id: str) -> Pairings:
+        """Read the device's pairings. If the standby has been renamed and its pairing carries the new name, the record follows."""
         pairings = await async_pairings(self.hass, device_id)
+        held, info = self.adopted.get(device_id), self.link.info
+        # Another standby's name says nothing about this one's pairings.
+        if held is not None and info is not None and info.matter_fabric == self._fabric:
+            renamed = replace(held, fabric_label=info.matter_label)
+            if renamed != held and may_remove(pairings, renamed):
+                await self._async_record(device_id, renamed)
+        return pairings
+
+    async def _ensure_removed(self, device_id: str, records: dict[str, Adopted]) -> None:
+        """Raise unless the recorded pairing is off the device, removing it if necessary."""
+        if records[device_id].fabric_index is None or dr.async_get(self.hass).async_get(device_id) is None:
+            return
+        pairings = await self._read_pairings(device_id)
+        held = records[device_id]
         if pairings.labels.get(held.fabric_index) == held.fabric_label:
             await self._remove(device_id, held, pairings)
 
@@ -392,7 +409,8 @@ class Keeper:
             if (held := records.get(device_id)) is None or held.kind is not Kind.MATTER:
                 raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_pairing", translation_placeholders={"device": name})
             try:
-                await self._remove(device_id, held, await async_pairings(self.hass, device_id))
+                pairings = await self._read_pairings(device_id)
+                await self._remove(device_id, records[device_id], pairings)
             except MatterFailed as err:
                 raise HomeAssistantError(translation_domain=DOMAIN, translation_key="pairing_not_removed", translation_placeholders={"device": name, "reason": str(err)}) from err
             del records[device_id]

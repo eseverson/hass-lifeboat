@@ -87,13 +87,6 @@ async def _async_check_standby(hass: HomeAssistant, data: Mapping[str, Any]) -> 
     return None if info.protocol == PROTOCOL else "protocol"
 
 
-@callback
-def _ensure_label(hass: HomeAssistant, name: str) -> None:
-    """Create the label, so that devices can be given it right away."""
-    if find_label(hass, name) is None:
-        lr.async_get(hass).async_create(name)
-
-
 class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
     """Add Lifeboat to this instance."""
 
@@ -110,7 +103,9 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
                 if error := await _async_check_standby(self.hass, data):
                     errors = {"base": error}
                 else:
-                    _ensure_label(self.hass, data[CONF_LABEL])
+                    # So that devices can be given it right away.
+                    if find_label(self.hass, data[CONF_LABEL]) is None:
+                        lr.async_get(self.hass).async_create(data[CONF_LABEL])
                     return self.async_create_entry(title="Lifeboat primary", data={CONF_ROLE: ROLE_PRIMARY, **data})
         return self._show_primary_form("primary", user_input or {}, errors)
 
@@ -122,11 +117,13 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             data, errors = _clean(user_input)
+            # Not created here: with a mistyped name, every device would lack the label and be released.
+            if find_label(self.hass, data[CONF_LABEL]) is None:
+                errors[CONF_LABEL] = "label_not_found"
             if not errors:
                 if error := await _async_check_standby(self.hass, {**entry.data, **data}):
                     errors = {"base": error}
                 else:
-                    _ensure_label(self.hass, data[CONF_LABEL])
                     return self.async_update_reload_and_abort(entry, data_updates=data)
         return self._show_primary_form("reconfigure", user_input or entry.data, errors)
 
