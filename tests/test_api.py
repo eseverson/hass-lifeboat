@@ -28,7 +28,7 @@ FIND = {"type": "lifeboat/find_matter", "vendor_id": 1, "product_id": 1}
 
 @pytest.mark.parametrize(
     "command",
-    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND],
+    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND, {"type": "lifeboat/describe", "devices": []}],
 )
 async def test_commands_need_an_administrator(hass: HomeAssistant, standby: MockConfigEntry, hass_ws_client, hass_read_only_access_token: str, hass_storage: dict[str, Any], command: dict[str, Any]) -> None:
     client = await hass_ws_client(hass, hass_read_only_access_token)

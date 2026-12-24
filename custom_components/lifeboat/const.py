@@ -49,6 +49,10 @@ RETRY_AFTER: Final = 600
 # How many times a failed pairing is retried after RETRY_AFTER; from then on after RUN_INTERVAL.
 QUICK_RETRIES: Final = 3
 
+# When the standby is asked again for entities it has not created yet, in seconds. It needs a moment after a pairing; after that many quick tries, RETRY_AFTER.
+MISSING_RETRY: Final = 30
+MISSING_QUICK_RETRIES: Final = 5
+
 # Matter, in seconds. Pairing took up to 39 s, but the search for the device alone can take 3 minutes.
 PAIRING_TIMEOUT: Final = 300
 # The standby answers before the primary gives up.

@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import Context, CoreState, HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
@@ -1401,3 +1402,207 @@ async def test_remove_orphaned_pairing_on_a_standby(hass: HomeAssistant, standby
     with pytest.raises(HomeAssistantError) as error:
         await hass.services.async_call(DOMAIN, "remove_orphaned_pairing", {"device_id": "any"}, blocking=True)
     assert error.value.translation_key == "not_primary"
+
+
+# Names, areas and MQTT.
+
+
+def described(house: Household) -> list[list[dict[str, Any]]]:
+    return [message["devices"] for message in house.sent("describe")]
+
+
+@pytest.fixture
+def mqtt(hass: HomeAssistant, home: Home):
+    """A running MQTT integration."""
+    entry = home.entry("mqtt")
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    yield entry
+    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+def mqtt_plug(house: Household, *, labeled: bool = True) -> str:
+    device_id = house.home.device("mqtt", "plug", labeled=labeled, name_by_user="Kettle")
+    house.home.entity("switch.plug", "mqtt", device_id)
+    house.home.entity("sensor.power", "mqtt", device_id)
+    return device_id
+
+
+async def test_the_standby_is_told_the_names_and_areas(house: Household) -> None:
+    lock = house.add()
+    areas = ar.async_get(house.hass)
+    house.home.devices.async_update_device(lock, area_id=areas.async_create("Hall").id)
+    house.home.entities.async_update_entity("lock.lock", name="Bolt", icon="mdi:door", area_id=areas.async_create("Porch").id)
+    house.home.entity("sensor.battery", "matter", lock)
+    await house.start()
+    await until(lambda: described(house))
+    # The unique ID as both sides know it: what follows the fabric and the node.
+    assert described(house)[-1] == [
+        {
+            "kind": "matter",
+            "standby_ref": ["7"],
+            "name": "The lock",
+            "area": "Hall",
+            "entities": [
+                {"key": "lock", "platform": "matter", "entity_id": "lock.lock", "name": "Bolt", "icon": "mdi:door", "show": True, "area": "Porch"},
+                {"key": "battery", "platform": "matter", "entity_id": "sensor.battery", "name": None, "icon": None, "show": False},
+            ],
+        }
+    ]
+    sent = len(described(house))
+    await house.keeper.reconcile()
+    assert len(described(house)) == sent
+
+
+async def test_a_rename_or_an_area_change_arrives_without_pairing_again(house: Household) -> None:
+    lock = house.add()
+    areas = ar.async_get(house.hass)
+    hall = areas.async_create("Hall")
+    house.home.devices.async_update_device(lock, area_id=hall.id)
+    await house.start()
+    house.home.devices.async_update_device(lock, name_by_user="Front door")
+    await house.later(11)
+    await until(lambda: described(house)[-1][0]["name"] == "Front door")
+    areas.async_update(hall.id, name="Entrance")
+    await house.later(11)
+    await until(lambda: described(house)[-1][0]["area"] == "Entrance")
+    assert len(house.sent("adopt_matter")) == 1
+
+
+async def test_a_new_connection_gets_the_description_again(house: Household) -> None:
+    await house.start()
+    await until(lambda: described(house) == [[]])
+    await house.reconnect()
+    await until(lambda: described(house) == [[], []])
+
+
+async def test_missing_entities_are_asked_for_again(house: Household) -> None:
+    lock = house.add()
+    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock"]}
+    await house.start()
+    await until(lambda: len(described(house)) == 1)
+    assert house.keeper.missing == {lock: ["lock.lock"]}
+    for count in range(2, 7):
+        await house.later(31)
+        await until(lambda count=count: len(described(house)) == count)
+    await house.later(31)
+    assert len(described(house)) == 6
+    house.server.replies["lifeboat/describe"] = {"missing": []}
+    await house.later(11 * MINUTES)
+    await until(lambda: len(described(house)) == 7)
+    assert house.keeper.missing == {}
+    await house.later(11 * MINUTES)
+    assert len(described(house)) == 7
+
+
+async def test_an_older_standby_without_the_command_is_left_at_that(house: Household, caplog: pytest.LogCaptureFixture) -> None:
+    house.add()
+    house.server.replies["lifeboat/describe"] = "unknown_command"
+    await house.start()
+    await until(lambda: described(house))
+    await house.keeper.reconcile()
+    await house.later(11 * MINUTES)
+    assert len(described(house)) == 1
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING and record.name.startswith("custom_components")]
+
+
+@pytest.mark.parametrize("error", ["not_standby", "unknown_error"])
+async def test_a_refused_description_is_sent_again_after_a_while(house: Household, error: str) -> None:
+    house.server.replies["lifeboat/describe"] = error
+    await house.start()
+    await until(lambda: described(house))
+    await house.keeper.reconcile()
+    refused = len(described(house))
+    house.server.replies["lifeboat/describe"] = {"missing": []}
+    await house.later(11 * MINUTES)
+    await until(lambda: len(described(house)) == refused + 1)
+    await house.keeper.reconcile()
+    assert len(described(house)) == refused + 1
+
+
+async def test_an_unlabeled_device_is_no_longer_described(house: Household) -> None:
+    lock = house.add()
+    house.add("light")
+    await house.start()
+    await until(lambda: len(described(house)[-1]) == 2)
+    # The release cannot happen yet, and the page must not offer the device meanwhile.
+    house.node(lock).available = False
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert lock in house.keeper.adopted
+    assert [item["name"] for item in described(house)[-1]] == ["The light"]
+
+
+async def test_each_child_of_a_bridge_is_described(house: Household) -> None:
+    bridge = house.add("bridge", labeled=False)
+    children = [house.home.child("matter", bridge, name, labeled=True, identifier=f"deviceid_{0xAA:016X}-{15:016X}-{number}") for number, name in enumerate(("one", "two"), 2)]
+    for name, child in zip(("one", "two"), children, strict=True):
+        house.home.entity(f"light.{name}", "matter", child)
+        house.home.devices.async_update_child_device(child, name_by_user=name.title())
+    await house.start()
+    await until(lambda: described(house) and described(house)[-1])
+    items = described(house)[-1]
+    assert [(item["name"], item["standby_ref"]) for item in items] == [("One", ["7"]), ("The bridge", ["7"]), ("Two", ["7"])]
+    assert [[entity["show"] for entity in item["entities"]] for item in items] == [[True], [False], [True]]
+
+
+async def test_node_ids_of_a_replaced_standby_are_not_described(house: Household) -> None:
+    house.add()
+    mqtt_plug(house)
+    await house.start()
+    await replace_standby(house)
+    await until(lambda: [item["kind"] for item in described(house)[-1]] == ["mqtt"])
+
+
+async def test_an_mqtt_device_is_adopted_by_its_unique_ids(house: Household, mqtt: MockConfigEntry, hass_storage: dict[str, Any]) -> None:
+    plug = mqtt_plug(house)
+    await house.start()
+    assert house.keeper.adopted == {plug: Adopted(Kind.MQTT, ["plug", "power"])}
+    assert hass_storage[STORE]["data"]["adopted"][plug]["standby_ref"] == ["plug", "power"]
+    await until(lambda: described(house))
+    assert set(house.server.types()) <= {"hello", "heartbeat", "describe"}
+    assert house.client.calls == []
+    assert described(house)[-1][0]["name"] == "Kettle"
+
+    house.home.entity("sensor.energy", "mqtt", plug)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted[plug].standby_ref == ["energy", "plug", "power"]
+
+    house.label(plug, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+    assert hass_storage[STORE]["data"]["adopted"] == {}
+    assert described(house)[-1] == []
+
+
+async def test_an_mqtt_entity_without_a_device(house: Household) -> None:
+    house.home.entity("switch.pump", "mqtt", labeled=True)
+    await house.start()
+    assert house.keeper.adopted == {"switch.pump": Adopted(Kind.MQTT, ["pump"])}
+    await until(lambda: described(house))
+    assert described(house)[-1] == [{"kind": "mqtt", "standby_ref": ["pump"], "name": None, "area": None, "entities": [{"key": "pump", "platform": "mqtt", "entity_id": "switch.pump", "name": None, "icon": None, "show": True}]}]
+
+
+async def test_mqtt_is_adopted_without_matter_on_either_side(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, home: Home) -> None:
+    server.replies["lifeboat/hello"] = {"protocol": 1}
+    plug = home.device("mqtt", "plug", labeled=True)
+    home.entity("switch.plug", "mqtt", plug)
+    assert await hass.config_entries.async_setup(primary_entry.entry_id)
+    await until(lambda: "describe" in server.types())
+    assert primary_entry.runtime_data.keeper.adopted == {plug: Adopted(Kind.MQTT, ["plug"])}
+    assert primary_entry.runtime_data.keeper.problems == {}
+
+
+async def test_a_device_whose_kind_changes_stays_as_recorded(house: Household, mqtt: MockConfigEntry) -> None:
+    lock = house.add()
+    house.home.entity("switch.plug", "mqtt", lock)
+    await house.start()
+    record = house.keeper.adopted[lock]
+    assert record.kind is Kind.MATTER
+
+    # Still labeled, so nobody asked for a release.
+    house.home.entities.async_update_entity("lock.lock", disabled_by=er.RegistryEntryDisabler.USER)
+    house.home.entities.async_update_entity("switch.plug", labels={house.home.label})
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == []
+    assert house.keeper.adopted == {lock: record}
+

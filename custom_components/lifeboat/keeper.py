@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_DEVICE_ID
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -23,10 +24,23 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
-from .const import CALL_TIMEOUT, CHANGE_DELAY, CONF_LABEL, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
+from .const import (
+    CALL_TIMEOUT,
+    CHANGE_DELAY,
+    CONF_LABEL,
+    DOMAIN,
+    MISSING_QUICK_RETRIES,
+    MISSING_RETRY,
+    PAIRING_TIMEOUT,
+    QUICK_RETRIES,
+    RELEASE_TIMEOUT,
+    RETRY_AFTER,
+    RUN_INTERVAL,
+)
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
-from .plan import Adopted, Changes, Kind, Label, Pairings, SlotDecision, can_tell, choose_label, diff, find_pairing, find_targets, is_labeled, may_remove, slots
+from .naming import async_describe
+from .plan import Adopted, Changes, Kind, Label, Pairings, SlotDecision, Target, can_tell, choose_label, diff, find_pairing, find_targets, is_labeled, may_remove, paired_entities, slots
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +87,12 @@ class Keeper:
         self.adopted: dict[str, Adopted] = {}
         # Why a device could not be shared or released, by device ID.
         self.problems: dict[str, str] = {}
+        # The entities the standby has not created yet, by device ID.
+        self.missing: dict[str, list[str]] = {}
+        # What the standby last accepted, how often it has been asked again for what was missing, and what cancels the next time.
+        self._described: list[dict[str, Any]] | None = None
+        self._asked_again = 0
+        self._cancel_describe: CALLBACK_TYPE | None = None
         # The standby's Matter controller, which the node IDs in the records belong to.
         self._fabric: str | None = None
         # The pairings of a replaced standby that are still on their devices.
@@ -106,8 +126,8 @@ class Keeper:
             self._replaced = _load(data["replaced"])
             self._last_slot = set(data["last_slot"])
             self._label = Label(**data["label"]) if data.get("label") else None
-        self.entry.async_on_unload(self.link.on_connected(self.async_request))
-        for event_type in (dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
+        self.entry.async_on_unload(self.link.on_connected(self._async_connected))
+        for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
             self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
         self.entry.async_on_unload(async_track_time_interval(self.hass, self.async_request, timedelta(seconds=RUN_INTERVAL)))
         self.entry.async_on_unload(async_at_started(self.hass, self.async_request))
@@ -117,7 +137,7 @@ class Keeper:
         if self._stopped:
             return
         self._stopped = True
-        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up):
+        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe):
             if cancel is not None:
                 cancel()
         if tasks := list(self._tasks):
@@ -132,11 +152,20 @@ class Keeper:
     @callback
     def async_request(self, *_: Any) -> None:
         """Run in the background."""
-        if self._stopped:
-            return
-        task = self.entry.async_create_background_task(self.hass, self.reconcile(), f"{DOMAIN} keeper")
+        if not self._stopped:
+            self._run_in_background(self.reconcile())
+
+    @callback
+    def _run_in_background(self, job: Coroutine[Any, Any, None]) -> None:
+        task = self.entry.async_create_background_task(self.hass, job, f"{DOMAIN} keeper")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    @callback
+    def _async_connected(self) -> None:
+        # The standby may be another one, or have lost what it was told.
+        self._described = None
+        self.async_request()
 
     @callback
     def _async_changed(self, _event: Any) -> None:
@@ -194,6 +223,8 @@ class Keeper:
         changes = self._check_releases(label, diff(targets, self.adopted))
         await self._async_save()
         await self._share_matter(changes)
+        await self._share_mqtt(targets, changes.release)
+        await self._describe(targets)
 
     @callback
     def _check_releases(self, label: Label, changes: Changes) -> Changes:
@@ -229,6 +260,77 @@ class Keeper:
         self._last_slot &= wanted
         self._failures = {device_id: count for device_id, count in self._failures.items() if device_id in wanted}
         self.problems = {device_id: problem for device_id, problem in self.problems.items() if device_id in wanted or device_id in self.adopted or device_id in self._replaced}
+
+    # MQTT.
+
+    async def _share_mqtt(self, targets: list[Target], release: list[str]) -> None:
+        """Record the MQTT devices. The standby gets them from the broker by itself, so nothing is paired or released: a release only drops the record."""
+        self.adopted = {device_id: held for device_id, held in self.adopted.items() if held.kind is not Kind.MQTT or device_id not in release}
+        entities = er.async_get(self.hass)
+        for target in targets:
+            device_id = target.device_id
+            # A record of another kind stays as it is.
+            if target.kind is not Kind.MQTT or (device_id in self.adopted and self.adopted[device_id].kind is not Kind.MQTT):
+                continue
+            entries = [entry] if (entry := entities.async_get(device_id)) else paired_entities(self.hass, device_id)
+            self.adopted[device_id] = Adopted(Kind.MQTT, sorted(entry.unique_id for entry in entries if entry.platform == Kind.MQTT))
+        await self._async_save()
+
+    # Names and areas.
+
+    async def _describe(self, targets: list[Target], *, again: bool = False) -> None:
+        """Tell the standby the names and areas of what it holds, if they are news to it or some of it was missing."""
+        if not self.link.connected:
+            return
+        records = self.adopted
+        if self.link.info.matter_fabric not in (None, self._fabric):
+            # The node IDs can belong to other devices on a replaced standby.
+            records = {device_id: held for device_id, held in records.items() if held.kind is not Kind.MATTER}
+        described = async_describe(self.hass, targets, records)
+        items = [item for group in described.values() for item in group]
+        if items != self._described:
+            self._asked_again = 0
+        elif not again:
+            return
+        if self._cancel_describe is not None:
+            self._cancel_describe()
+            self._cancel_describe = None
+        self._described = None
+        try:
+            reply = await self.link.call("lifeboat/describe", devices=items)
+        except StandbyUnavailable as err:
+            # Connecting again sends it again.
+            _LOGGER.debug("Could not describe the devices to the standby: %s", err)
+            self._follow_up()
+            return
+        except StandbyError as err:
+            _LOGGER.debug("The standby did not take the description: %s", err)
+            # An older standby never will, so only a change is worth another try.
+            if err.code != "unknown_command":
+                self._follow_up()
+                return
+            reply = {}
+        self._described = items
+        absent = set(reply.get("missing", ()))
+        self.missing = {device_id: found for device_id, group in described.items() if (found := [entity["entity_id"] for item in group for entity in item["entities"] if entity["entity_id"] in absent])}
+        if self.missing and not self._stopped:
+            delay = MISSING_RETRY if self._asked_again < MISSING_QUICK_RETRIES else RETRY_AFTER
+            self._cancel_describe = async_call_later(self.hass, delay, self._async_ask_again)
+
+    @callback
+    def _async_ask_again(self, _now: Any) -> None:
+        self._cancel_describe = None
+        self._asked_again += 1
+        self._run_in_background(self._describe_again())
+
+    async def _describe_again(self) -> None:
+        """Only the description: a whole run would also retry releases ahead of their time."""
+        async with self._lock:
+            try:
+                if (label := choose_label(self.hass, self.entry.data[CONF_LABEL], self._label)) is not None:
+                    await self._describe(find_targets(self.hass, label.label_id), again=True)
+            except Exception:
+                _LOGGER.exception("Could not describe the devices to the standby")
 
     # Matter.
 

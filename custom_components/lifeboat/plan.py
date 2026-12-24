@@ -141,7 +141,7 @@ def find_targets(hass: HomeAssistant, label: str) -> list[Target]:
             direct.add(entry.entity_id)
             selected.setdefault(_paired_device_id(hass, device), {})[entry.entity_id] = entry
 
-    targets = [target for device_id, chosen in selected.items() for target in _classify(hass, device_id, list(chosen.values()), direct, _paired_entities(hass, device_id))]
+    targets = [target for device_id, chosen in selected.items() for target in _classify(hass, device_id, list(chosen.values()), direct, paired_entities(hass, device_id))]
     targets += [_without_device(hass, entry) for entry in without_device]
     return sorted(targets, key=lambda target: target.device_id)
 
@@ -234,7 +234,7 @@ def _paired_device_id(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> str:
     return device.id
 
 
-def _paired_entities(hass: HomeAssistant, device_id: str) -> list[er.RegistryEntry]:
+def paired_entities(hass: HomeAssistant, device_id: str) -> list[er.RegistryEntry]:
     """Every enabled entity of everything paired together under this device."""
     devices = dr.async_get(hass)
     return [entry for device in _paired_devices(hass, devices.async_get(device_id)) for entry in er.async_entries_for_device(er.async_get(hass), device.id)]

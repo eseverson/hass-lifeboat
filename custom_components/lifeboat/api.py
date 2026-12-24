@@ -11,6 +11,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN, PROTOCOL
 from .matter import MatterFailed, OtherDevice, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
+from .naming import async_apply
 from .watch import Primary, Watcher
 
 
@@ -21,7 +22,7 @@ def _schema(fields: dict[Any, Any]) -> vol.All:
 
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
-    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter):
+    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_describe):
         websocket_api.async_register_command(hass, command)
 
 
@@ -159,3 +160,15 @@ async def ws_find_matter(hass: HomeAssistant, connection: websocket_api.ActiveCo
         connection.send_error(msg["id"], "matter_failed", str(err))
         return
     connection.send_result(msg["id"], {"node_id": node_id, "fabric_index": None if node_id is None else await async_own_index(hass, node_id)})
+
+
+@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/describe", vol.Required("devices"): list}))
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Take over the names and areas of the primary, and show what it shares."""
+    if (watcher := _watcher(hass, connection, msg)) is None:
+        return
+    shown, missing = async_apply(hass, msg["devices"])
+    await watcher.async_set_shown(shown)
+    connection.send_result(msg["id"], {"missing": missing})
