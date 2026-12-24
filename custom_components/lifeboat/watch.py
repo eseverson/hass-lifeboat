@@ -63,6 +63,9 @@ async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
     for entry in hass.config_entries.async_entries("mobile_app"):
         if slugify(f"mobile_app_{entry.data.get('device_name')}") != service:
             continue
+        # A phone connected by local push gets the alert over the LAN, with or without the internet.
+        if entry.data.get("webhook_id") in hass.data.get("mobile_app", {}).get("push_channel", {}):
+            return
         if url := entry.data.get("app_data", {}).get("push_url"):
             parts = urlsplit(url)
             # The URL can carry a secret, so it stays out of the message.
@@ -207,10 +210,11 @@ class Watcher:
             task.add_done_callback(self._deliveries.discard)
 
     async def _async_deliver(self, action: str, pending: dict[str, Any]) -> None:
-        """Call one notify action until it succeeds."""
+        """Call one notify action until it succeeds or is no longer wanted."""
         domain, _, service = action.partition(".")
         level = logging.WARNING
-        while True:
+        # An action removed from the options while its alert was still pending is given up on.
+        while action in self.entry.options.get(CONF_NOTIFY_ACTIONS, []):
             try:
                 await _async_check_push_service(self.hass, action)
                 await self.hass.services.async_call(domain, service, pending["payload"], blocking=True)

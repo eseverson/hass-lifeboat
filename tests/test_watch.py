@@ -284,7 +284,7 @@ async def test_a_restored_alert_is_dropped_once_back(hass: HomeAssistant, standb
 
 
 def add_phone(hass: HomeAssistant, push_url: str) -> None:
-    MockConfigEntry(domain="mobile_app", data={"device_name": "Pixel 9", "app_data": {"push_url": push_url, "push_token": "secret-token"}}).add_to_hass(hass)
+    MockConfigEntry(domain="mobile_app", data={"device_name": "Pixel 9", "webhook_id": "phone-hook", "app_data": {"push_url": push_url, "push_token": "secret-token"}}).add_to_hass(hass)
 
 
 @pytest.mark.parametrize(("push_url", "port"), [("https://push.test/secret-path", 443), ("http://push.test:8080/secret-path", 8080)])
@@ -311,6 +311,33 @@ async def test_an_unknown_mobile_app_action_is_called_directly(hass: HomeAssista
     notify_through(hass, standby, "notify.mobile_app_someone_else")
     await go_down(hass, world)
     assert titles(calls) == ["noir is down"]
+
+
+@pytest.mark.parametrize(("channels", "sent"), [({"phone-hook": object()}, ["noir is down"]), ({"another-hook": object()}, [])])
+async def test_a_phone_connected_by_local_push_needs_no_push_service(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, channels: dict[str, object], sent: list[str]) -> None:
+    add_phone(hass, "https://push.test/secret-path")
+    hass.data["mobile_app"] = {"push_channel": channels}
+    calls = async_mock_service(hass, "notify", "mobile_app_pixel_9")
+    notify_through(hass, standby, "notify.mobile_app_pixel_9")
+    await go_down(hass, world)
+    assert titles(calls) == sent
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_a_removed_action_is_no_longer_retried(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, hass_storage: dict[str, Any], restart: bool) -> None:
+    push = Push(hass, "tablet")
+    notify_through(hass, standby, "notify.tablet")
+    await go_down(hass, world)
+    if restart:
+        assert await hass.config_entries.async_unload(standby.entry_id)
+    notify_through(hass, standby, "notify.phone")
+    push.reachable = True
+    if restart:
+        assert await hass.config_entries.async_setup(standby.entry_id)
+        await hass.async_block_till_done()
+    await world.advance(hass, 60)
+    assert push.delivered == []
+    assert hass_storage["lifeboat.standby"]["data"]["pending"] is None
 
 
 async def test_tcp_open(socket_enabled: None) -> None:
