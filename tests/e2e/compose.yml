@@ -8,7 +8,7 @@ x-home-assistant: &home-assistant
   stop_grace_period: 4m
 
 x-matter: &matter
-  image: ghcr.io/matter-js/matterjs-server:stable
+  image: ghcr.io/matter-js/matterjs-server:1.6.2
   network_mode: host
 
 services:

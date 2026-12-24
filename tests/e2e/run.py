@@ -116,7 +116,9 @@ started = time.monotonic()
 
 
 def log(text: str) -> None:
-    print(f"{datetime.now():%H:%M:%S} +{time.monotonic() - started:6.0f}s  {text}", flush=True)
+    # A Ctrl-C also ends a `tee` on the other side of the pipe, and a lost line must not cost the cleanup.
+    with contextlib.suppress(OSError):
+        print(f"{datetime.now():%H:%M:%S} +{time.monotonic() - started:6.0f}s  {text}", flush=True)
 
 
 def check(condition: object, what: str, detail: object = "") -> bool:
@@ -160,10 +162,25 @@ class Host:
     async def arun(self, command: str, **kwargs) -> str:
         return await asyncio.to_thread(self.run, command, **kwargs)
 
+    def script(self, script: str, **kwargs) -> str:
+        """Run a POSIX shell script, whatever the login shell on the host is."""
+        return self.run("sh -s", data=script.encode(), **kwargs)
+
+    def leftovers(self) -> list[str]:
+        """The containers, volumes and directory of a run that exist on the host."""
+        # Fails, and does not find nothing, if Docker cannot be asked.
+        return self.script(
+            f"""containers=$(docker ps -a --format '{{{{.Names}}}}') || exit 1
+volumes=$(docker volume ls -q) || exit 1
+printf '%s\\n' "$containers" "$volumes" | grep '^{PREFIX}'
+ls -d {WORK} 2>/dev/null
+true""",
+            shielded=True,
+        ).split()
+
     def preflight(self) -> None:
         """Fail before anything is created if the host is not free."""
-        left = self.run(f"docker ps -a --format '{{{{.Names}}}}' | grep '^{PREFIX}' ; docker volume ls -q | grep '^{PREFIX}' ; ls -d {WORK} 2>/dev/null", ok=False).split()
-        if left:
+        if left := self.leftovers():
             raise Abort(f"{self.name} already has {', '.join(left)}: another run is going on, or one was killed. Remove them, or start with --clean.")
         listening = self.run("ss -Htuln")
         wanted = (PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT, LIGHT_PORT, NOTIFY_PORT)
@@ -171,17 +188,41 @@ class Host:
         if taken:
             raise Abort(f"Ports {', '.join(map(str, taken))} are already in use on {self.name}")
 
-    def clean(self) -> None:
-        """Remove everything a run creates. A second Ctrl-C does not reach these commands."""
-        self.run(f"if [ -f {WORK}/compose.yml ]; then cd {WORK} && docker compose down -v -t 20 --remove-orphans; fi", ok=False, shielded=True)
-        # In case the compose file never arrived or compose failed.
-        self.run(f"docker ps -aq --filter name=^{PREFIX} | xargs -r docker rm -f; docker volume ls -q --filter name=^{PREFIX} | xargs -r docker volume rm; sudo rm -rf {WORK}", ok=False, shielded=True)
+    def claim(self) -> None:
+        """Create the work directory. Of two runs started together only one can, and only that one may clean up."""
+        self.run(f"mkdir -m 700 {WORK}", shielded=True)
+
+    async def compose_up(self) -> None:
+        # Interrupting this script does not stop the command on the host, so it leaves its process group for clean() to kill. The order matters: clean() writes `stop` and then reads the group, so a start that it misses sees `stop`.
+        await self.arun(f"cd {WORK} && setsid -w sh -c 'echo $$ > up.pid && [ ! -e stop ] && exec docker compose up -d'", timeout=1800)
+
+    def clean(self) -> list[str]:
+        """Remove everything a run creates, and return what is still there. A second Ctrl-C does not reach these commands."""
+        self.script(
+            f"""if [ -d {WORK} ]; then
+    touch {WORK}/stop
+    if [ -s {WORK}/up.pid ]; then
+        group=$(cat {WORK}/up.pid)
+        kill -TERM -$group 2>/dev/null
+        for _ in $(seq 100); do kill -0 -$group 2>/dev/null || break; sleep 0.1; done
+        kill -KILL -$group 2>/dev/null
+    fi
+fi
+if [ -f {WORK}/compose.yml ]; then (cd {WORK} && docker compose down -v -t 20 --remove-orphans); fi
+# In case the compose file never arrived or compose failed.
+docker ps -aq --filter name=^{PREFIX} | xargs -r docker rm -f -v
+docker volume ls -q --filter name=^{PREFIX} | xargs -r docker volume rm
+sudo rm -rf {WORK}""",
+            ok=False,
+            shielded=True,
+        )
+        return self.leftovers()
 
     def upload(self, directory: Path) -> None:
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             archive.add(directory, arcname=".")
-        self.run(f"mkdir -m 700 {WORK} && tar -xz -C {WORK}", data=buffer.getvalue())
+        self.run(f"tar -xz -C {WORK}", data=buffer.getvalue())
 
     async def logs(self, service: str, since: str | None = None) -> str:
         option = f"--since {shlex.quote(since)} " if since else ""
@@ -281,7 +322,10 @@ class Devices:
                         self.commands.append((topic, payload))
                         log(f"MQTT command {topic} {payload}")
                         if topic == "e2e/lock/set":
-                            await client.publish("e2e/lock/state", {"LOCK": "LOCKED", "UNLOCK": "UNLOCKED"}[payload], qos=1, retain=True)
+                            if state := {"LOCK": "LOCKED", "UNLOCK": "UNLOCKED"}.get(payload):
+                                await client.publish("e2e/lock/state", state, qos=1, retain=True)
+                            else:
+                                check(False, "the lock is sent only LOCK or UNLOCK", payload)
             except aiomqtt.MqttError:
                 await asyncio.sleep(2)
 
@@ -470,7 +514,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         page = Page(standby, args.screenshots)
 
     log("Starting the containers")
-    await host.arun(f"cd {WORK} && docker compose up -d", timeout=1800)
+    await host.compose_up()
     await devices.start()
 
     for port in (MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT):
@@ -637,7 +681,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         issues = [issue["issue_id"] for issue in (await instance.ws("repairs/list_issues"))["issues"] if issue["domain"] == "lifeboat"]
         check(issues == [], f"{instance.label}: no Lifeboat repair issues", issues)
         # The primary was killed and restarted, but none of that is an error of Lifeboat's.
-        errors = [line for line in ANSI.sub("", await host.logs(service)).splitlines() if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|Traceback|custom_components/lifeboat", line)]
+        errors = [line for line in ANSI.sub("", await host.logs(service)).splitlines() if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|custom_components/lifeboat", line)]
         check(errors == [], f"{instance.label}: Lifeboat logged no warnings or errors", errors[:10])
 
 
@@ -692,15 +736,17 @@ class Page:
         await self.shot("up")
         standby = self.standby
 
+        sent = len(devices.commands)
         asked = await self.tap(LOCK["name"])
         check(asked, "tapping the locked lock asks for confirmation")
         if asked:
             await self.page.screenshot(path=self.directory / "page-confirm-unlock.png")
             await self.answer("Cancel")
-            check(await standby.state_is(LOCK["entity_id"], "locked", 3), "canceling leaves it locked")
             await self.tap(LOCK["name"])
             await self.answer("OK")
         check(await standby.state_is(LOCK["entity_id"], "unlocked", 15), "confirming unlocks")
+        # Had the canceled dialog sent anything, it would be here before the confirmed one's.
+        check(devices.commands[sent:] == [("e2e/lock/set", "UNLOCK")], "one command in all, so canceling sent none", devices.commands[sent:])
         await self.page.screenshot(path=self.directory / "page-unlocked.png", full_page=True)
         check(not await self.tap(LOCK["name"]), "locking does not ask")
         check(await standby.state_is(LOCK["entity_id"], "locked", 15), "one tap locks")
@@ -711,14 +757,13 @@ class Page:
         if asked:
             await self.page.screenshot(path=self.directory / "page-confirm-button.png")
             await self.answer("Cancel")
-            check(devices.presses() == presses, "canceling does not press")
             await self.tap(BUTTON["name"])
             await self.answer("OK")
 
         async def pressed():
             return devices.presses() == presses + 1
 
-        check(await until(pressed, 15), "confirming presses once", devices.presses() - presses)
+        check(await until(pressed, 15), "confirming presses once, so canceling did not press", devices.presses() - presses)
 
         check(not await self.tap(LIGHT["name"]), "the light does not ask")
         check(await standby.state_is(LIGHT["entity_id"], "on", 15), "one tap turns the light on")
@@ -733,6 +778,23 @@ class Page:
         check(await standby.state_is(LIGHT["entity_id"], "off", 15), "and off again")
 
 
+async def collect_logs(host: Host, notifications: Notifications, directory: Path) -> None:
+    log("Collecting the container logs")
+    directory.mkdir(parents=True, exist_ok=True)
+    for service in ("ha-primary", "ha-standby", "matter-primary", "matter-standby", "light", "mosquitto"):
+        with contextlib.suppress(Exception):
+            (directory / f"{service}.log").write_text(await host.logs(service))
+    (directory / "notifications.json").write_text(json.dumps(notifications.received, indent=2))
+
+
+def remove_everything(host: Host) -> None:
+    log("Removing everything from the host")
+    if left := host.clean():
+        check(False, "nothing is left on the host", left)
+    else:
+        log("Nothing is left on the host")
+
+
 async def run(args: argparse.Namespace) -> None:
     host = Host(args.host)
     if args.clean:
@@ -741,28 +803,29 @@ async def run(args: argparse.Namespace) -> None:
     notifications = Notifications()
     stub_port = await notifications.start()
     tunnel = None
-    try:
-        with tempfile.TemporaryDirectory() as directory:
-            stage(Path(directory), host, args.fast)
-            host.upload(Path(directory))
-        tunnel = Tunnel(host, stub_port)
-        devices = Devices(tunnel.ports[MQTT_PORT])
+    with tempfile.TemporaryDirectory() as directory:
+        stage(Path(directory), host, args.fast)
+        host.claim()
+        # From here on the host has something of this run's, so nothing may get between an interrupt and the cleanup.
         try:
-            async with aiohttp.ClientSession() as session:
-                await scenario(args, host, tunnel, devices, notifications, session)
+            host.upload(Path(directory))
+            tunnel = Tunnel(host, stub_port)
+            devices = Devices(tunnel.ports[MQTT_PORT])
+            try:
+                async with aiohttp.ClientSession() as session:
+                    await scenario(args, host, tunnel, devices, notifications, session)
+            finally:
+                await devices.stop()
         finally:
-            await devices.stop()
-    finally:
-        if args.logs:
-            args.logs.mkdir(parents=True, exist_ok=True)
-            for service in ("ha-primary", "ha-standby", "matter-primary", "matter-standby", "light", "mosquitto"):
-                with contextlib.suppress(Exception):
-                    (args.logs / f"{service}.log").write_text(await host.logs(service))
-            (args.logs / "notifications.json").write_text(json.dumps(notifications.received, indent=2))
-        log("Removing everything from the host")
-        host.clean()
-        if tunnel:
-            tunnel.close()
+            try:
+                if args.logs:
+                    await collect_logs(host, notifications, args.logs)
+            finally:
+                try:
+                    remove_everything(host)
+                finally:
+                    if tunnel:
+                        tunnel.close()
 
 
 async def main() -> int:
