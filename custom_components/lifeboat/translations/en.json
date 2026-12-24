@@ -1,13 +1,20 @@
 {
   "config": {
     "error": {
-      "invalid_notify_action": "Each notify action must have the form notify.name."
+      "invalid_notify_action": "Each notify action must have the form notify.name.",
+      "invalid_url": "Enter a URL that starts with http:// or https://.",
+      "cannot_connect": "Could not connect to the standby.",
+      "invalid_auth": "The standby rejected the token.",
+      "not_admin": "The token does not belong to an administrator.",
+      "lifeboat_missing": "Lifeboat is not installed and set up as a standby there.",
+      "protocol": "The two instances run incompatible versions of Lifeboat. Update the older one."
     },
     "step": {
       "user": {
         "title": "Set up Lifeboat",
         "description": "What is this Home Assistant instance?",
         "menu_options": {
+          "primary": "Primary: the main server, which reports to the standby",
           "standby": "Standby: watches the main server and alerts when it is down"
         }
       },
@@ -21,7 +28,52 @@
           "notify_actions": "Who is told when the main server goes down or comes back.",
           "away_hint": "Added to the outage alert, for example how to reach this instance away from home."
         }
+      },
+      "primary": {
+        "title": "Primary",
+        "data": {
+          "url": "Standby URL",
+          "token": "Standby access token",
+          "label": "Label",
+          "address": "This server's address",
+          "router_host": "Router address"
+        },
+        "data_description": {
+          "url": "The standby's Home Assistant, for example http://standby.local:8123.",
+          "token": "A long-lived access token of an administrator on the standby.",
+          "label": "Devices with this label are kept controllable from the standby.",
+          "address": "The URL at which the standby reaches this server.",
+          "router_host": "Optional. The standby raises no outage alert while the router is unreachable too."
+        }
+      },
+      "reconfigure": {
+        "title": "Primary",
+        "data": {
+          "url": "Standby URL",
+          "label": "Label",
+          "address": "This server's address",
+          "router_host": "Router address"
+        },
+        "data_description": {
+          "url": "The standby's Home Assistant, for example http://standby.local:8123.",
+          "label": "Devices with this label are kept controllable from the standby.",
+          "address": "The URL at which the standby reaches this server.",
+          "router_host": "Optional. The standby raises no outage alert while the router is unreachable too."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to the standby again",
+        "description": "The standby no longer accepts the access token.",
+        "data": {
+          "token": "Standby access token"
+        },
+        "data_description": {
+          "token": "A long-lived access token of an administrator on the standby."
+        }
       }
+    },
+    "abort": {
+      "standby_reconfigure": "A standby is changed with Configure."
     }
   },
   "options": {
@@ -53,6 +105,14 @@
     "no_notify_actions": {
       "title": "Nobody is told about an outage",
       "description": "Lifeboat has no notify action, so it cannot alert you when the main server goes down. Choose at least one in the Lifeboat options."
+    },
+    "standby_unreachable": {
+      "title": "The standby cannot be reached",
+      "description": "Lifeboat has not reached the standby for 10 minutes. Outage alerts and control from the standby may not work. Check that the standby is running and can be reached from here."
+    },
+    "protocol_mismatch": {
+      "title": "The standby runs an incompatible version",
+      "description": "The two instances run incompatible versions of Lifeboat. Outages are still detected, but nothing else is kept up to date. Update the older one."
     }
   }
 }

@@ -1,0 +1,312 @@
+"""Tests for the primary's link to the standby."""
+
+import asyncio
+import logging
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+
+from custom_components.lifeboat.const import DOMAIN
+from custom_components.lifeboat.link import HelloInfo, StandbyError, StandbyLink, StandbyUnavailable
+
+from .fake_standby import TOKEN, FakeStandby, Pauses, until
+
+
+async def set_up(hass: HomeAssistant, entry: MockConfigEntry) -> StandbyLink:
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry.runtime_data
+
+
+@pytest.fixture
+async def link(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby) -> StandbyLink:
+    """A primary that is connected and has sent its first heartbeat."""
+    link = await set_up(hass, primary_entry)
+    await until(lambda: "heartbeat" in server.types())
+    return link
+
+
+async def later(hass: HomeAssistant, seconds: float) -> None:
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    await hass.async_block_till_done()
+
+
+async def reconnect(server: FakeStandby, pauses: Pauses) -> None:
+    """Drop the connection, and end the delay before the next attempt once the link has noticed."""
+    await server.drop()
+    await until(lambda: pauses.lengths[-1:] == [5])
+    await pauses.end()
+
+
+def issue(hass: HomeAssistant, issue_id: str) -> ir.IssueEntry | None:
+    return ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+
+
+def reauth_flows(hass: HomeAssistant) -> list[dict[str, Any]]:
+    return [flow for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN) if flow["context"]["source"] == "reauth"]
+
+
+async def test_hello_then_a_heartbeat_every_30_s(link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+    hello = server.received[0]
+    del hello["id"]
+    assert hello == {"type": "lifeboat/hello", "protocol": 1, "primary_name": "noir", "primary_host": "primary.test", "primary_port": 8123, "router_host": "router.test"}
+    assert link.connected
+    assert link.info == HelloInfo(protocol=1, ha_version="2026.12.3", integrations=["matter"], matter_fabric="0000000000000ABC", matter_label="Lifeboat")
+    for count in (2, 3):
+        await pauses.end()
+        await until(lambda: server.types().count("heartbeat") == count)
+    assert pauses.lengths[:3] == [30, 30, 30]
+
+
+async def test_optional_fields_of_hello_have_defaults(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby) -> None:
+    server.replies["lifeboat/hello"] = {"protocol": 1}
+    hass.config_entries.async_update_entry(primary_entry, data={**primary_entry.data, "router_host": ""})
+    link = await set_up(hass, primary_entry)
+    await until(lambda: link.connected)
+    assert link.info == HelloInfo(protocol=1, ha_version="", integrations=[], matter_fabric=None, matter_label=None)
+    assert "router_host" not in server.received[0]
+
+
+async def test_reconnect_delays(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/hello"] = "not_standby"
+    link = await set_up(hass, primary_entry)
+    for _ in range(6):
+        await pauses.end()
+    await until(lambda: len(pauses.lengths) == 7)
+    assert pauses.lengths == [5, 10, 20, 40, 60, 60, 60]
+    assert not link.connected
+
+    server.replies["lifeboat/hello"] = {"protocol": 1}
+    await pauses.end()
+    await until(lambda: link.connected)
+    # The delay starts over after a successful hello.
+    pauses.lengths.clear()
+    await server.drop()
+    await until(lambda: pauses.lengths[-1:] == [5])
+    assert not link.connected
+
+
+@pytest.mark.parametrize("code", ["not_standby", "unknown_command"])
+async def test_a_standby_without_the_role_is_retried(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses, code: str) -> None:
+    server.replies["lifeboat/hello"] = code
+    await set_up(hass, primary_entry)
+    await pauses.end()
+    await until(lambda: server.connections == 2)
+    assert not reauth_flows(hass)
+
+
+@pytest.mark.parametrize("hangs", [False, True])
+async def test_setup_does_not_wait_for_the_standby(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, hangs: bool) -> None:
+    if hangs:
+        server.silent_auth = True
+    else:
+        await server.close()
+    async with asyncio.timeout(1):
+        link = await set_up(hass, primary_entry)
+    assert primary_entry.state is ConfigEntryState.LOADED
+    assert not link.connected and link.info is None
+    with pytest.raises(StandbyUnavailable):
+        await link.call("lifeboat/test")
+    async with asyncio.timeout(1):
+        assert await hass.config_entries.async_unload(primary_entry.entry_id)
+
+
+async def test_unreachable_for_10_minutes_is_an_issue(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/hello"] = "not_standby"
+    link = await set_up(hass, primary_entry)
+    await later(hass, 590)
+    assert issue(hass, "standby_unreachable") is None
+    await later(hass, 601)
+    assert issue(hass, "standby_unreachable").severity is ir.IssueSeverity.WARNING
+
+    server.replies["lifeboat/hello"] = {"protocol": 1}
+    await pauses.end()
+    await until(lambda: link.connected)
+    assert issue(hass, "standby_unreachable") is None
+    # Connected, so no amount of waiting raises it; the count starts when the connection is lost.
+    await later(hass, 601)
+    assert issue(hass, "standby_unreachable") is None
+    await server.drop()
+    await until(lambda: not link.connected)
+    await later(hass, 601)
+    assert issue(hass, "standby_unreachable") is not None
+
+
+async def test_stopping_home_assistant_says_goodbye(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:
+    async with asyncio.timeout(2):
+        await hass.async_stop()
+    assert server.types() == ["hello", "heartbeat", "goodbye"]
+    assert not link.connected
+
+
+async def test_unload_says_goodbye_and_clears_up(hass: HomeAssistant, primary_entry: MockConfigEntry, link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/hello"] = {"protocol": 2}
+    await reconnect(server, pauses)
+    await until(lambda: issue(hass, "protocol_mismatch") and server.types().count("heartbeat") == 2)
+    assert await hass.config_entries.async_unload(primary_entry.entry_id)
+    assert server.types()[-1] == "goodbye"
+    assert issue(hass, "protocol_mismatch") is None
+    connections = server.connections
+    await later(hass, 3600)
+    await asyncio.sleep(0.05)
+    assert server.connections == connections
+    assert server.types()[-1] == "goodbye"
+    assert issue(hass, "standby_unreachable") is None
+
+
+async def test_removing_the_entry_clears_the_issues(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby) -> None:
+    server.replies["lifeboat/hello"] = "not_standby"
+    await set_up(hass, primary_entry)
+    await later(hass, 601)
+    assert issue(hass, "standby_unreachable") is not None
+    await hass.config_entries.async_remove(primary_entry.entry_id)
+    assert issue(hass, "standby_unreachable") is None
+
+
+async def test_goodbye_is_given_up_after_5_s(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:
+    server.replies["lifeboat/goodbye"] = None
+    stopping = hass.async_create_task(link.stop())
+    await until(lambda: server.types()[-1] == "goodbye")
+    assert not stopping.done()
+    # Less than the limit, because closing the socket has to fit in it too.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=4))
+    async with asyncio.timeout(2):
+        await stopping
+
+
+async def test_call(link: StandbyLink, server: FakeStandby) -> None:
+    server.replies["lifeboat/adopt_matter"] = {"node_id": 7}
+    assert await link.call("lifeboat/adopt_matter", timeout=300, code="123") == {"node_id": 7}
+    sent = server.received[-1]
+    del sent["id"]
+    assert sent == {"type": "lifeboat/adopt_matter", "code": "123"}
+
+    server.replies["lifeboat/test"] = "boom"
+    with pytest.raises(StandbyError) as error:
+        await link.call("lifeboat/test")
+    assert (error.value.code, error.value.message) == ("boom", "refused: boom")
+    assert link.connected
+
+
+async def test_a_call_times_out(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:
+    server.replies["lifeboat/test"] = None
+    call = hass.async_create_task(link.call("lifeboat/test"))
+    await until(lambda: server.types()[-1] == "test")
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    with pytest.raises(StandbyUnavailable):
+        await call
+
+
+async def test_heartbeats_continue_during_a_long_call(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/adopt_matter"] = None
+    call = hass.async_create_task(link.call("lifeboat/adopt_matter", timeout=300))
+    await until(lambda: server.types()[-1] == "adopt_matter")
+    await pauses.end()
+    await until(lambda: server.types()[-1] == "heartbeat")
+    assert not call.done()
+    await server.drop()
+    async with asyncio.timeout(1):
+        with pytest.raises(StandbyUnavailable):
+            await call
+
+
+async def test_stopping_fails_calls_in_flight(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:
+    server.replies["lifeboat/test"] = None
+    call = hass.async_create_task(link.call("lifeboat/test", timeout=300))
+    await until(lambda: server.types()[-1] == "test")
+    async with asyncio.timeout(1):
+        await link.stop()
+        with pytest.raises(StandbyUnavailable):
+            await call
+    with pytest.raises(StandbyUnavailable):
+        await link.call("lifeboat/test")
+    assert server.types()[-1] == "goodbye"
+
+
+async def test_not_paired_sends_hello_again(link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/heartbeat"] = "not_paired"
+    await pauses.end()
+    await until(lambda: server.types() == ["hello", "heartbeat", "heartbeat", "hello"])
+    server.replies["lifeboat/heartbeat"] = {}
+    await pauses.end()
+    await until(lambda: len(server.types()) == 5)
+    assert server.types()[-1] == "heartbeat"
+    assert server.connections == 1
+    assert pauses.lengths[:2] == [30, 30]
+
+
+@pytest.mark.parametrize("reply", ["not_standby", None])
+async def test_a_failed_heartbeat_reconnects(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, pauses: Pauses, reply: str | None) -> None:
+    server.replies["lifeboat/heartbeat"] = reply
+    await pauses.end()
+    await until(lambda: server.types().count("heartbeat") == 2)
+    if reply is None:
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await until(lambda: pauses.lengths[-1] == 5)
+    assert not link.connected
+    server.replies["lifeboat/heartbeat"] = {}
+    await pauses.end()
+    await until(lambda: link.connected)
+    assert server.connections == 2
+
+
+async def test_a_rejected_token_starts_reauth_and_stops_trying(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    server.token = "another"
+    link = await set_up(hass, primary_entry)
+    await until(lambda: reauth_flows(hass))
+    await later(hass, 60)
+    await asyncio.sleep(0.05)
+    assert server.connections == 1
+    assert pauses.lengths == []
+    assert not link.connected
+
+    server.token = TOKEN
+    result = await hass.config_entries.flow.async_configure(reauth_flows(hass)[0]["flow_id"], {"token": TOKEN})
+    assert result["reason"] == "reauth_successful"
+    await hass.async_block_till_done()
+    await until(lambda: primary_entry.runtime_data.connected)
+
+
+async def test_a_protocol_mismatch_keeps_only_heartbeats(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/hello"] = {"protocol": 2}
+    link = await set_up(hass, primary_entry)
+    await until(lambda: "heartbeat" in server.types())
+    assert link.connected
+    assert issue(hass, "protocol_mismatch").severity is ir.IssueSeverity.ERROR
+    with pytest.raises(StandbyError) as error:
+        await link.call("lifeboat/test")
+    assert error.value.code == "protocol"
+    await pauses.end()
+    await until(lambda: server.types().count("heartbeat") == 2)
+    assert "test" not in server.types()
+
+    server.replies["lifeboat/hello"] = {"protocol": 1}
+    await reconnect(server, pauses)
+    await until(lambda: link.info.protocol == 1)
+    assert issue(hass, "protocol_mismatch") is None
+    await link.call("lifeboat/test")
+
+
+async def test_on_connected(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, pauses: Pauses, caplog: pytest.LogCaptureFixture) -> None:
+    connected: list[bool] = []
+    removed: list[bool] = []
+
+    def broken() -> None:
+        raise ValueError("broken callback")
+
+    link.on_connected(broken)
+    link.on_connected(lambda: connected.append(link.connected))
+    link.on_connected(lambda: removed.append(True))()
+    await reconnect(server, pauses)
+    await until(lambda: server.types().count("heartbeat") == 2)
+    assert connected == [True]
+    assert not removed
+    assert link.connected
+    assert [record for record in caplog.records if record.levelno == logging.ERROR and record.exc_info and "broken callback" in str(record.exc_info[1])]
+    caplog.clear()

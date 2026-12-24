@@ -1,0 +1,318 @@
+"""The primary's WebSocket connection to the standby."""
+
+import asyncio
+import logging
+from asyncio import sleep
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field, fields
+from datetime import datetime
+from itertools import count
+from typing import Any, Self
+
+import aiohttp
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_TOKEN, CONF_URL
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_call_later
+from yarl import URL
+
+from .const import (
+    CALL_TIMEOUT,
+    CLOSE_TIMEOUT,
+    CONF_ADDRESS,
+    CONF_ROUTER_HOST,
+    DOMAIN,
+    GOODBYE_TIMEOUT,
+    HEARTBEAT_INTERVAL,
+    PROTOCOL,
+    RECONNECT_FIRST,
+    RECONNECT_MAX,
+    UNREACHABLE_AFTER,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+UNREACHABLE_ISSUE = "standby_unreachable"
+PROTOCOL_ISSUE = "protocol_mismatch"
+# What is still sent to a standby that speaks another protocol: outage alerts matter most.
+_ANY_PROTOCOL = ("lifeboat/heartbeat", "lifeboat/goodbye")
+
+type PrimaryConfigEntry = ConfigEntry[StandbyLink]
+
+
+class StandbyUnavailable(Exception):
+    """The standby cannot be reached, or the connection was lost."""
+
+
+class InvalidAuth(StandbyUnavailable):
+    """The standby rejected the token."""
+
+
+class StandbyError(Exception):
+    """The standby answered with an error."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class HelloInfo:
+    """What the standby said about itself."""
+
+    protocol: int = 0
+    ha_version: str = ""
+    integrations: list[str] = field(default_factory=list)
+    matter_fabric: str | None = None
+    matter_label: str | None = None
+
+    @classmethod
+    def from_reply(cls, reply: Mapping[str, Any]) -> Self:
+        known = {item.name for item in fields(cls)}
+        return cls(**{key: value for key, value in reply.items() if key in known})
+
+
+class Connection:
+    """One authenticated WebSocket connection."""
+
+    def __init__(self, hass: HomeAssistant, socket: aiohttp.ClientWebSocketResponse) -> None:
+        self._socket = socket
+        self._ids = count(1)
+        # A result of None means the connection was lost before the reply came.
+        self._replies: dict[int, asyncio.Future[dict[str, Any] | None]] = {}
+        # Ends when the connection does.
+        self.reader = hass.async_create_background_task(self._read(), f"{DOMAIN} reader")
+
+    @classmethod
+    async def open(cls, hass: HomeAssistant, url: str, token: str) -> Self:
+        """Connect and authenticate."""
+        socket = None
+        try:
+            async with asyncio.timeout(CALL_TIMEOUT):
+                socket = await async_get_clientsession(hass).ws_connect(f"{url}/api/websocket", timeout=aiohttp.ClientWSTimeout(ws_close=CLOSE_TIMEOUT))
+                await socket.receive_json()
+                await socket.send_json({"type": "auth", "access_token": token})
+                answer = (await socket.receive_json())["type"]
+            if answer == "auth_invalid":
+                raise InvalidAuth("The standby rejected the token")
+            if answer != "auth_ok":
+                raise StandbyUnavailable("Not a Home Assistant WebSocket API")
+        # TypeError, KeyError and ValueError are what a server that is not Home Assistant produces.
+        except (aiohttp.ClientError, OSError, TypeError, KeyError, ValueError) as err:
+            await _close(socket)
+            raise StandbyUnavailable(f"Could not connect: {type(err).__name__}") from None
+        except BaseException:
+            await _close(socket)
+            raise
+        return cls(hass, socket)
+
+    @property
+    def lost(self) -> bool:
+        return self.reader.done()
+
+    async def call(self, command: str, timeout: float, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Send one command and wait for its reply."""
+        if self.lost:
+            raise StandbyUnavailable("Not connected")
+        number = next(self._ids)
+        reply = self._replies[number] = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(timeout):
+                await self._socket.send_json({**data, "id": number, "type": command})
+                message = await reply
+        except (aiohttp.ClientError, OSError) as err:  # OSError includes TimeoutError.
+            raise StandbyUnavailable(f"{command} failed: {type(err).__name__}") from None
+        finally:
+            del self._replies[number]
+        if message is None:
+            raise StandbyUnavailable(f"Connection lost during {command}")
+        if not message.get("success"):
+            error = message.get("error") or {}
+            raise StandbyError(error.get("code", "unknown"), error.get("message", ""))
+        return message.get("result") or {}
+
+    async def close(self) -> None:
+        self.fail_calls()
+        try:
+            await _close(self._socket)
+        finally:
+            self.reader.cancel()
+        await asyncio.wait([self.reader])
+
+    @callback
+    def fail_calls(self) -> None:
+        """Fail every call in flight."""
+        for reply in self._replies.values():
+            if not reply.done():
+                reply.set_result(None)
+
+    async def _read(self) -> None:
+        try:
+            async for frame in self._socket:
+                if frame.type is not aiohttp.WSMsgType.TEXT:
+                    continue
+                message = frame.json()
+                if (reply := self._replies.get(message.get("id"))) and not reply.done():
+                    reply.set_result(message)
+        except (aiohttp.ClientError, OSError, TypeError, ValueError, AttributeError) as err:
+            _LOGGER.debug("Reading from the standby failed: %s", type(err).__name__)
+        finally:
+            self.fail_calls()
+
+
+async def _close(socket: aiohttp.ClientWebSocketResponse | None) -> None:
+    if socket is not None:
+        with suppress(aiohttp.ClientError, OSError):
+            await socket.close()
+
+
+async def async_hello(hass: HomeAssistant, connection: Connection, data: Mapping[str, Any]) -> HelloInfo:
+    """Tell the standby who we are and learn who it is."""
+    address = URL(data[CONF_ADDRESS])
+    message: dict[str, Any] = {"protocol": PROTOCOL, "primary_name": hass.config.location_name, "primary_host": address.host, "primary_port": address.port}
+    if router_host := data.get(CONF_ROUTER_HOST):
+        message["router_host"] = router_host
+    return HelloInfo.from_reply(await connection.call("lifeboat/hello", CALL_TIMEOUT, message))
+
+
+class StandbyLink:
+    """Keep a connection to the standby and send it heartbeats."""
+
+    def __init__(self, hass: HomeAssistant, entry: PrimaryConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.connected = False
+        # Kept after the connection is lost.
+        self.info: HelloInfo | None = None
+        self._connection: Connection | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._listeners: list[Callable[[], None]] = []
+        self._cancel_unreachable: CALLBACK_TYPE | None = None
+        self._delay = RECONNECT_FIRST
+        self._stopped = False
+
+    async def start(self) -> None:
+        """Connect in the background: the standby must never hold up the primary."""
+        self._expect_connection()
+        self._task = self.entry.async_create_background_task(self.hass, self._run(), f"{DOMAIN} link")
+
+    async def stop(self) -> None:
+        """Say goodbye and end everything, waiting at most 5 s."""
+        if self._stopped:
+            return
+        self._stopped = True
+        connection = self._connection
+        if connection is not None:
+            connection.fail_calls()
+        try:
+            async with asyncio.timeout(GOODBYE_TIMEOUT):
+                if self._task is not None:
+                    # Before the goodbye, so that no heartbeat can follow and cancel it.
+                    self._task.cancel()
+                    await asyncio.wait([self._task])
+                if connection is not None:
+                    try:
+                        if self.connected:
+                            # Closing afterwards has to fit in the same limit.
+                            await connection.call("lifeboat/goodbye", GOODBYE_TIMEOUT - CLOSE_TIMEOUT, {})
+                    finally:
+                        await connection.close()
+        except (StandbyUnavailable, StandbyError, TimeoutError) as err:
+            _LOGGER.debug("Could not say goodbye to the standby: %s", err)
+        self.connected = False
+        if self._cancel_unreachable is not None:
+            self._cancel_unreachable()
+            self._cancel_unreachable = None
+        for issue_id in (UNREACHABLE_ISSUE, PROTOCOL_ISSUE):
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    async def call(self, command: str, *, timeout: float = CALL_TIMEOUT, **fields: Any) -> dict[str, Any]:
+        """Run a command on the standby."""
+        if self._stopped or not self.connected:
+            raise StandbyUnavailable("Not connected to the standby")
+        if command not in _ANY_PROTOCOL and self.info.protocol != PROTOCOL:
+            raise StandbyError("protocol", "The standby runs an incompatible version of Lifeboat")
+        return await self._connection.call(command, timeout, fields)
+
+    @callback
+    def on_connected(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
+        """Call the listener after each successful hello."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await self._session()
+            except InvalidAuth:
+                # More attempts would only trip the standby's failed-login warnings. Reauth reloads the entry.
+                self.entry.async_start_reauth(self.hass)
+                return
+            except (StandbyUnavailable, StandbyError) as err:
+                _LOGGER.debug("No connection to the standby: %s", err)
+            # Losing the standby must never end the link.
+            except Exception:
+                _LOGGER.exception("Unexpected error in the link to the standby")
+            await sleep(self._delay)
+            self._delay = min(self._delay * 2, RECONNECT_MAX)
+
+    async def _session(self) -> None:
+        """Connect once and send heartbeats until the connection is lost."""
+        connection = self._connection = await Connection.open(self.hass, self.entry.data[CONF_URL], self.entry.data[CONF_TOKEN])
+        try:
+            await self._hello(connection)
+            while not connection.lost:
+                try:
+                    await connection.call("lifeboat/heartbeat", CALL_TIMEOUT, {})
+                except StandbyError as err:
+                    if err.code != "not_paired":
+                        raise
+                    # The standby lost what it knew about us.
+                    await self._hello(connection)
+                await self._pause(connection)
+        finally:
+            # When stopping, the connection still has a goodbye to carry.
+            if not self._stopped:
+                self.connected = False
+                self._expect_connection()
+                await connection.close()
+
+    async def _pause(self, connection: Connection) -> None:
+        """Wait for the next heartbeat, or for the connection to drop."""
+        pause = asyncio.ensure_future(sleep(HEARTBEAT_INTERVAL))
+        try:
+            await asyncio.wait([pause, connection.reader], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            pause.cancel()
+
+    async def _hello(self, connection: Connection) -> None:
+        self.info = await async_hello(self.hass, connection, self.entry.data)
+        self.connected = True
+        self._delay = RECONNECT_FIRST
+        if self._cancel_unreachable is not None:
+            self._cancel_unreachable()
+            self._cancel_unreachable = None
+        ir.async_delete_issue(self.hass, DOMAIN, UNREACHABLE_ISSUE)
+        if self.info.protocol == PROTOCOL:
+            ir.async_delete_issue(self.hass, DOMAIN, PROTOCOL_ISSUE)
+        else:
+            ir.async_create_issue(self.hass, DOMAIN, PROTOCOL_ISSUE, is_fixable=False, severity=ir.IssueSeverity.ERROR, translation_key=PROTOCOL_ISSUE)
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except Exception:
+                _LOGGER.exception("Error in a callback for the connection to the standby")
+
+    @callback
+    def _expect_connection(self) -> None:
+        """Raise an issue unless a hello succeeds in time. Failed attempts do not restart the count."""
+        if self._cancel_unreachable is None:
+            self._cancel_unreachable = async_call_later(self.hass, UNREACHABLE_AFTER, self._async_unreachable)
+
+    @callback
+    def _async_unreachable(self, _now: datetime) -> None:
+        ir.async_create_issue(self.hass, DOMAIN, UNREACHABLE_ISSUE, is_fixable=False, severity=ir.IssueSeverity.WARNING, translation_key=UNREACHABLE_ISSUE)

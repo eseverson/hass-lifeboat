@@ -1,5 +1,6 @@
 """Tests for the config and options flows."""
 
+import probatio
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -8,11 +9,13 @@ from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.lifeboat.const import DOMAIN
 
+from .fake_standby import TOKEN, FakeStandby, until
+
 
 async def start_standby(hass: HomeAssistant):
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     assert result["type"] is FlowResultType.MENU
-    assert result["menu_options"] == ["standby"]
+    assert result["menu_options"] == ["primary", "standby"]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "standby"})
     assert result["type"] is FlowResultType.FORM
     return result
@@ -90,3 +93,119 @@ async def test_the_options_refuse_an_action_that_is_not_notify(hass: HomeAssista
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"notify_actions": "invalid_notify_action"}
     assert standby.options["notify_actions"] == ["notify.phone"]
+
+
+async def start_primary(hass: HomeAssistant):
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "primary"})
+    assert result["type"] is FlowResultType.FORM
+    return result
+
+
+def primary_input(server: FakeStandby, **changes: str) -> dict[str, str]:
+    return {"url": f"{server.url}/", "token": TOKEN, "address": "https://primary.test", "router_host": " router.test ", **changes}
+
+
+def suggestions(result) -> dict[str, str]:
+    return {str(key): key.description["suggested_value"] for key in result["data_schema"].schema if key.description}
+
+
+async def test_the_address_defaults_to_the_internal_url(hass: HomeAssistant) -> None:
+    await hass.config.async_update(internal_url="http://192.0.2.10:8123")
+    result = await start_primary(hass)
+    defaults = {str(key): key.default() for key in result["data_schema"].schema if key.default is not probatio.UNDEFINED}
+    assert defaults == {"label": "critical", "address": "http://192.0.2.10:8123", "router_host": ""}
+
+
+async def test_primary_entry(hass: HomeAssistant, server: FakeStandby, pauses) -> None:
+    hass.config.location_name = "noir"
+    result = await start_primary(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server, label=" "))
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == {"role": "primary", "url": server.url, "token": TOKEN, "label": "critical", "address": "https://primary.test", "router_host": "router.test"}
+    assert result["options"] == {}
+    hello = server.received[0]
+    assert (hello["primary_name"], hello["primary_host"], hello["primary_port"], hello["router_host"]) == ("noir", "primary.test", 443, "router.test")
+    await hass.async_block_till_done()
+    assert not result["result"].supports_options
+    await until(lambda: "heartbeat" in server.types())
+
+
+@pytest.mark.parametrize(
+    ("broken", "error"),
+    [
+        ({"down": True}, "cannot_connect"),
+        ({"token": "another"}, "invalid_auth"),
+        ({"hello": "unauthorized"}, "not_admin"),
+        ({"hello": "unknown_command"}, "lifeboat_missing"),
+        ({"hello": "not_standby"}, "lifeboat_missing"),
+        ({"hello": "something_else"}, "cannot_connect"),
+        ({"hello": {"protocol": 2}}, "protocol"),
+    ],
+)
+async def test_primary_errors(hass: HomeAssistant, server: FakeStandby, pauses, broken: dict, error: str) -> None:
+    good = (server.token, dict(server.replies))
+    server.token = broken.get("token", server.token)
+    if "hello" in broken:
+        server.replies["lifeboat/hello"] = broken["hello"]
+    user_input = primary_input(server)
+    if "down" in broken:
+        user_input["url"] = "http://127.0.0.1:1"
+    result = await start_primary(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": error}
+    # What was typed stays, except the token, which must not be sent back.
+    assert suggestions(result)["address"] == "https://primary.test"
+    assert "token" not in suggestions(result)
+
+    server.token, server.replies = good
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server))
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("field", ["url", "address"])
+@pytest.mark.parametrize("value", ["primary.test:8123", "ftp://primary.test", "http://", "http://bad host"])
+async def test_primary_urls_are_checked(hass: HomeAssistant, server: FakeStandby, field: str, value: str) -> None:
+    result = await start_primary(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server, **{field: value}))
+    assert result["errors"] == {field: "invalid_url"}
+    assert server.connections == 0
+
+
+async def test_reauth_asks_only_for_the_token(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:
+    server.token = "new-token"
+    result = await primary_entry.start_reauth_flow(hass)
+    assert [str(key) for key in result["data_schema"].schema] == ["token"]
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"token": TOKEN})
+    assert result["errors"] == {"base": "invalid_auth"}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"token": "new-token"})
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "reauth_successful")
+    assert primary_entry.data["token"] == "new-token"
+    assert primary_entry.data["address"] == "http://primary.test:8123"
+    await hass.async_block_till_done()
+
+
+async def test_reauth_works_with_an_incompatible_standby(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:
+    server.replies["lifeboat/hello"] = {"protocol": 2}
+    result = await primary_entry.start_reauth_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"token": TOKEN})
+    assert result["reason"] == "reauth_successful"
+    await hass.async_block_till_done()
+
+
+async def test_reconfigure_changes_everything_but_the_token(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:
+    result = await primary_entry.start_reconfigure_flow(hass)
+    assert [str(key) for key in result["data_schema"].schema] == ["url", "label", "address", "router_host"]
+    assert suggestions(result) == {"url": server.url, "label": "critical", "address": "http://primary.test:8123", "router_host": "router.test"}
+    # An emptied router field is left out of the input.
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"url": server.url, "label": "vital", "address": "http://moved.test:8123"})
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "reconfigure_successful")
+    assert dict(primary_entry.data) == {"role": "primary", "url": server.url, "token": TOKEN, "label": "vital", "address": "http://moved.test:8123", "router_host": ""}
+    await hass.async_block_till_done()
+
+
+async def test_a_standby_cannot_be_reconfigured(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    result = await standby.start_reconfigure_flow(hass)
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "standby_reconfigure")

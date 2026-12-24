@@ -1,6 +1,7 @@
 """Shared fixtures: a standby with a clock and a network the tests control."""
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -12,6 +13,8 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.lifeboat.const import DOMAIN
+
+from .fake_standby import TOKEN, FakeStandby, Pauses
 
 HELLO = {
     "type": "lifeboat/hello",
@@ -89,3 +92,33 @@ async def primary(hass: HomeAssistant, hass_ws_client, standby: MockConfigEntry)
         return reply
 
     return send
+
+
+@pytest.fixture
+async def server(socket_enabled: None, caplog: pytest.LogCaptureFixture):
+    """A standby for the primary to connect to. No test may log its token."""
+    caplog.set_level(logging.DEBUG, "custom_components.lifeboat")
+    caplog.set_level(logging.DEBUG, "homeassistant")
+    server = FakeStandby()
+    await server.start()
+    yield server
+    await server.close()
+    for when in ("setup", "call"):
+        assert not [record for record in caplog.get_records(when) if TOKEN in caplog.handler.format(record)]
+
+
+@pytest.fixture
+def pauses():
+    pauses = Pauses()
+    with patch("custom_components.lifeboat.link.sleep", pauses):
+        yield pauses
+
+
+@pytest.fixture
+def primary_entry(hass: HomeAssistant, server: FakeStandby, pauses: Pauses) -> MockConfigEntry:
+    """A primary's config entry, not yet set up."""
+    hass.config.location_name = "noir"
+    data = {"role": "primary", "url": server.url, "token": TOKEN, "label": "critical", "address": "http://primary.test:8123", "router_host": "router.test"}
+    entry = MockConfigEntry(domain=DOMAIN, title="Lifeboat primary", data=data)
+    entry.add_to_hass(hass)
+    return entry

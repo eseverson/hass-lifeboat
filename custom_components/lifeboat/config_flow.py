@@ -1,14 +1,23 @@
 """Set up Lifeboat: pick a role, then configure it."""
 
 import re
+from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any
 
 import probatio as vol
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE, ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.const import CONF_TOKEN, CONF_URL
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, TextSelector
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.network import NoURLAvailableError, get_url
+from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, TextSelector, TextSelectorConfig, TextSelectorType
 
-from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, ROLE_STANDBY
+from .const import CONF_ADDRESS, CONF_AWAY_HINT, CONF_LABEL, CONF_NOTIFY_ACTIONS, CONF_ROLE, CONF_ROUTER_HOST, DEFAULT_LABEL, DOMAIN, PROTOCOL, ROLE_PRIMARY, ROLE_STANDBY
+from .link import Connection, InvalidAuth, StandbyError, StandbyUnavailable, async_hello
+
+_TOKEN_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+_ERROR_CODES = {"unauthorized": "not_admin", "unknown_command": "lifeboat_missing", "not_standby": "lifeboat_missing"}
 
 
 def _standby_schema(hass: HomeAssistant) -> vol.Schema:
@@ -29,13 +38,107 @@ def _standby_errors(user_input: dict[str, Any]) -> dict[str, str]:
     return {CONF_NOTIFY_ACTIONS: "invalid_notify_action"}
 
 
+def _primary_schema(hass: HomeAssistant, with_token: bool) -> vol.Schema:
+    address = vol.UNDEFINED
+    with suppress(NoURLAvailableError):
+        address = get_url(hass, allow_external=False, allow_cloud=False, allow_ip=True)
+    token: dict[Any, Any] = {vol.Required(CONF_TOKEN): _TOKEN_SELECTOR} if with_token else {}
+    return vol.Schema(
+        {
+            vol.Required(CONF_URL): TextSelector(),
+            **token,
+            vol.Required(CONF_LABEL, default=DEFAULT_LABEL): TextSelector(),
+            vol.Required(CONF_ADDRESS, default=address): TextSelector(),
+            vol.Optional(CONF_ROUTER_HOST, default=""): TextSelector(),
+        }
+    )
+
+
+def _clean(user_input: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """The input as it is stored, and the fields that are wrong."""
+    data = {key: value.strip() for key, value in user_input.items()}
+    data.setdefault(CONF_ROUTER_HOST, "")
+    data[CONF_LABEL] = data.get(CONF_LABEL) or DEFAULT_LABEL
+    errors: dict[str, str] = {}
+    for key in (CONF_URL, CONF_ADDRESS):
+        try:
+            data[key] = cv.url(data[key]).rstrip("/")
+        except vol.Invalid:
+            errors[key] = "invalid_url"
+    return data, errors
+
+
+async def _async_check_standby(hass: HomeAssistant, data: Mapping[str, Any]) -> str | None:
+    """Say hello once, and name what is wrong if it does not work."""
+    try:
+        connection = await Connection.open(hass, data[CONF_URL], data[CONF_TOKEN])
+        try:
+            info = await async_hello(hass, connection, data)
+        finally:
+            await connection.close()
+    except InvalidAuth:
+        return "invalid_auth"
+    except StandbyUnavailable:
+        return "cannot_connect"
+    except StandbyError as err:
+        return _ERROR_CODES.get(err.code, "cannot_connect")
+    return None if info.protocol == PROTOCOL else "protocol"
+
+
 class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
     """Add Lifeboat to this instance."""
 
     VERSION = 1
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return self.async_show_menu(step_id="user", menu_options=[ROLE_STANDBY])
+        return self.async_show_menu(step_id="user", menu_options=[ROLE_PRIMARY, ROLE_STANDBY])
+
+    async def async_step_primary(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            data, errors = _clean(user_input)
+            if not errors:
+                if error := await _async_check_standby(self.hass, data):
+                    errors = {"base": error}
+                else:
+                    return self.async_create_entry(title="Lifeboat primary", data={CONF_ROLE: ROLE_PRIMARY, **data})
+        return self._show_primary_form("primary", user_input or {}, errors)
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry = self._get_reconfigure_entry()
+        # Home Assistant offers this for every entry of an integration that has the step.
+        if entry.data[CONF_ROLE] != ROLE_PRIMARY:
+            return self.async_abort(reason="standby_reconfigure")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            data, errors = _clean(user_input)
+            if not errors:
+                if error := await _async_check_standby(self.hass, {**entry.data, **data}):
+                    errors = {"base": error}
+                else:
+                    return self.async_update_reload_and_abort(entry, data_updates=data)
+        return self._show_primary_form("reconfigure", user_input or entry.data, errors)
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            data = {CONF_TOKEN: user_input[CONF_TOKEN].strip()}
+            error = await _async_check_standby(self.hass, {**entry.data, **data})
+            # A token that works is enough here: heartbeats go on even to an incompatible standby.
+            if error in (None, "protocol"):
+                return self.async_update_reload_and_abort(entry, data_updates=data)
+            errors = {"base": error}
+        return self.async_show_form(step_id="reauth_confirm", data_schema=vol.Schema({vol.Required(CONF_TOKEN): _TOKEN_SELECTOR}), errors=errors)
+
+    def _show_primary_form(self, step_id: str, values: Mapping[str, Any], errors: dict[str, str]) -> ConfigFlowResult:
+        schema = _primary_schema(self.hass, with_token=self.source not in (SOURCE_REAUTH, SOURCE_RECONFIGURE))
+        # The token is never sent back to the browser.
+        suggested = {key: value for key, value in values.items() if key != CONF_TOKEN}
+        return self.async_show_form(step_id=step_id, data_schema=self.add_suggested_values_to_schema(schema, suggested), errors=errors)
 
     async def async_step_standby(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
@@ -43,6 +146,11 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(title="Lifeboat standby", data={CONF_ROLE: ROLE_STANDBY}, options=user_input)
         schema = self.add_suggested_values_to_schema(_standby_schema(self.hass), user_input or {})
         return self.async_show_form(step_id="standby", data_schema=schema, errors=errors)
+
+    @classmethod
+    @callback
+    def async_supports_options_flow(cls, config_entry: ConfigEntry) -> bool:
+        return config_entry.data[CONF_ROLE] == ROLE_STANDBY
 
     @staticmethod
     @callback

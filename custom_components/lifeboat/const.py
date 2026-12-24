@@ -20,8 +20,22 @@ LINK_BROKEN_AFTER: Final = 900
 
 CONF_ROLE: Final = "role"
 ROLE_STANDBY: Final = "standby"
+ROLE_PRIMARY: Final = "primary"
 CONF_NOTIFY_ACTIONS: Final = "notify_actions"
 CONF_AWAY_HINT: Final = "away_hint"
+CONF_LABEL: Final = "label"
+# Where the standby reaches the primary.
+CONF_ADDRESS: Final = "address"
+CONF_ROUTER_HOST: Final = "router_host"
+
+# The primary's side of the link, in seconds.
+CALL_TIMEOUT: Final = 30
+# Home Assistant may be stopping, so it cannot wait long.
+GOODBYE_TIMEOUT: Final = 5
+CLOSE_TIMEOUT: Final = 1
+RECONNECT_FIRST: Final = 5
+RECONNECT_MAX: Final = 60
+UNREACHABLE_AFTER: Final = 600
 
 # In seconds.
 EVALUATE_INTERVAL: Final = 15
