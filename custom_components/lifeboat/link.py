@@ -41,8 +41,6 @@ PROTOCOL_ISSUE = "protocol_mismatch"
 # What is still sent to a standby that speaks another protocol: outage alerts matter most.
 _ANY_PROTOCOL = ("lifeboat/heartbeat", "lifeboat/goodbye")
 
-type PrimaryConfigEntry = ConfigEntry[StandbyLink]
-
 
 class StandbyUnavailable(Exception):
     """The standby cannot be reached, or the connection was lost."""
@@ -171,22 +169,26 @@ async def _close(socket: aiohttp.ClientWebSocketResponse | None) -> None:
             await socket.close()
 
 
-async def async_hello(hass: HomeAssistant, connection: Connection, data: Mapping[str, Any]) -> HelloInfo:
-    """Tell the standby who we are and learn who it is."""
+def _hello_fields(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, Any]:
     address = URL(data[CONF_ADDRESS])
     message: dict[str, Any] = {"protocol": PROTOCOL, "primary_name": hass.config.location_name, "primary_host": address.host, "primary_port": address.port}
     if router_host := data.get(CONF_ROUTER_HOST):
         message["router_host"] = router_host
-    return HelloInfo.from_reply(await connection.call("lifeboat/hello", CALL_TIMEOUT, message))
+    return message
+
+
+async def async_hello(hass: HomeAssistant, connection: Connection, data: Mapping[str, Any]) -> HelloInfo:
+    """Tell the standby who we are and learn who it is."""
+    return HelloInfo.from_reply(await connection.call("lifeboat/hello", CALL_TIMEOUT, _hello_fields(hass, data)))
 
 
 class StandbyLink:
     """Keep a connection to the standby and send it heartbeats."""
 
-    def __init__(self, hass: HomeAssistant, entry: PrimaryConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
-        self.connected = False
+        self._ready = False
         # Kept after the connection is lost.
         self.info: HelloInfo | None = None
         self._connection: Connection | None = None
@@ -200,6 +202,12 @@ class StandbyLink:
         """Connect in the background: the standby must never hold up the primary."""
         self._expect_connection()
         self._task = self.entry.async_create_background_task(self.hass, self._run(), f"{DOMAIN} link")
+
+    @property
+    def connected(self) -> bool:
+        """Whether the standby can be called."""
+        # The session needs a moment to notice a lost connection. Meanwhile a failed call must not be followed by the next one.
+        return self._ready and not self._connection.lost
 
     async def stop(self) -> None:
         """Say goodbye and end everything, waiting at most 5 s."""
@@ -224,7 +232,7 @@ class StandbyLink:
                         await connection.close()
         except (StandbyUnavailable, StandbyError, TimeoutError) as err:
             _LOGGER.debug("Could not say goodbye to the standby: %s", err)
-        self.connected = False
+        self._ready = False
         if self._cancel_unreachable is not None:
             self._cancel_unreachable()
             self._cancel_unreachable = None
@@ -238,6 +246,11 @@ class StandbyLink:
         if command not in _ANY_PROTOCOL and self.info.protocol != PROTOCOL:
             raise StandbyError("protocol", "The standby runs an incompatible version of Lifeboat")
         return await self._connection.call(command, timeout, fields)
+
+    async def refresh(self) -> HelloInfo:
+        """Ask again who the standby is: its Matter server can start, or be replaced, while we stay connected."""
+        self.info = HelloInfo.from_reply(await self.call("lifeboat/hello", **_hello_fields(self.hass, self.entry.data)))
+        return self.info
 
     @callback
     def on_connected(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -279,7 +292,7 @@ class StandbyLink:
         finally:
             # When stopping, the connection still has a goodbye to carry.
             if not self._stopped:
-                self.connected = False
+                self._ready = False
                 self._expect_connection()
                 await connection.close()
 
@@ -293,7 +306,7 @@ class StandbyLink:
 
     async def _hello(self, connection: Connection) -> None:
         self.info = await async_hello(self.hass, connection, self.entry.data)
-        self.connected = True
+        self._ready = True
         self._delay = RECONNECT_FIRST
         if self._cancel_unreachable is not None:
             self._cancel_unreachable()

@@ -2,19 +2,23 @@
 
 import asyncio
 import logging
+import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.lifeboat.const import DOMAIN
 
+from .fake_matter import CODE, QR_CODE, FakeMatterClient, FakeMatterHelpers
 from .fake_standby import TOKEN, FakeStandby, Pauses
+from .home import Home
 
 HELLO = {
     "type": "lifeboat/hello",
@@ -96,7 +100,7 @@ async def primary(hass: HomeAssistant, hass_ws_client, standby: MockConfigEntry)
 
 @pytest.fixture
 async def server(socket_enabled: None, caplog: pytest.LogCaptureFixture):
-    """A standby for the primary to connect to. No test may log its token."""
+    """A standby for the primary to connect to. No test may log its token or a pairing code."""
     caplog.set_level(logging.DEBUG, "custom_components.lifeboat")
     caplog.set_level(logging.DEBUG, "homeassistant")
     server = FakeStandby()
@@ -104,7 +108,7 @@ async def server(socket_enabled: None, caplog: pytest.LogCaptureFixture):
     yield server
     await server.close()
     for when in ("setup", "call"):
-        assert not [record for record in caplog.get_records(when) if TOKEN in caplog.handler.format(record)]
+        assert not [record for record in caplog.get_records(when) if any(secret in caplog.handler.format(record) for secret in (TOKEN, CODE, QR_CODE))]
 
 
 @pytest.fixture
@@ -122,3 +126,19 @@ def primary_entry(hass: HomeAssistant, server: FakeStandby, pauses: Pauses) -> M
     entry = MockConfigEntry(domain=DOMAIN, title="Lifeboat primary", data=data)
     entry.add_to_hass(hass)
     return entry
+
+
+@pytest.fixture
+def home(hass: HomeAssistant) -> Home:
+    return Home(hass)
+
+
+@pytest.fixture
+def matter(hass: HomeAssistant, home: Home, monkeypatch: pytest.MonkeyPatch):
+    """A running Matter integration whose devices and server are fake."""
+    helpers = FakeMatterHelpers(FakeMatterClient())
+    monkeypatch.setitem(sys.modules, "homeassistant.components.matter.helpers", helpers)
+    entry = home.entry("matter")
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    yield helpers
+    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)

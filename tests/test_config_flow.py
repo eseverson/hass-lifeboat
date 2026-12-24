@@ -7,9 +7,11 @@ from pathlib import Path
 
 import probatio
 import pytest
+import yaml
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import label_registry as lr
 from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.lifeboat import config_flow
@@ -212,9 +214,45 @@ async def test_reconfigure_changes_everything_but_the_token(hass: HomeAssistant,
     await hass.async_block_till_done()
 
 
+async def test_the_label_is_created_if_it_is_missing(hass: HomeAssistant, server: FakeStandby, pauses) -> None:
+    def names() -> list[str]:
+        return [label.name for label in lr.async_get(hass).async_list_labels()]
+
+    result = await start_primary(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server, token="wrong", label="Vital"))
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert names() == []
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server, label="Vital"))
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert names() == ["Vital"]
+    await hass.async_block_till_done()
+
+    entry = result["result"]
+    for label, expected in (("vital", ["Vital"]), ("Essential", ["Vital", "Essential"])):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"url": server.url, "label": label, "address": "http://primary.test:8123"})
+        assert result["reason"] == "reconfigure_successful"
+        assert names() == expected
+        await hass.async_block_till_done()
+
+
 async def test_a_standby_cannot_be_reconfigured(hass: HomeAssistant, standby: MockConfigEntry) -> None:
     result = await standby.start_reconfigure_flow(hass)
     assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "standby_reconfigure")
+
+
+def test_every_issue_action_and_exception_has_a_string() -> None:
+    component = Path(config_flow.__file__).parent
+    strings = json.loads((component / "strings.json").read_text())
+    for name, issue in strings["issues"].items():
+        # Home Assistant shows one or the other, depending on whether the issue is fixable.
+        assert ("description" in issue) != ("fix_flow" in issue), name
+    fixable = {name for name, issue in strings["issues"].items() if "fix_flow" in issue}
+    assert fixable == {"last_slot", "standby_replaced"}
+    assert set(strings["issues"]) - fixable == {"label_missing", "no_notify_actions", "no_slot", "protocol_mismatch", "standby_unreachable"}
+    assert set(strings["exceptions"]) == {"no_pairing", "not_primary", "pairing_not_removed"}
+    actions = yaml.safe_load((component / "services.yaml").read_text())
+    assert {name: set(action["fields"]) for name, action in actions.items()} == {name: set(text["fields"]) for name, text in strings["services"].items()}
 
 
 def test_the_strings_are_exactly_the_steps_errors_and_abort_reasons() -> None:

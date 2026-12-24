@@ -1,27 +1,188 @@
-"""Every call into Home Assistant's Matter integration."""
+"""Every call into Home Assistant's Matter integration and its Matter client, for both roles."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util.hass_dict import HassKey
+
+from .const import COMMISSION_TIMEOUT, MATTER_TIMEOUT, PAIRING_TIMEOUT
+from .plan import Pairings
+
+# The Matter client library is only installed where Matter is used, so everything from it and from the integration is imported where it is needed.
+if TYPE_CHECKING:
+    from matter_server.client import MatterClient
+    from matter_server.client.models.node import MatterNode
+
+# OperationalCredentials, on the node itself.
+_SUPPORTED_FABRICS = "0/62/2"
+_COMMISSIONED_FABRICS = "0/62/3"
+_CURRENT_FABRIC_INDEX = "0/62/5"
+
+# Whether this standby is pairing a device.
+_PAIRING: HassKey[bool] = HassKey("lifeboat_pairing")
+
+
+class MatterFailed(Exception):
+    """A Matter call did not succeed. The text never quotes what was sent, which can be a pairing code."""
+
+
+class MatterNotReady(MatterFailed):
+    """Matter or the device cannot be reached right now, so nothing was tried."""
+
+
+@asynccontextmanager
+async def _calls(limit: float) -> AsyncIterator[None]:
+    """Turn every way in which a Matter call can fail into MatterFailed."""
+    try:
+        async with asyncio.timeout(limit):
+            yield
+    except asyncio.CancelledError:
+        # The client cancels its calls when it loses the server. That is a failure like any other, unless this task is being cancelled too.
+        if asyncio.current_task().cancelling():
+            raise
+        raise MatterFailed("The connection to the Matter server was lost") from None
+    except MatterFailed:
+        raise
+    except Exception as err:
+        # Any type, because the client also lets through what its parser and its connection raise.
+        raise MatterFailed(f"The Matter server or the device answered with an error ({type(err).__name__})") from None
+
+
+@callback
+def _client(hass: HomeAssistant) -> MatterClient:
+    if not hass.config_entries.async_loaded_entries("matter"):
+        raise MatterNotReady("Matter is not running")
+    from homeassistant.components.matter.helpers import get_matter  # noqa: PLC0415
+
+    return get_matter(hass).matter_client
 
 
 async def async_fabric(hass: HomeAssistant) -> tuple[str | None, str | None]:
     """The identity and label of this instance's Matter controller, as far as they can be read."""
-    if not hass.config_entries.async_loaded_entries("matter"):
+    try:
+        client = _client(hass)
+    except MatterNotReady:
         return None, None
-    # Imported here: the Matter client library is only installed where Matter is used.
-    from homeassistant.components.matter.helpers import get_matter  # noqa: PLC0415
-    from matter_server.client.exceptions import MatterClientException  # noqa: PLC0415
-    from matter_server.common.errors import MatterError  # noqa: PLC0415
-
-    client = get_matter(hass).matter_client
     if (info := client.server_info) is None:
         return None, None
     fabric = f"{info.compressed_fabric_id:016X}"
     try:
-        async with asyncio.timeout(10):
-            label = await client.get_fabric_label()
-    except (MatterClientException, MatterError, TimeoutError):
+        async with _calls(10):
+            return fabric, await client.get_fabric_label()
+    except MatterFailed:
         # An old or busy Matter server; the primary refuses to pair while the label is unknown.
-        label = None
-    return fabric, label
+        return fabric, None
+
+
+# On the primary.
+
+
+@callback
+def _node(hass: HomeAssistant, device_id: str) -> tuple[MatterClient, MatterNode]:
+    client = _client(hass)
+    from homeassistant.components.matter.helpers import node_from_ha_device_id  # noqa: PLC0415
+
+    node = None
+    # Home Assistant does not know the device, or not yet the server.
+    with suppress(HomeAssistantError, RuntimeError):
+        node = node_from_ha_device_id(hass, device_id)
+    # The client answers for an unavailable node from its cache, which is no basis for changing pairings.
+    if node is None or not node.available:
+        raise MatterNotReady("The device cannot be reached")
+    return client, node
+
+
+async def async_pairings(hass: HomeAssistant, device_id: str) -> Pairings:
+    """Read from the device which controllers it is paired with."""
+    client, node = _node(hass, device_id)
+    async with _calls(MATTER_TIMEOUT):
+        labels = {fabric.fabric_index: fabric.fabric_label for fabric in await client.get_matter_fabrics(node.node_id)}
+        own = (await client.read_attribute(node.node_id, _CURRENT_FABRIC_INDEX))[_CURRENT_FABRIC_INDEX]
+    if own not in labels:
+        raise MatterFailed("The device did not say which pairing belongs to this server")
+    return Pairings(labels, own)
+
+
+async def async_slots(hass: HomeAssistant, device_id: str) -> tuple[int, int]:
+    """How many controllers the device is paired with, and how many it supports."""
+    client, node = _node(hass, device_id)
+    async with _calls(MATTER_TIMEOUT):
+        values = await client.read_attribute(node.node_id, [_SUPPORTED_FABRICS, _COMMISSIONED_FABRICS])
+        return values[_COMMISSIONED_FABRICS], values[_SUPPORTED_FABRICS]
+
+
+async def async_open_window(hass: HomeAssistant, device_id: str) -> str:
+    """Let one more controller pair with the device, and return the code it needs."""
+    client, node = _node(hass, device_id)
+    async with _calls(MATTER_TIMEOUT):
+        return (await client.open_commissioning_window(node.node_id, timeout=PAIRING_TIMEOUT)).setup_manual_code
+
+
+async def async_remove_pairing(hass: HomeAssistant, device_id: str, fabric_index: int) -> None:
+    """Remove a pairing from the device. Only for one that plan.may_remove allows."""
+    client, node = _node(hass, device_id)
+    async with _calls(MATTER_TIMEOUT):
+        await client.remove_matter_fabric(node.node_id, fabric_index)
+
+
+@callback
+def async_identity(hass: HomeAssistant, device_id: str) -> dict[str, Any]:
+    """What tells this device from others for every controller, as lifeboat/find_matter takes it."""
+    _, node = _node(hass, device_id)
+    if (info := node.device_info) is None:
+        raise MatterFailed("The device did not say what it is")
+    return {"vendor_id": info.vendorID, "product_id": info.productID, "serial_number": info.serialNumber, "unique_id": info.uniqueID}
+
+
+# On the standby.
+
+
+@callback
+def _check_not_pairing(hass: HomeAssistant) -> None:
+    if hass.data.get(_PAIRING):
+        raise MatterFailed("The standby is already pairing a device")
+
+
+async def async_commission(hass: HomeAssistant, code: str) -> int:
+    """Pair with a device on the network and return its node ID."""
+    client = _client(hass)
+    # The primary may have lost the connection or restarted, and be asking again.
+    _check_not_pairing(hass)
+    hass.data[_PAIRING] = True
+    try:
+        async with _calls(COMMISSION_TIMEOUT):
+            return (await client.commission_with_code(code, network_only=True)).node_id
+    finally:
+        hass.data[_PAIRING] = False
+
+
+async def async_remove_node(hass: HomeAssistant, node_id: int) -> None:
+    """Unpair from a device. One that is not known counts as unpaired."""
+    client = _client(hass)
+    from matter_server.common.errors import NodeNotExists  # noqa: PLC0415
+
+    async with _calls(MATTER_TIMEOUT):
+        with suppress(NodeNotExists):
+            await client.remove_node(node_id)
+
+
+@callback
+def async_find_node(hass: HomeAssistant, vendor_id: int, product_id: int, serial_number: str | None, unique_id: str | None) -> int | None:
+    """The node ID of a device the primary describes, unless it is unknown or not the only match."""
+    client = _client(hass)
+    # A device being paired is not known yet, and "not found" would be wrong a moment later.
+    _check_not_pairing(hass)
+
+    def matches(node: MatterNode) -> bool:
+        if (info := node.device_info) is None or (info.vendorID, info.productID) != (vendor_id, product_id):
+            return False
+        if info.uniqueID and unique_id:
+            return info.uniqueID == unique_id
+        return bool(serial_number) and info.serialNumber == serial_number
+
+    found = [node.node_id for node in client.get_nodes() if matches(node)]
+    return found[0] if len(found) == 1 else None

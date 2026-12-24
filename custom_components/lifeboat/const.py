@@ -41,6 +41,22 @@ RECONNECT_MAX: Final = 60
 AUTH_RETRY: Final = 3600
 UNREACHABLE_AFTER: Final = 600
 
+# When the primary compares the labeled devices with what the standby has, in seconds. The first is how long the registries have to be quiet.
+CHANGE_DELAY: Final = 10
+RUN_INTERVAL: Final = 86400
+# After a failed pairing, and after a run that had to leave something undone.
+RETRY_AFTER: Final = 600
+# How many times a failed pairing is retried after RETRY_AFTER; from then on after RUN_INTERVAL.
+QUICK_RETRIES: Final = 3
+
+# Matter, in seconds. Pairing took up to 39 s, but the search for the device alone can take 3 minutes.
+PAIRING_TIMEOUT: Final = 300
+# The standby answers before the primary gives up.
+COMMISSION_TIMEOUT: Final = 285
+# One call to the Matter server; a battery-powered device can be slow to answer.
+MATTER_TIMEOUT: Final = 60
+RELEASE_TIMEOUT: Final = 75
+
 # In seconds.
 EVALUATE_INTERVAL: Final = 15
 NOTIFY_RETRY: Final = 60

@@ -18,8 +18,8 @@ class FakeStandby:
         # Every command received, over all connections.
         self.received: list[dict[str, Any]] = []
         self.connections = 0
-        # Replies by command type: a result dict, an error code, or None for no reply at all.
-        self.replies: dict[str, dict[str, Any] | str | None] = {"lifeboat/hello": {"protocol": 1, "ha_version": "2026.12.3", "integrations": ["matter"], "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "added_later": 1}}
+        # Replies by command type: a result dict, an error code, None for no reply at all, or a function that takes the message and returns one of these.
+        self.replies: dict[str, dict[str, Any] | str | Callable[[dict[str, Any]], dict[str, Any] | str | None] | None] = {"lifeboat/hello": {"protocol": 1, "ha_version": "2026.12.3", "integrations": ["matter"], "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "added_later": 1}}
         self.silent_auth = False
         self._sockets: list[web.WebSocketResponse] = []
         app = web.Application()
@@ -64,7 +64,10 @@ class FakeStandby:
                     await socket.close()
                 continue
             self.received.append(message)
-            if (reply := self.replies.get(message["type"], {})) is None:
+            reply = self.replies.get(message["type"], {})
+            if callable(reply):
+                reply = reply(message)
+            if reply is None:
                 continue
             if isinstance(reply, str):
                 await socket.send_json({"id": message["id"], "type": "result", "success": False, "error": {"code": reply, "message": f"refused: {reply}"}})

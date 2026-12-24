@@ -1,0 +1,899 @@
+"""Tests for sharing the primary's Matter devices with the standby and taking them back."""
+
+import asyncio
+import dataclasses
+import logging
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from homeassistant.components.repairs import repairs_flow_manager
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import Context, CoreState, HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import label_registry as lr
+from homeassistant.loader import async_get_integration
+from homeassistant.util import dt as dt_util
+from matter_server.common.errors import NodeNotResolving
+from pytest_homeassistant.common import MockConfigEntry, MockUser, async_fire_time_changed
+
+from custom_components.lifeboat.const import DOMAIN
+from custom_components.lifeboat.keeper import Keeper
+from custom_components.lifeboat.plan import Adopted, Kind
+
+from .fake_matter import CODE, FakeDevice, FakeMatterHelpers, FakeNode
+from .fake_standby import FakeStandby, Pauses, until
+from .home import Home
+
+STORE = "lifeboat.primary"
+NAME = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
+MINUTES = 60
+DAY = 86400
+
+
+class Household:
+    """A primary with labeled Matter devices, and what its standby controls."""
+
+    def __init__(self, hass: HomeAssistant, entry: MockConfigEntry, server: FakeStandby, home: Home, matter: FakeMatterHelpers, pauses: Pauses) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.server = server
+        self.home = home
+        self.matter = matter
+        self.client = matter.client
+        self.pauses = pauses
+        # The standby's nodes: the device and the index of its pairing.
+        self.nodes: dict[int, tuple[FakeDevice, int | None]] = {}
+        # The labels of the pairings a device gains when the standby joins it.
+        self.joins = ["Lifeboat"]
+        server.replies.update({"lifeboat/adopt_matter": self._adopt, "lifeboat/release_matter": self._release, "lifeboat/find_matter": self._find})
+
+    @property
+    def keeper(self) -> Keeper:
+        return self.entry.runtime_data.keeper
+
+    def add(self, name: str = "lock", labels: dict[int, str] | None = None, *, own: int = 3, supported: int = 5, labeled: bool = True) -> str:
+        """Add a Matter device and return its device ID."""
+        node_id = len(self.client.nodes) + 15
+        device_id = self.home.device("matter", name, labeled=labeled, identifier=f"deviceid_{0xAA:016X}-{node_id:016X}-MatterNodeDevice", name_by_user=f"The {name}")
+        self.home.entity(f"lock.{name}", "matter", device_id)
+        self.client.nodes[node_id] = FakeNode(node_id, FakeDevice(labels or {1: "Google", own: "noir"}, supported), own)
+        self.matter.node_ids[device_id] = node_id
+        return device_id
+
+    def node(self, device_id: str) -> FakeNode:
+        return self.client.nodes[self.matter.node_ids[device_id]]
+
+    def labels(self, device_id: str) -> dict[int, str]:
+        return self.node(device_id).device.labels
+
+    def label(self, device_id: str, labeled: bool) -> None:
+        self.home.devices.async_update_device(device_id, labels={self.home.label} if labeled else set())
+
+    def hello(self, **changes: Any) -> None:
+        """Change what the standby says about itself."""
+        self.server.replies["lifeboat/hello"] = {**self.server.replies["lifeboat/hello"], **changes}
+
+    async def start(self) -> None:
+        assert await self.hass.config_entries.async_setup(self.entry.entry_id)
+        await self.hass.async_block_till_done()
+        await until(lambda: self.entry.runtime_data.link.connected)
+        await self.keeper.reconcile()
+
+    async def reconnect(self) -> None:
+        await self.server.drop()
+        await until(lambda: not self.entry.runtime_data.link.connected)
+        await until(lambda: self.pauses.lengths[-1:] == [5])
+        await self.pauses.end()
+        await until(lambda: self.entry.runtime_data.link.connected)
+
+    async def later(self, seconds: float) -> None:
+        """Let time pass, and give what was due then a moment to finish."""
+        async_fire_time_changed(self.hass, dt_util.utcnow() + timedelta(seconds=seconds))
+        await self.hass.async_block_till_done()
+        await asyncio.sleep(0.05)
+
+    def sent(self, command: str) -> list[dict[str, Any]]:
+        return [{key: value for key, value in message.items() if key not in ("id", "type")} for message in self.server.received if message["type"] == f"lifeboat/{command}"]
+
+    def issue(self, issue_id: str) -> ir.IssueEntry | None:
+        return ir.async_get(self.hass).async_get_issue(DOMAIN, issue_id)
+
+    async def confirm(self, issue_id: str) -> dict[str, Any]:
+        flows = repairs_flow_manager(self.hass)
+        form = await flows.async_init(DOMAIN, context={"issue_id": issue_id})
+        assert (form["type"], form["step_id"]) == (FlowResultType.FORM, "confirm")
+        result = await flows.async_configure(form["flow_id"], {})
+        await self.hass.async_block_till_done()
+        await self.keeper.reconcile()
+        return result
+
+    async def remove_orphaned(self, device_id: str, context: Context | None = None) -> None:
+        await self.hass.services.async_call(DOMAIN, "remove_orphaned_pairing", {"device_id": device_id}, blocking=True, context=context)
+
+    def _adopt(self, message: dict[str, Any]) -> dict[str, Any]:
+        assert message["token"] == CODE
+        opened = self.client.made("open_commissioning_window")[-1][0]
+        device = self.client.nodes[opened].device
+        index = None
+        for label in self.joins:
+            index = device.join(label)
+        node_id = max(self.nodes, default=6) + 1
+        self.nodes[node_id] = (device, index)
+        return {"node_id": node_id}
+
+    def _release(self, message: dict[str, Any]) -> dict[str, Any]:
+        device, index = self.nodes.pop(message["node_id"], (None, None))
+        if device is not None:
+            device.labels.pop(index, None)
+        return {}
+
+    def _find(self, message: dict[str, Any]) -> dict[str, Any]:
+        return {"node_id": next((node_id for node_id, (device, _) in self.nodes.items() if device.info.uniqueID == message["unique_id"]), None)}
+
+
+@pytest.fixture
+def house(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, home: Home, matter: FakeMatterHelpers, pauses: Pauses) -> Household:
+    return Household(hass, primary_entry, server, home, matter, pauses)
+
+
+async def test_pairing_stores_the_node_and_the_new_index(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = house.add(labels={1: "Google", 3: "noir"})
+    await house.start()
+    # Index 2 was free, so the new pairing is not the last one in the list.
+    assert house.labels(lock) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 2, "Lifeboat")}
+    assert house.keeper.problems == {}
+    assert house.client.made("open_commissioning_window") == [(15, 300)]
+    assert house.sent("adopt_matter") == [{"token": CODE}]
+    assert house.sent("find_matter") == []
+    assert hass_storage[STORE]["data"] == {
+        "matter_fabric": "0000000000000ABC",
+        "adopted": {lock: {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat"}},
+        "replaced": {},
+        "last_slot": [],
+    }
+
+    # Neither another run nor a restart pairs it again.
+    await house.keeper.reconcile()
+    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    assert len(house.sent("adopt_matter")) == 1
+    assert house.client.made("remove_matter_fabric") == []
+
+
+@pytest.mark.parametrize("joins", [[], ["Other"], ["Lifeboat", "Lifeboat"]], ids=["nothing new", "another label", "two with the label"])
+async def test_an_unclear_pairing_is_a_failure_but_keeps_the_node(house: Household, joins: list[str]) -> None:
+    lock = house.add()
+    house.joins = joins
+    await house.start()
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"])}
+    assert "which pairing" in house.keeper.problems[lock]
+    assert house.client.made("remove_matter_fabric") == []
+
+    # The standby has it, so it is never paired a second time, however long that takes to sort out.
+    await house.later(11 * MINUTES)
+    assert len(house.sent("adopt_matter")) == 1
+
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == [{"node_id": 7}]
+    assert house.keeper.adopted == {}
+    assert house.client.made("remove_matter_fabric") == []
+
+
+async def test_a_pairing_that_gets_its_label_late_is_completed(house: Household) -> None:
+    lock = house.add(labels={1: "Google", 2: "noir"}, own=2)
+    house.joins = [""]
+    await house.start()
+    assert house.keeper.adopted[lock].fabric_index is None
+    house.labels(lock)[3] = "Lifeboat"
+    await house.later(11 * MINUTES)
+    await until(lambda: house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 3, "Lifeboat")})
+    assert house.keeper.problems == {}
+    assert len(house.sent("adopt_matter")) == 1
+
+
+async def test_an_index_that_another_controller_left_meanwhile_does_not_count_as_new(house: Household) -> None:
+    lock = house.add(labels={1: "Google", 2: "noir"}, own=2)
+    device = house.node(lock).device
+
+    def adopt(_message: dict[str, Any]) -> dict[str, Any]:
+        device.labels[1] = "Lifeboat"
+        return {"node_id": 7}
+
+    house.server.replies["lifeboat/adopt_matter"] = adopt
+    await house.start()
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"])}
+
+
+async def test_the_last_slot_is_used_only_after_a_confirmation(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = house.add(labels={1: "Google", 2: "Apple", 3: "noir", 4: "Aqara"})
+    await house.start()
+    issue = house.issue(f"last_slot_{lock}")
+    assert issue.is_fixable
+    assert issue.translation_placeholders == {"device": "The lock"}
+    assert "last" in house.keeper.problems[lock]
+    assert house.client.made("open_commissioning_window") == []
+    assert house.keeper.adopted == {}
+
+    house.server.replies["lifeboat/adopt_matter"], pair = "matter_failed", house.server.replies["lifeboat/adopt_matter"]
+    assert (await house.confirm(f"last_slot_{lock}"))["type"] is FlowResultType.CREATE_ENTRY
+    assert len(house.sent("adopt_matter")) == 1
+    assert hass_storage[STORE]["data"]["last_slot"] == [lock]
+
+    # A retry does not ask again, not even after a restart.
+    house.server.replies["lifeboat/adopt_matter"] = pair
+    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    assert house.issue(f"last_slot_{lock}") is None
+    assert house.labels(lock)[5] == "Lifeboat"
+    assert house.keeper.adopted[lock].fabric_index == 5
+
+    # Labeling it anew is a new decision.
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert house.issue(f"last_slot_{lock}") is not None
+
+
+async def test_the_last_slot_issue_goes_away_with_its_cause(house: Household) -> None:
+    lock = house.add(labels={1: "Google", 2: "Apple", 3: "noir", 4: "Aqara"})
+    light = house.add("light", labels={1: "Google", 2: "Apple", 3: "noir", 4: "Aqara"})
+    await house.start()
+    house.label(lock, False)
+    del house.labels(light)[1]
+    await house.keeper.reconcile()
+    assert house.issue(f"last_slot_{lock}") is None
+    assert house.issue(f"last_slot_{light}") is None
+    assert list(house.keeper.adopted) == [light]
+    assert house.keeper.problems == {}
+
+
+async def test_a_full_device_is_only_reported(house: Household) -> None:
+    lock = house.add(labels={1: "Google", 3: "noir"}, supported=2)
+    await house.start()
+    issue = house.issue(f"no_slot_{lock}")
+    assert not issue.is_fixable
+    assert issue.translation_placeholders == {"device": "The lock"}
+    assert "slot" in house.keeper.problems[lock]
+    assert house.client.made("open_commissioning_window") == []
+
+    # Down to the last one, which is another question.
+    house.node(lock).device.supported = 3
+    await house.keeper.reconcile()
+    assert house.issue(f"no_slot_{lock}") is None
+    assert house.issue(f"last_slot_{lock}") is not None
+    house.node(lock).device.supported = 5
+    await house.keeper.reconcile()
+    assert house.issue(f"last_slot_{lock}") is None
+    assert lock in house.keeper.adopted
+
+
+@pytest.mark.parametrize("label", [None, ""])
+async def test_a_standby_without_a_name_is_refused(house: Household, label: str | None) -> None:
+    lock = house.add()
+    house.hello(matter_label=label)
+    await house.start()
+    assert house.keeper.problems == {lock: NAME}
+    assert house.client.calls == []
+    house.hello(matter_label="Lifeboat")
+    await house.keeper.reconcile()
+    assert lock in house.keeper.adopted
+
+
+@pytest.mark.parametrize(
+    ("labels", "known"),
+    [({1: "Lifeboat", 3: "noir"}, False), ({1: "Lifeboat", 2: "Lifeboat", 3: "noir"}, True), ({1: "Google", 3: "Lifeboat"}, True)],
+    ids=["unknown to the standby", "two of that name", "our own name"],
+)
+async def test_a_name_already_on_the_device_is_refused(house: Household, labels: dict[int, str], known: bool) -> None:
+    lock = house.add(labels=labels)
+    if known:
+        house.nodes[9] = (house.node(lock).device, 1)
+    await house.start()
+    assert house.keeper.problems == {lock: NAME}
+    assert house.keeper.adopted == {}
+    assert house.labels(lock) == labels
+    assert house.client.made("open_commissioning_window") == []
+
+
+async def test_a_pairing_without_a_record_is_recovered(house: Household) -> None:
+    lock = house.add(labels={1: "Google", 2: "Lifeboat", 3: "noir"})
+    device = house.node(lock).device
+    house.nodes[9] = (device, 2)
+    await house.start()
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["9"], 2, "Lifeboat")}
+    assert house.sent("find_matter") == [{"vendor_id": 0x1234, "product_id": 1, "serial_number": device.info.serialNumber, "unique_id": device.info.uniqueID}]
+    assert house.sent("adopt_matter") == []
+    assert house.client.made("open_commissioning_window") == []
+
+
+async def test_a_failed_pairing_is_retried_three_times_then_daily(house: Household) -> None:
+    lock = house.add()
+    house.server.replies["lifeboat/adopt_matter"] = "matter_failed"
+    await house.start()
+    assert "refused: matter_failed" in house.keeper.problems[lock]
+    for attempts in (1, 2, 3):
+        # Nothing brings a retry forward.
+        await house.keeper.reconcile()
+        await house.later(9 * MINUTES)
+        assert len(house.sent("adopt_matter")) == attempts
+        await house.later(11 * MINUTES)
+        await until(lambda count=attempts + 1: len(house.sent("adopt_matter")) == count)
+        await house.keeper.reconcile()
+    await house.later(11 * MINUTES)
+    await house.later(DAY - MINUTES)
+    assert len(house.sent("adopt_matter")) == 4
+    await house.later(DAY + MINUTES)
+    await until(lambda: len(house.sent("adopt_matter")) == 5)
+
+
+async def test_the_reason_of_a_failure_stays_until_the_retry(house: Household) -> None:
+    lock = house.add()
+    house.server.replies["lifeboat/adopt_matter"] = "matter_failed"
+    await house.start()
+    house.hello(matter_fabric=None)
+    await house.keeper.reconcile()
+    assert "matter_failed" in house.keeper.problems[lock]
+
+
+async def test_a_lost_reply_is_not_paired_twice(house: Household) -> None:
+    lock = house.add()
+    adopt = house.server.replies["lifeboat/adopt_matter"]
+
+    def paired_but_silent(message: dict[str, Any]) -> None:
+        adopt(message)
+
+    house.server.replies["lifeboat/adopt_matter"] = paired_but_silent
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("adopt_matter"))
+    await house.reconnect()
+    await until(lambda: lock in house.keeper.problems)
+    # It connected at once, but the standby may still be pairing.
+    await house.keeper.reconcile()
+    assert house.sent("find_matter") == []
+    await house.later(11 * MINUTES)
+    await until(lambda: lock in house.keeper.adopted)
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 2, "Lifeboat")}
+    assert len(house.sent("adopt_matter")) == 1
+
+
+async def test_no_device_is_opened_to_pairing_while_the_standby_is_gone(house: Household) -> None:
+    house.add("lock")
+    house.add("light")
+    house.server.replies["lifeboat/adopt_matter"] = None
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("adopt_matter"))
+    await house.server.drop()
+    await house.keeper.reconcile()
+    assert len(house.client.made("open_commissioning_window")) == 1
+
+
+async def test_a_device_that_does_not_know_our_own_pairing_is_not_touched(house: Household) -> None:
+    lock = house.add(labels={1: "Google", 2: "Apple"}, own=9)
+    await house.start()
+    assert "which pairing belongs to this server" in house.keeper.problems[lock]
+    assert house.client.made("open_commissioning_window") == []
+
+
+async def test_one_device_and_one_run_at_a_time(house: Household) -> None:
+    first, second = sorted([house.add("lock"), house.add("light")])
+    adopt = house.server.replies["lifeboat/adopt_matter"]
+    house.server.replies["lifeboat/adopt_matter"] = None
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("adopt_matter"))
+    overlapping = [house.hass.async_create_task(house.keeper.reconcile()) for _ in range(5)]
+    await asyncio.sleep(0.05)
+    assert len(house.client.made("open_commissioning_window")) == 1
+    assert not any(task.done() for task in overlapping)
+    # One hello from connecting, and one for each run.
+    assert len(house.sent("hello")) == 2
+
+    house.server.replies["lifeboat/adopt_matter"] = adopt
+    await house.later(5 * MINUTES)
+    await asyncio.gather(*overlapping)
+    assert list(house.keeper.problems) == [first]
+    assert list(house.keeper.adopted) == [second]
+    assert len(house.sent("hello")) == 3
+
+
+async def test_removing_the_label_releases(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = house.add()
+    await house.start()
+    house.label(lock, False)
+    await house.later(9)
+    assert house.sent("release_matter") == []
+    await house.later(11)
+    await until(lambda: house.keeper.adopted == {})
+    assert house.sent("release_matter") == [{"node_id": 7}]
+    assert house.labels(lock) == {1: "Google", 3: "noir"}
+    assert house.client.made("remove_matter_fabric") == []
+    assert hass_storage[STORE]["data"]["adopted"] == {}
+
+
+async def test_a_release_waits_for_the_standby(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.server.replies["lifeboat/hello"], hello = "not_standby", house.server.replies["lifeboat/hello"]
+    await house.server.drop()
+    await until(lambda: house.pauses.lengths[-1:] == [5])
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert lock in house.keeper.adopted
+    assert house.keeper.problems[lock] == "Not connected to the standby"
+    assert house.labels(lock)[2] == "Lifeboat"
+
+    house.server.replies["lifeboat/hello"] = hello
+    await house.pauses.end()
+    await until(lambda: house.keeper.adopted == {})
+    assert house.labels(lock) == {1: "Google", 3: "noir"}
+
+
+async def test_a_release_the_standby_refuses_stays_pending(house: Household, caplog: pytest.LogCaptureFixture) -> None:
+    lock = house.add()
+    await house.start()
+    house.server.replies["lifeboat/release_matter"], release = "matter_failed", house.server.replies["lifeboat/release_matter"]
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert "matter_failed" in house.keeper.problems[lock]
+    assert lock in house.keeper.adopted
+    assert house.client.made("remove_matter_fabric") == []
+    # It is tried every ten minutes, but only reported once.
+    await house.keeper.reconcile()
+    assert len(house.sent("release_matter")) == 2
+    assert len([record for record in caplog.records if record.levelno == logging.WARNING and "The lock" in record.getMessage()]) == 1
+
+    house.server.replies["lifeboat/release_matter"] = release
+    await house.later(11 * MINUTES)
+    await until(lambda: house.keeper.adopted == {})
+    assert house.keeper.problems == {}
+
+
+async def test_the_primary_removes_a_pairing_the_standby_left_behind(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.server.replies["lifeboat/release_matter"] = {}
+    house.client.removes = False
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    # Asked to, but the device did not do it: only what is really gone is forgotten.
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert lock in house.keeper.adopted
+    assert lock in house.keeper.problems
+
+    house.client.removes = True
+    await house.keeper.reconcile()
+    assert house.labels(lock) == {1: "Google", 3: "noir"}
+    assert house.keeper.adopted == {}
+
+
+@pytest.mark.parametrize("trouble", ["unavailable", "matter not loaded"])
+async def test_a_release_is_pending_until_the_device_can_be_checked(hass: HomeAssistant, house: Household, trouble: str) -> None:
+    lock = house.add()
+    await house.start()
+    house.label(lock, False)
+    if trouble == "unavailable":
+        house.node(lock).available = False
+    else:
+        house.home.entry("matter").mock_state(hass, ConfigEntryState.SETUP_RETRY)
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == [{"node_id": 7}]
+    assert lock in house.keeper.adopted
+
+    house.node(lock).available = True
+    house.home.entry("matter").mock_state(hass, ConfigEntryState.LOADED)
+    await house.later(11 * MINUTES)
+    await until(lambda: house.keeper.adopted == {})
+    assert len(house.sent("release_matter")) == 2
+
+
+async def test_an_index_reused_by_another_controller_is_left_alone(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.server.replies["lifeboat/release_matter"] = {}
+    house.labels(lock)[2] = "Apple"
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.client.made("remove_matter_fabric") == []
+    assert house.labels(lock)[2] == "Apple"
+    assert house.keeper.adopted == {}
+
+
+async def test_a_device_gone_from_the_primary_needs_only_the_standby(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.home.devices.async_remove_device(lock)
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == [{"node_id": 7}]
+    assert house.keeper.adopted == {}
+
+
+async def replace_standby(house: Household, name: str = "Lifeboat") -> None:
+    """The standby comes back with an empty Matter server."""
+    house.nodes.clear()
+    house.hello(matter_fabric="0000000000000DEF", matter_label=name)
+    await house.reconnect()
+    await house.keeper.reconcile()
+
+
+async def test_a_replaced_standby_changes_nothing_until_confirmed(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    light = house.add("light")
+    house.home.device("mqtt", "unrelated")
+    before = len(house.client.calls)
+    await replace_standby(house)
+    issue = house.issue("standby_replaced")
+    assert issue.is_fixable
+    assert issue.translation_placeholders == {"devices": "The lock"}
+    assert "Repairs" in house.keeper.problems[light]
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    # Node 7 can be another device on the new standby.
+    assert house.sent("release_matter") == []
+    assert len(house.client.calls) == before
+
+    # The old one is back after all.
+    house.hello(matter_fabric="0000000000000ABC")
+    await house.keeper.reconcile()
+    assert house.issue("standby_replaced") is None
+    assert house.sent("release_matter") == [{"node_id": 7}]
+    assert light in house.keeper.adopted
+
+
+@pytest.mark.parametrize("name", ["Lifeboat", "Lifeboat 2"])
+async def test_confirming_a_replaced_standby_pairs_again(house: Household, name: str) -> None:
+    lock = house.add()
+    unlabeled = house.add("light")
+    await house.start()
+    house.joins = [name]
+    await replace_standby(house, name)
+    house.label(unlabeled, False)
+    await house.confirm("standby_replaced")
+    assert house.issue("standby_replaced") is None
+    assert sorted(house.client.made("remove_matter_fabric")) == [(15, 2), (16, 2)]
+    assert house.labels(lock) == {1: "Google", 2: name, 3: "noir"}
+    assert house.labels(unlabeled) == {1: "Google", 3: "noir"}
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 2, name)}
+    assert house.sent("release_matter") == []
+
+
+async def test_old_pairings_that_cannot_be_removed_yet_are_not_forgotten(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock, light = house.add(), house.add("light")
+    await house.start()
+    house.node(lock).available = False
+    # Someone else has this index by now.
+    house.labels(light)[2] = "Apple"
+    await replace_standby(house)
+    await house.confirm("standby_replaced")
+    assert house.client.made("remove_matter_fabric") == []
+    assert house.labels(light) == {1: "Google", 2: "Apple", 3: "noir", 4: "Lifeboat"}
+    assert list(house.keeper.adopted) == [light]
+    assert list(hass_storage[STORE]["data"]["replaced"]) == [lock]
+
+    house.node(lock).available = True
+    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert set(house.keeper.adopted) == {lock, light}
+    assert house.labels(lock) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+
+
+async def test_an_old_pairing_goes_before_a_new_one_is_made(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.joins = ["Lifeboat 2"]
+    house.client.removes = False
+    await replace_standby(house, "Lifeboat 2")
+    await house.confirm("standby_replaced")
+    # Otherwise the standby would hold two slots of the device.
+    assert len(house.sent("adopt_matter")) == 1
+    assert house.labels(lock) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+    house.client.removes = True
+    await house.keeper.reconcile()
+    assert house.labels(lock) == {1: "Google", 2: "Lifeboat 2", 3: "noir"}
+
+
+async def test_a_standby_replaced_between_two_calls_gets_no_old_node_ids(house: Household) -> None:
+    locks = [house.add("lock"), house.add("light")]
+    await house.start()
+    link = house.entry.runtime_data.link
+
+    def replaced(_message: dict[str, Any]) -> dict[str, Any]:
+        # As after a reconnection.
+        link.info = dataclasses.replace(link.info, matter_fabric="0000000000000DEF")
+        return {}
+
+    house.server.replies["lifeboat/release_matter"] = replaced
+    for lock in locks:
+        house.label(lock, False)
+    await house.keeper.reconcile()
+    assert len(house.sent("release_matter")) == 1
+    assert len(house.keeper.adopted) == 1
+
+
+async def test_confirming_after_the_old_standby_returned_removes_nothing(house: Household) -> None:
+    house.add()
+    await house.start()
+    await replace_standby(house)
+    flows = repairs_flow_manager(house.hass)
+    form = await flows.async_init(DOMAIN, context={"issue_id": "standby_replaced"})
+    house.hello(matter_fabric="0000000000000ABC")
+    await house.keeper.reconcile()
+    result = await flows.async_configure(form["flow_id"], {})
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "not_replaced")
+    await house.keeper.reconcile()
+    assert house.client.made("remove_matter_fabric") == []
+
+
+async def test_the_replaced_issue_goes_away_with_the_last_old_pairing(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    await replace_standby(house)
+    house.label(lock, False)
+    await house.remove_orphaned(lock)
+    await house.keeper.reconcile()
+    assert house.issue("standby_replaced") is None
+
+
+async def test_a_new_standby_without_old_pairings_needs_no_confirmation(house: Household) -> None:
+    lock = house.add(labeled=False)
+    await house.start()
+    await replace_standby(house)
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert house.issue("standby_replaced") is None
+    assert lock in house.keeper.adopted
+
+
+async def test_an_unknown_fabric_is_not_a_replaced_standby(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    light = house.add("light")
+    house.label(lock, False)
+    # The standby's Matter server is still starting.
+    house.hello(matter_fabric=None, matter_label=None)
+    await house.keeper.reconcile()
+    assert house.issue("standby_replaced") is None
+    assert house.sent("release_matter") == []
+    assert "Matter" in house.keeper.problems[light]
+    house.hello(matter_fabric="0000000000000ABC", matter_label="Lifeboat")
+    await house.later(11 * MINUTES)
+    await until(lambda: list(house.keeper.adopted) == [light])
+
+
+async def test_a_missing_label_releases_nothing(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    labels = lr.async_get(house.hass)
+    labels.async_delete(house.home.label)
+    await house.later(11)
+    await until(lambda: house.issue("label_missing"))
+    issue = house.issue("label_missing")
+    assert not issue.is_fixable
+    assert issue.translation_placeholders == {"label": "critical"}
+    assert lock in house.keeper.adopted
+    assert house.sent("release_matter") == []
+
+    house.home.label = labels.async_create("Critical").label_id
+    house.label(lock, True)
+    await house.later(11)
+    await until(lambda: house.issue("label_missing") is None)
+    await house.keeper.reconcile()
+    assert lock in house.keeper.adopted
+    assert house.sent("release_matter") == []
+
+
+async def test_a_device_that_cannot_be_reached_is_skipped_without_counting(hass: HomeAssistant, house: Household) -> None:
+    lock = house.add()
+    house.node(lock).available = False
+    await house.start()
+    for _ in range(5):
+        await house.later(11 * MINUTES)
+    assert house.client.calls == []
+    assert lock in house.keeper.problems
+    house.home.entry("matter").mock_state(hass, ConfigEntryState.SETUP_RETRY)
+    await house.later(11 * MINUTES)
+    house.home.entry("matter").mock_state(hass, ConfigEntryState.LOADED)
+    house.node(lock).available = True
+    await house.later(11 * MINUTES)
+    await until(lambda: lock in house.keeper.adopted)
+    assert house.keeper.problems == {}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [NodeNotResolving("no route"), TypeError(f"Value {CODE} of type str is invalid"), asyncio.CancelledError()],
+    ids=["device", "parsing", "connection lost"],
+)
+async def test_a_failure_on_one_device_does_not_stop_the_others(house: Household, caplog: pytest.LogCaptureFixture, error: BaseException) -> None:
+    locks = [house.add("lock"), house.add("light")]
+    house.client.errors["open_commissioning_window"] = error
+    await house.start()
+    assert set(house.keeper.problems) == set(locks)
+    assert not any(CODE in problem for problem in house.keeper.problems.values())
+    assert house.sent("adopt_matter") == []
+    assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+async def test_reconcile_never_raises(house: Household, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = house.add()
+    await house.start()
+
+    def broken(*_: Any) -> None:
+        raise ValueError("a bug")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("custom_components.lifeboat.keeper.find_targets", broken)
+        await house.keeper.reconcile()
+    assert [record for record in caplog.records if record.levelno == logging.ERROR and "a bug" in str(record.exc_info[1])]
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+
+
+async def test_unloading_during_a_pairing_is_recovered_later(house: Household) -> None:
+    lock = house.add()
+    adopt = house.server.replies["lifeboat/adopt_matter"]
+    house.server.replies["lifeboat/adopt_matter"] = None
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("adopt_matter"))
+    async with asyncio.timeout(1):
+        assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    assert house.server.types()[-1] == "goodbye"
+    adopt(house.server.received[-2])
+
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {lock: Adopted(Kind.MATTER, ["7"], 2, "Lifeboat")}
+    assert len(house.sent("adopt_matter")) == 1
+
+
+async def test_unloading_ends_a_call_to_the_matter_server(house: Household, monkeypatch: pytest.MonkeyPatch) -> None:
+    house.add("lock")
+    house.add("light")
+    opened: list[int] = []
+
+    async def hang(node_id: int, timeout: int) -> None:
+        opened.append(node_id)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(house.client, "open_commissioning_window", hang)
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: opened)
+    async with asyncio.timeout(1):
+        assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    assert len(opened) == 1
+
+
+async def test_unloading_clears_the_issues(house: Household) -> None:
+    lock = house.add(supported=2)
+    await house.start()
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    assert house.issue(f"no_slot_{lock}") is None
+    received = len(house.server.received)
+    house.label(lock, False)
+    await house.later(DAY + MINUTES)
+    assert len(house.server.received) == received
+
+
+async def test_a_change_during_the_shutdown_leaves_no_timer(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    await house.entry.runtime_data.stop()
+    # The harness fails a test that leaves a timer behind.
+    house.label(lock, False)
+    await house.hass.async_block_till_done()
+
+
+async def test_removing_the_entry_forgets_the_records_but_unpairs_nothing(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = house.add()
+    await house.start()
+    assert STORE in hass_storage
+    await house.hass.config_entries.async_remove(house.entry.entry_id)
+    assert STORE not in hass_storage
+    assert house.sent("release_matter") == []
+    assert house.labels(lock)[2] == "Lifeboat"
+
+
+async def test_nothing_is_decided_before_home_assistant_has_started(hass: HomeAssistant, house: Household) -> None:
+    # Until the helper's integration is loaded, this looks like a label on the lock itself.
+    lock = house.add(labeled=False)
+    house.home.entity("lock.helper", "template", lock, labeled=True)
+    hass.set_state(CoreState.starting)
+    await house.start()
+    await house.keeper.reconcile()
+    assert len(house.sent("hello")) == 1
+    await async_get_integration(hass, "template")
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire("homeassistant_started")
+    await hass.async_block_till_done()
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+    assert house.sent("adopt_matter") == []
+
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert lock in house.keeper.adopted
+
+
+async def test_it_runs_on_connect_after_changes_and_daily(house: Household) -> None:
+    lock = house.add()
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: lock in house.keeper.adopted)
+    await house.keeper.reconcile()
+
+    runs = len(house.sent("hello"))
+    # The wait starts over with every change.
+    for _ in range(3):
+        house.add(f"lamp_{_}", labeled=False)
+        await house.later(9)
+    assert len(house.sent("hello")) == runs
+    await house.later(11)
+    await until(lambda: len(house.sent("hello")) == runs + 1)
+    await house.later(DAY + MINUTES)
+    await until(lambda: len(house.sent("hello")) == runs + 2)
+
+
+async def test_remove_orphaned_pairing(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.server.replies["lifeboat/hello"] = "not_standby"
+    await house.server.drop()
+    house.label(lock, False)
+    await house.remove_orphaned(lock)
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert house.labels(lock) == {1: "Google", 3: "noir"}
+    assert house.keeper.adopted == {}
+    with pytest.raises(HomeAssistantError) as error:
+        await house.remove_orphaned(lock)
+    assert error.value.translation_key == "no_pairing"
+
+
+@pytest.mark.parametrize("trouble", ["another label", "gone", "our own", "own unknown", "unavailable", "not removed"])
+async def test_remove_orphaned_pairing_refuses(house: Household, trouble: str) -> None:
+    lock = house.add()
+    await house.start()
+    match trouble:
+        case "another label":
+            house.labels(lock)[2] = "Apple"
+        case "gone":
+            del house.labels(lock)[2]
+        case "our own":
+            house.node(lock).own = 2
+        case "own unknown":
+            house.node(lock).own = 9
+        case "unavailable":
+            house.node(lock).available = False
+        case "not removed":
+            house.client.removes = False
+    labels = dict(house.labels(lock))
+    with pytest.raises(HomeAssistantError) as error:
+        await house.remove_orphaned(lock)
+    assert error.value.translation_key == "pairing_not_removed"
+    assert error.value.translation_placeholders["device"] == "The lock"
+    assert bool(house.client.made("remove_matter_fabric")) is (trouble == "not removed")
+    assert house.labels(lock) == labels
+    assert lock in house.keeper.adopted
+
+
+async def test_remove_orphaned_pairing_needs_an_administrator(house: Household, hass_read_only_user: MockUser) -> None:
+    lock = house.add()
+    await house.start()
+    with pytest.raises(Unauthorized):
+        await house.remove_orphaned(lock, Context(user_id=hass_read_only_user.id))
+    assert house.client.made("remove_matter_fabric") == []
+
+
+async def test_remove_orphaned_pairing_on_a_standby(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    with pytest.raises(HomeAssistantError) as error:
+        await hass.services.async_call(DOMAIN, "remove_orphaned_pairing", {"device_id": "any"}, blocking=True)
+    assert error.value.translation_key == "not_primary"

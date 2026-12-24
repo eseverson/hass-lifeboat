@@ -1,0 +1,485 @@
+"""Keep what the standby controls in step with the labeled devices on the primary."""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from typing import Any, Final
+
+import probatio as vol
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_DEVICE_ID
+from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import label_registry as lr
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.service import async_register_admin_service
+from homeassistant.helpers.start import async_at_started
+from homeassistant.helpers.storage import Store
+
+from .const import CALL_TIMEOUT, CHANGE_DELAY, CONF_LABEL, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
+from .link import StandbyError, StandbyLink, StandbyUnavailable
+from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
+from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, diff, find_label, find_pairing, find_targets, may_remove, slots
+
+_LOGGER = logging.getLogger(__name__)
+
+LABEL_ISSUE: Final = "label_missing"
+REPLACED_ISSUE: Final = "standby_replaced"
+LAST_SLOT_ISSUE: Final = "last_slot"
+NO_SLOT_ISSUE: Final = "no_slot"
+REMOVE_ORPHANED_PAIRING: Final = "remove_orphaned_pairing"
+
+REASON_NAME: Final = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
+REASON_LAST_SLOT: Final = "Only the last pairing slot is free: confirm in Repairs that the standby may take it"
+REASON_NO_SLOT: Final = "No pairing slot is free: remove a controller you no longer use from the device"
+REASON_NO_MATTER: Final = "Matter is not running on the standby"
+REASON_REPLACED: Final = "The standby was replaced: confirm it in Repairs"
+REASON_UNCLEAR: Final = "The standby paired with the device, but it is not clear which pairing is the standby's"
+REASON_NOT_OURS: Final = "The recorded pairing is gone or no longer carries the standby's name, so nothing was removed"
+REASON_NOT_REMOVED: Final = "The device kept the standby's pairing"
+REASON_UNEXPECTED: Final = "Unexpected error, see the log"
+
+
+class Refused(Exception):
+    """A device must not be paired as things are. Unlike a failure, trying again would not help."""
+
+
+def keeper_store(hass: HomeAssistant) -> Store[dict[str, Any]]:
+    """Where the primary keeps what the standby holds."""
+    return Store(hass, 1, f"{DOMAIN}.primary")
+
+
+def _load(records: dict[str, dict[str, Any]]) -> dict[str, Adopted]:
+    return {device_id: Adopted(**{**record, "kind": Kind(record["kind"])}) for device_id, record in records.items()}
+
+
+class Keeper:
+    """Share the labeled devices with the standby, take back the others, and remember what the standby holds."""
+
+    def __init__(self, hass: HomeAssistant, entry: PrimaryConfigEntry, link: StandbyLink) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.link = link
+        # What the standby holds, by device ID. Without a fabric index, it is paired but the pairing could not be told apart.
+        self.adopted: dict[str, Adopted] = {}
+        # Why a device could not be shared or released, by device ID.
+        self.problems: dict[str, str] = {}
+        # The standby's Matter controller, which the node IDs in the records belong to.
+        self._fabric: str | None = None
+        # The pairings of a replaced standby that are still on their devices.
+        self._replaced: dict[str, Adopted] = {}
+        # The devices whose last free slot the user lets the standby take.
+        self._last_slot: set[str] = set()
+        self._store = keeper_store(hass)
+        self._saved = self._records()
+        # Held by whatever changes pairings or records.
+        self._lock = asyncio.Lock()
+        self._due = False
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._failures: dict[str, int] = {}
+        # Devices waiting to be paired again after a failure, with what cancels the wait.
+        self._waiting: dict[str, CALLBACK_TYPE] = {}
+        # The issues shown, with the device each one is about.
+        self._issues: dict[str, str | None] = {}
+        self._cancel_change: CALLBACK_TYPE | None = None
+        self._cancel_follow_up: CALLBACK_TYPE | None = None
+        self._stopped = False
+
+    async def async_start(self) -> None:
+        """Load the records and run whenever there can be something to do."""
+        if data := await self._store.async_load():
+            self._saved = data
+            self._fabric = data["matter_fabric"]
+            self.adopted = _load(data["adopted"])
+            self._replaced = _load(data["replaced"])
+            self._last_slot = set(data["last_slot"])
+        self.entry.async_on_unload(self.link.on_connected(self.async_request))
+        for event_type in (dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
+            self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
+        self.entry.async_on_unload(async_track_time_interval(self.hass, self.async_request, timedelta(seconds=RUN_INTERVAL)))
+        self.entry.async_on_unload(async_at_started(self.hass, self.async_request))
+
+    async def stop(self) -> None:
+        """End everything. A pairing in flight goes on at the standby, and is found there the next time."""
+        if self._stopped:
+            return
+        self._stopped = True
+        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up):
+            if cancel is not None:
+                cancel()
+        if tasks := list(self._tasks):
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks)
+        for issue_id in list(self._issues):
+            self._clear_issue(issue_id)
+        # Again, in case that interrupted it.
+        await self._async_save()
+
+    @callback
+    def async_request(self, *_: Any) -> None:
+        """Run in the background."""
+        if self._stopped:
+            return
+        task = self.entry.async_create_background_task(self.hass, self.reconcile(), f"{DOMAIN} keeper")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    @callback
+    def _async_changed(self, _event: Any) -> None:
+        """Wait for the last of a series of changes."""
+        if self._stopped:
+            return
+        if self._cancel_change is not None:
+            self._cancel_change()
+        self._cancel_change = async_call_later(self.hass, CHANGE_DELAY, self._async_settled)
+
+    @callback
+    def _async_settled(self, _now: Any) -> None:
+        self._cancel_change = None
+        self.async_request()
+
+    @callback
+    def _follow_up(self) -> None:
+        """Run again before the next change or day, because something could not be done yet."""
+        if self._cancel_follow_up is None and not self._stopped:
+            self._cancel_follow_up = async_call_later(self.hass, RETRY_AFTER, self._async_follow_up)
+
+    @callback
+    def _async_follow_up(self, _now: Any) -> None:
+        self._cancel_follow_up = None
+        self.async_request()
+
+    async def reconcile(self) -> None:
+        """Share what is labeled and release what no longer is. Returns when that is done or has failed, and never raises. Calls made during a run share one further run."""
+        # Until everything is loaded, a labeled helper looks like the device behind it.
+        if self._stopped or self.hass.state is not CoreState.running:
+            return
+        self._due = True
+        async with self._lock:
+            if not self._due:
+                return
+            self._due = False
+            try:
+                await self._run()
+            except Exception:
+                _LOGGER.exception("Could not bring the standby up to date")
+
+    async def _run(self) -> None:
+        configured = self.entry.data[CONF_LABEL]
+        if (label := find_label(self.hass, configured)) is None:
+            # Nothing is released: a label deleted by mistake would unpair everything.
+            self._raise_issue(LABEL_ISSUE, LABEL_ISSUE, {"label": configured})
+            self._forget_others(set())
+            return
+        self._clear_issue(LABEL_ISSUE)
+        targets = find_targets(self.hass, label)
+        self._forget_others({target.device_id for target in targets if target.kind is not Kind.UNSUPPORTED})
+        await self._async_save()
+        await self._share_matter(diff(targets, self.adopted))
+
+    @callback
+    def _forget_others(self, wanted: set[str]) -> None:
+        """Drop what was noted about devices that are no longer to be shared."""
+        for device_id in self._waiting.keys() - wanted:
+            self._waiting.pop(device_id)()
+        for issue_id, device_id in list(self._issues.items()):
+            if device_id is not None and device_id not in wanted:
+                self._clear_issue(issue_id)
+        self._last_slot &= wanted
+        self._failures = {device_id: count for device_id, count in self._failures.items() if device_id in wanted}
+        self.problems = {device_id: problem for device_id, problem in self.problems.items() if device_id in wanted or device_id in self.adopted or device_id in self._replaced}
+
+    # Matter.
+
+    async def _share_matter(self, changes: Changes) -> None:
+        held = [device_id for device_id, record in self.adopted.items() if record.kind is Kind.MATTER]
+        release = [device_id for device_id in changes.release if device_id in held]
+        adopt = [target.device_id for target in changes.adopt if target.kind is Kind.MATTER]
+        # Paired, but the pairing could not be told apart yet.
+        adopt += [device_id for device_id in held if self.adopted[device_id].fabric_index is None and device_id not in release]
+        if not held:
+            self._clear_issue(REPLACED_ISSUE)
+            if not adopt and not self._replaced:
+                return
+        if (problem := await self._matter_problem(held)) is not None:
+            # A device waiting to be paired again keeps the reason for that.
+            self.problems.update({device_id: problem for device_id in (*release, *adopt) if device_id not in self._waiting})
+            return
+        for device_id in list(self._replaced):
+            if await self._failed(device_id, self._remove_replaced):
+                self._follow_up()
+        for device_id in release:
+            if await self._failed(device_id, self._release_matter):
+                self._follow_up()
+        for device_id in adopt:
+            # Opening a device to pairing would be in vain, and connecting again starts another run.
+            if not self.link.connected:
+                return
+            # What is left of an old pairing has to go first.
+            if device_id in self._waiting or device_id in self._replaced:
+                continue
+            if await self._failed(device_id, self._adopt_matter):
+                self._retry_later(device_id)
+
+    async def _matter_problem(self, held: list[str]) -> str | None:
+        """Why nothing at all can be paired or released right now, if so."""
+        try:
+            info = await self.link.refresh()
+        except (StandbyUnavailable, StandbyError) as err:
+            return str(err)
+        if info.matter_fabric is None:
+            # Not a replaced standby: its Matter server may still be starting.
+            self._follow_up()
+            return REASON_NO_MATTER
+        if info.matter_fabric != self._fabric:
+            if held:
+                # The recorded node IDs can belong to other devices there.
+                names = ", ".join(sorted(self._name(device_id) for device_id in held))
+                self._raise_issue(REPLACED_ISSUE, REPLACED_ISSUE, {"devices": names}, fixable=True)
+                return REASON_REPLACED
+            self._fabric = info.matter_fabric
+        self._clear_issue(REPLACED_ISSUE)
+        return None
+
+    async def _failed(self, device_id: str, step: Callable[[str], Awaitable[None]]) -> bool:
+        """Do one step for one device and note how it went. Whether it failed, which being refused or not possible right now is not."""
+        failed = True
+        try:
+            await step(device_id)
+        except MatterNotReady as err:
+            self.problems[device_id] = str(err)
+            self._follow_up()
+            failed = False
+        except Refused as err:
+            self.problems[device_id] = str(err)
+            failed = False
+        except (MatterFailed, StandbyUnavailable, StandbyError) as err:
+            # A release is tried every ten minutes for as long as it takes.
+            if self.problems.get(device_id) != str(err):
+                _LOGGER.warning("%s: %s", self._name(device_id), err)
+            self.problems[device_id] = str(err)
+        # One device must not keep the others from being shared.
+        except Exception:
+            self.problems[device_id] = REASON_UNEXPECTED
+            _LOGGER.exception("Unexpected error with %s", self._name(device_id))
+        else:
+            self.problems.pop(device_id, None)
+            self._failures.pop(device_id, None)
+            failed = False
+        return failed
+
+    @callback
+    def _retry_later(self, device_id: str) -> None:
+        """Leave a device alone for a while after a failed pairing: the standby may even still be pairing it."""
+        failures = self._failures[device_id] = self._failures.get(device_id, 0) + 1
+
+        @callback
+        def retry(_now: Any) -> None:
+            del self._waiting[device_id]
+            self.async_request()
+
+        self._waiting[device_id] = async_call_later(self.hass, RETRY_AFTER if failures <= QUICK_RETRIES else RUN_INTERVAL, retry)
+
+    async def _call_matter(self, command: str, timeout: float = CALL_TIMEOUT, **fields: Any) -> dict[str, Any]:
+        """Run a Matter command on the standby that the records are about, and on no other."""
+        if self.link.info.matter_fabric != self._fabric:
+            raise StandbyUnavailable("The standby has changed")
+        return await self.link.call(command, timeout=timeout, **fields)
+
+    async def _adopt_matter(self, device_id: str) -> None:
+        if not (label := self.link.info.matter_label):
+            raise Refused(REASON_NAME)
+        pairings = await async_pairings(self.hass, device_id)
+        if (held := self.adopted.get(device_id)) is not None:
+            standby_ref, index = held.standby_ref, find_pairing(pairings, label)
+        elif label in pairings.labels.values():
+            standby_ref, index = await self._recover(device_id, label, pairings)
+        else:
+            standby_ref, index = await self._pair(device_id, label, pairings)
+        if index is None:
+            raise MatterFailed(REASON_UNCLEAR)
+        self._show_slots(device_id, SlotDecision.OK)
+        await self._async_record(device_id, Adopted(Kind.MATTER, standby_ref, index, label))
+
+    async def _recover(self, device_id: str, label: str, pairings: Pairings) -> tuple[list[str], int]:
+        """Find the pairing made when a reply was lost, or before this server lost its records. Pairing again would take another slot."""
+        index = find_pairing(pairings, label)
+        reply = await self._call_matter("lifeboat/find_matter", **async_identity(self.hass, device_id)) if index is not None else {}
+        if (node_id := reply.get("node_id")) is None:
+            raise Refused(REASON_NAME)
+        return [str(node_id)], index
+
+    async def _pair(self, device_id: str, label: str, before: Pairings) -> tuple[list[str], int | None]:
+        """Pair the standby with a device that has room for it."""
+        decision = slots(*await async_slots(self.hass, device_id))
+        if decision is SlotDecision.LAST and device_id in self._last_slot:
+            decision = SlotDecision.OK
+        self._show_slots(device_id, decision)
+        if decision is not SlotDecision.OK:
+            raise Refused(REASON_LAST_SLOT if decision is SlotDecision.LAST else REASON_NO_SLOT)
+
+        code = await async_open_window(self.hass, device_id)
+        reply = await self._call_matter("lifeboat/adopt_matter", timeout=PAIRING_TIMEOUT, token=code)
+        if (node_id := reply.get("node_id")) is None:
+            raise MatterFailed(REASON_UNCLEAR)
+        standby_ref = [str(node_id)]
+        # Before anything else can go wrong, so that a later release can clean up.
+        await self._async_record(device_id, Adopted(Kind.MATTER, standby_ref))
+        index = find_pairing(await async_pairings(self.hass, device_id), label)
+        return standby_ref, None if index in before.labels else index
+
+    async def _release_matter(self, device_id: str) -> None:
+        held = self.adopted[device_id]
+        await self._call_matter("lifeboat/release_matter", timeout=RELEASE_TIMEOUT, node_id=int(held.standby_ref[0]))
+        # The standby also forgets a device it could not reach.
+        await self._ensure_removed(device_id, held)
+        del self.adopted[device_id]
+        await self._async_save()
+
+    async def _remove_replaced(self, device_id: str) -> None:
+        await self._ensure_removed(device_id, self._replaced[device_id])
+        del self._replaced[device_id]
+        await self._async_save()
+
+    async def _ensure_removed(self, device_id: str, held: Adopted) -> None:
+        """Raise unless the recorded pairing is off the device, removing it if necessary."""
+        if held.fabric_index is None or dr.async_get(self.hass).async_get(device_id) is None:
+            return
+        pairings = await async_pairings(self.hass, device_id)
+        if pairings.labels.get(held.fabric_index) == held.fabric_label:
+            await self._remove(device_id, held, pairings)
+
+    async def _remove(self, device_id: str, held: Adopted, pairings: Pairings) -> None:
+        """Remove the recorded pairing from the device, and check that it is gone."""
+        if not may_remove(pairings, held):
+            raise MatterFailed(REASON_NOT_OURS)
+        await async_remove_pairing(self.hass, device_id, held.fabric_index)
+        if (await async_pairings(self.hass, device_id)).labels.get(held.fabric_index) == held.fabric_label:
+            raise MatterFailed(REASON_NOT_REMOVED)
+
+    # What the user decides.
+
+    async def async_confirm_last_slot(self, device_id: str) -> None:
+        """Let the standby take the last free slot of a device."""
+        self._last_slot.add(device_id)
+        await self._async_save()
+        self.async_request()
+
+    async def async_confirm_replaced(self) -> bool:
+        """Remove the pairings of the previous standby and share everything with the new one. False if there is no new one."""
+        async with self._lock:
+            if self.link.info is None or self.link.info.matter_fabric in (None, self._fabric):
+                return False
+            self._replaced |= {device_id: held for device_id, held in self.adopted.items() if held.kind is Kind.MATTER}
+            self.adopted = {device_id: held for device_id, held in self.adopted.items() if held.kind is not Kind.MATTER}
+            self._fabric = self.link.info.matter_fabric
+            await self._async_save()
+        self.async_request()
+        return True
+
+    async def async_remove_orphaned_pairing(self, device_id: str) -> None:
+        """Remove the standby's pairing from a device without the standby, which may be gone for good."""
+        name = self._name(device_id)
+        async with self._lock:
+            records = self._replaced if device_id in self._replaced else self.adopted
+            if (held := records.get(device_id)) is None or held.kind is not Kind.MATTER:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_pairing", translation_placeholders={"device": name})
+            try:
+                await self._remove(device_id, held, await async_pairings(self.hass, device_id))
+            except MatterFailed as err:
+                raise HomeAssistantError(translation_domain=DOMAIN, translation_key="pairing_not_removed", translation_placeholders={"device": name, "reason": str(err)}) from err
+            del records[device_id]
+            await self._async_save()
+
+    # Records and issues.
+
+    async def _async_record(self, device_id: str, held: Adopted) -> None:
+        self.adopted[device_id] = held
+        await self._async_save()
+
+    def _records(self) -> dict[str, Any]:
+        return {
+            "matter_fabric": self._fabric,
+            "adopted": {device_id: asdict(held) for device_id, held in self.adopted.items()},
+            "replaced": {device_id: asdict(held) for device_id, held in self._replaced.items()},
+            "last_slot": sorted(self._last_slot),
+        }
+
+    async def _async_save(self) -> None:
+        if (data := self._records()) != self._saved:
+            await self._store.async_save(data)
+            self._saved = data
+
+    def _name(self, device_id: str) -> str:
+        device = dr.async_get(self.hass).async_get(device_id)
+        return (device and (device.name_by_user or device.name)) or device_id
+
+    @callback
+    def _show_slots(self, device_id: str, decision: SlotDecision) -> None:
+        """Raise the issue about the device's free slots, if any, and clear the other."""
+        for issue, wanted in ((LAST_SLOT_ISSUE, SlotDecision.LAST), (NO_SLOT_ISSUE, SlotDecision.FULL)):
+            if decision is wanted:
+                self._raise_issue(f"{issue}_{device_id}", issue, {"device": self._name(device_id)}, fixable=issue == LAST_SLOT_ISSUE, device_id=device_id)
+            else:
+                self._clear_issue(f"{issue}_{device_id}")
+
+    @callback
+    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, device_id: str | None = None) -> None:
+        self._issues[issue_id] = device_id
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            data={ATTR_DEVICE_ID: device_id},
+            is_fixable=fixable,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=translation_key,
+            translation_placeholders=placeholders,
+        )
+
+    @callback
+    def _clear_issue(self, issue_id: str) -> None:
+        self._issues.pop(issue_id, None)
+        ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+
+@dataclass
+class PrimaryData:
+    """What runs on the primary."""
+
+    link: StandbyLink
+    keeper: Keeper
+
+    async def stop(self) -> None:
+        """Stop sharing, then say goodbye."""
+        try:
+            await self.keeper.stop()
+        finally:
+            await self.link.stop()
+
+
+type PrimaryConfigEntry = ConfigEntry[PrimaryData]
+
+
+@callback
+def async_get_keeper(hass: HomeAssistant) -> Keeper | None:
+    """The keeper of the running primary role, if this instance has it."""
+    data = next((entry.runtime_data for entry in hass.config_entries.async_loaded_entries(DOMAIN)), None)
+    return data.keeper if isinstance(data, PrimaryData) else None
+
+
+@callback
+def async_register_actions(hass: HomeAssistant) -> None:
+    async def remove_orphaned_pairing(call: ServiceCall) -> None:
+        if (keeper := async_get_keeper(hass)) is None:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_primary")
+        await keeper.async_remove_orphaned_pairing(call.data[ATTR_DEVICE_ID])
+
+    async_register_admin_service(hass, DOMAIN, REMOVE_ORPHANED_PAIRING, remove_orphaned_pairing, vol.Schema({vol.Required(ATTR_DEVICE_ID): cv.string}))

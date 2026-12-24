@@ -8,6 +8,7 @@ from typing import Final
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integration
 
 
@@ -50,6 +51,16 @@ class SlotDecision(StrEnum):
 
 
 @dataclass(frozen=True)
+class Pairings:
+    """The controllers a Matter device is paired with."""
+
+    # By fabric index.
+    labels: Mapping[int, str | None]
+    # The index of this server's own pairing.
+    own: int
+
+
+@dataclass(frozen=True)
 class Changes:
     adopt: list[Target]
     release: list[str]
@@ -67,6 +78,13 @@ _MATTER_NODE_PART: Final = "MatterNodeDevice"
 
 # The standby connects to these per config entry, sub-devices and all.
 _PAIRED_PER_ENTRY: Final = frozenset({"esphome", "wled"})
+
+
+def find_label(hass: HomeAssistant, configured: str) -> str | None:
+    """The ID of the configured label. The user enters a name; an ID works too, and still finds a label that was renamed."""
+    labels = lr.async_get(hass)
+    label = labels.async_get_label_by_name(configured) or labels.async_get_label(configured)
+    return label.label_id if label else None
 
 
 def find_targets(hass: HomeAssistant, label: str) -> list[Target]:
@@ -104,6 +122,17 @@ def slots(used: int, supported: int) -> SlotDecision:
     if free > 1:
         return SlotDecision.OK
     return SlotDecision.LAST if free == 1 else SlotDecision.FULL
+
+
+def find_pairing(pairings: Pairings, label: str) -> int | None:
+    """The index of the one pairing with this label. None if several have it, or if it is this server's own."""
+    found = [index for index, name in pairings.labels.items() if name == label]
+    return found[0] if len(found) == 1 and found[0] != pairings.own else None
+
+
+def may_remove(pairings: Pairings, held: Adopted) -> bool:
+    """Whether the recorded pairing is still the standby's. Nothing is ever removed from a device without this: an index is reused, and removing the wrong one locks another controller out."""
+    return bool(held.fabric_label) and held.fabric_index in pairings.labels and pairings.labels[held.fabric_index] == held.fabric_label and held.fabric_index != pairings.own
 
 
 def diff(targets: list[Target], adopted: Mapping[str, Adopted]) -> Changes:

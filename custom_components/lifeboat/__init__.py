@@ -9,7 +9,8 @@ from homeassistant.helpers.typing import ConfigType
 from .api import async_register_commands
 from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, ROLE_PRIMARY
 from .dashboard import async_setup_dashboard
-from .link import PrimaryConfigEntry, StandbyLink
+from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_actions, keeper_store
+from .link import StandbyLink
 from .watch import LifeboatConfigEntry, Watcher, standby_store
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -18,8 +19,9 @@ NO_ACTIONS_ISSUE = "no_notify_actions"
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the commands once; they cannot be unregistered with an entry."""
+    """Register the commands and actions once; the commands cannot be unregistered with an entry."""
     async_register_commands(hass)
+    async_register_actions(hass)
     return True
 
 
@@ -38,9 +40,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | Pr
 
 
 async def _async_setup_primary(hass: HomeAssistant, entry: PrimaryConfigEntry) -> bool:
-    link = entry.runtime_data = StandbyLink(hass, entry)
+    link = StandbyLink(hass, entry)
+    primary = entry.runtime_data = PrimaryData(link, Keeper(hass, entry, link))
     # Not on EVENT_HOMEASSISTANT_STOP: Home Assistant cancels background tasks, the connection's among them, before firing it.
-    entry.async_on_unload(hass.async_add_shutdown_job(HassJob(link.stop, f"{DOMAIN} goodbye")))
+    entry.async_on_unload(hass.async_add_shutdown_job(HassJob(primary.stop, f"{DOMAIN} goodbye")))
+    await primary.keeper.async_start()
     await link.start()
     return True
 
@@ -66,7 +70,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | P
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
-async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
-    """Forget the primary. The primary role clears its own issues when unloaded."""
+async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> None:
+    """Forget the primary, or what the standby holds.
+
+    The devices stay paired with the standby: unpairing them could fail halfway, and they can still be controlled there. If the entry is added again, the keeper finds those pairings through lifeboat/find_matter.
+    """
+    if entry.data[CONF_ROLE] == ROLE_PRIMARY:
+        # The role clears its own issues when unloaded.
+        await keeper_store(hass).async_remove()
+        return
     ir.async_delete_issue(hass, DOMAIN, NO_ACTIONS_ISSUE)
     await standby_store(hass).async_remove()

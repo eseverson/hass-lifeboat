@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN, PROTOCOL
-from .matter import async_fabric
+from .matter import MatterFailed, async_commission, async_fabric, async_find_node, async_remove_node
 from .watch import Primary, Watcher
 
 
@@ -21,7 +21,7 @@ def _schema(fields: dict[Any, Any]) -> vol.All:
 
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
-    for command in (ws_hello, ws_heartbeat, ws_goodbye):
+    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter):
         websocket_api.async_register_command(hass, command)
 
 
@@ -89,3 +89,59 @@ def ws_goodbye(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
         return
     watcher.async_goodbye()
     connection.send_result(msg["id"], {})
+
+
+# The field is named token because Home Assistant logs messages at debug level, and leaves out what has that name.
+@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/adopt_matter", vol.Required("token"): str}))
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_adopt_matter(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Pair with a device the primary has opened to pairing."""
+    if _watcher(hass, connection, msg) is None:
+        return
+    try:
+        node_id = await async_commission(hass, msg["token"])
+    except MatterFailed as err:
+        connection.send_error(msg["id"], "matter_failed", str(err))
+        return
+    connection.send_result(msg["id"], {"node_id": node_id})
+
+
+@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/release_matter", vol.Required("node_id"): int}))
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_release_matter(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Unpair from a device."""
+    if _watcher(hass, connection, msg) is None:
+        return
+    try:
+        await async_remove_node(hass, msg["node_id"])
+    except MatterFailed as err:
+        connection.send_error(msg["id"], "matter_failed", str(err))
+        return
+    connection.send_result(msg["id"], {})
+
+
+@websocket_api.websocket_command(
+    _schema(
+        {
+            vol.Required("type"): "lifeboat/find_matter",
+            vol.Required("vendor_id"): int,
+            vol.Required("product_id"): int,
+            vol.Optional("serial_number", default=None): vol.Any(str, None),
+            vol.Optional("unique_id", default=None): vol.Any(str, None),
+        }
+    )
+)
+@websocket_api.require_admin
+@callback
+def ws_find_matter(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Say which node a device is here, for a primary that has lost its record."""
+    if _watcher(hass, connection, msg) is None:
+        return
+    try:
+        node_id = async_find_node(hass, msg["vendor_id"], msg["product_id"], msg["serial_number"], msg["unique_id"])
+    except MatterFailed as err:
+        connection.send_error(msg["id"], "matter_failed", str(err))
+        return
+    connection.send_result(msg["id"], {"node_id": node_id})

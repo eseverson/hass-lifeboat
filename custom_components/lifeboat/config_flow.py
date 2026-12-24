@@ -10,11 +10,13 @@ from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE, Conf
 from homeassistant.const import CONF_TOKEN, CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import label_registry as lr
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, TextSelector, TextSelectorConfig, TextSelectorType
 
 from .const import CONF_ADDRESS, CONF_AWAY_HINT, CONF_LABEL, CONF_NOTIFY_ACTIONS, CONF_ROLE, CONF_ROUTER_HOST, DEFAULT_LABEL, DOMAIN, PROTOCOL, ROLE_PRIMARY, ROLE_STANDBY
 from .link import Connection, InvalidAuth, StandbyError, StandbyUnavailable, async_hello
+from .plan import find_label
 
 _TOKEN_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 _ERROR_CODES = {"unauthorized": "not_admin", "unknown_command": "lifeboat_missing", "not_standby": "lifeboat_missing"}
@@ -85,6 +87,13 @@ async def _async_check_standby(hass: HomeAssistant, data: Mapping[str, Any]) -> 
     return None if info.protocol == PROTOCOL else "protocol"
 
 
+@callback
+def _ensure_label(hass: HomeAssistant, name: str) -> None:
+    """Create the label, so that devices can be given it right away."""
+    if find_label(hass, name) is None:
+        lr.async_get(hass).async_create(name)
+
+
 class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
     """Add Lifeboat to this instance."""
 
@@ -101,6 +110,7 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
                 if error := await _async_check_standby(self.hass, data):
                     errors = {"base": error}
                 else:
+                    _ensure_label(self.hass, data[CONF_LABEL])
                     return self.async_create_entry(title="Lifeboat primary", data={CONF_ROLE: ROLE_PRIMARY, **data})
         return self._show_primary_form("primary", user_input or {}, errors)
 
@@ -116,6 +126,7 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
                 if error := await _async_check_standby(self.hass, {**entry.data, **data}):
                     errors = {"base": error}
                 else:
+                    _ensure_label(self.hass, data[CONF_LABEL])
                     return self.async_update_reload_and_abort(entry, data_updates=data)
         return self._show_primary_form("reconfigure", user_input or entry.data, errors)
 

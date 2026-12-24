@@ -1,0 +1,7 @@
+remove_orphaned_pairing:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: matter

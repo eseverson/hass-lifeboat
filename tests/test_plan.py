@@ -1,7 +1,5 @@
 """Tests for deciding what to do with each labeled device."""
 
-from typing import Any
-
 import pytest
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
@@ -11,62 +9,14 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import async_get_integration
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.plan import Adopted, Changes, Kind, SlotDecision, Target, diff, find_targets, slots
+from custom_components.lifeboat.plan import Adopted, Changes, Kind, Pairings, SlotDecision, Target, diff, find_label, find_pairing, may_remove, slots
+
+from .home import Home
 
 PROXY = "Bluetooth proxy: a second connection could take Bluetooth away from this server"
 HELPER = "Helper: label the underlying device instead"
 NOTHING = "No entity that can be controlled"
 NODE = "deviceid_00000000000000AA-0000000000000001"
-
-
-class Home:
-    """A primary's registries, filled by hand."""
-
-    def __init__(self, hass: HomeAssistant) -> None:
-        self.hass = hass
-        self.devices = dr.async_get(hass)
-        self.entities = er.async_get(hass)
-        self.label = lr.async_get(hass).async_create("critical").label_id
-        self._entries: dict[str, MockConfigEntry] = {}
-
-    def entry(self, domain: str) -> MockConfigEntry:
-        if domain not in self._entries:
-            self._entries[domain] = MockConfigEntry(domain=domain)
-            self._entries[domain].add_to_hass(self.hass)
-        return self._entries[domain]
-
-    def device(self, domain: str, name: str, *, labeled: bool = False, identifier: str | None = None, **changes: Any) -> str:
-        device = self.devices.async_get_or_create(config_entry_id=self.entry(domain).entry_id, identifiers={(domain, identifier or name)})
-        return self._change_device(device.id, labeled, changes)
-
-    def child(self, domain: str, parent: str, name: str, *, labeled: bool = False, identifier: str | None = None) -> str:
-        device = self.devices.async_get_or_create_child(config_entry_id=self.entry(domain).entry_id, identifiers={(domain, identifier or name)}, parent_device_id=parent)
-        if labeled:
-            self.devices.async_update_child_device(device.id, labels={self.label})
-        return device.id
-
-    def _change_device(self, device_id: str, labeled: bool, changes: dict[str, Any]) -> str:
-        if labeled:
-            changes["labels"] = {self.label}
-        if changes:
-            self.devices.async_update_device(device_id, **changes)
-        return device_id
-
-    def entity(self, entity_id: str, platform: str, device_id: str | None = None, *, labeled: bool = False, **kwargs: Any) -> str:
-        domain, object_id = entity_id.split(".")
-        entry = self.entities.async_get_or_create(domain, platform, object_id, suggested_object_id=object_id, device_id=device_id, config_entry=self.entry(platform), **kwargs)
-        assert entry.entity_id == entity_id
-        if labeled:
-            self.entities.async_update_entity(entity_id, labels={self.label})
-        return entity_id
-
-    def targets(self) -> list[Target]:
-        return find_targets(self.hass, self.label)
-
-
-@pytest.fixture
-def home(hass: HomeAssistant) -> Home:
-    return Home(hass)
 
 
 def test_labeled_device_yields_its_controllable_entities(home: Home) -> None:
@@ -383,3 +333,54 @@ async def test_labeled_helper_is_never_substituted(hass: HomeAssistant, home: Ho
     home.entity("switch.helper", "template", device, labeled=True)
 
     assert home.targets() == [Target("switch.helper", Kind.UNSUPPORTED, ("switch.helper",), HELPER)]
+
+
+def test_the_label_is_found_by_name_or_id(hass: HomeAssistant) -> None:
+    labels = lr.async_get(hass)
+    label_id = labels.async_create("Top priority").label_id
+    assert find_label(hass, "top PRIORITY") == label_id
+    assert find_label(hass, label_id) == label_id
+    assert find_label(hass, "critical") is None
+
+    # Renamed, so only its ID still matches what was configured, until another label takes the name.
+    labels.async_update(label_id, name="Vital")
+    assert find_label(hass, label_id) == label_id
+    other = labels.async_create(label_id).label_id
+    assert other != label_id
+    assert find_label(hass, label_id) == other
+
+
+@pytest.mark.parametrize(
+    ("labels", "index"),
+    [
+        ({1: "Google", 2: "noir", 4: "Lifeboat"}, 4),
+        ({1: "Google", 2: "noir"}, None),
+        ({1: "Lifeboat", 2: "noir", 4: "Lifeboat"}, None),
+        ({1: "Google", 2: "Lifeboat"}, None),
+        ({2: "Lifeboat", 4: "Lifeboat"}, None),
+    ],
+    ids=["one", "none", "two", "only our own", "our own too"],
+)
+def test_find_pairing(labels: dict[int, str | None], index: int | None) -> None:
+    assert find_pairing(Pairings(labels, own=2), "Lifeboat") == index
+
+
+@pytest.mark.parametrize(
+    ("labels", "index", "label", "allowed"),
+    [
+        ({2: "noir", 3: "Lifeboat"}, 3, "Lifeboat", True),
+        ({2: "noir", 3: "Lifeboat", 4: "Lifeboat"}, 3, "Lifeboat", True),
+        ({2: "noir"}, 3, "Lifeboat", False),
+        ({2: "noir", 4: "Lifeboat"}, 3, "Lifeboat", False),
+        ({2: "noir", 3: "Google"}, 3, "Lifeboat", False),
+        ({2: "noir", 3: "lifeboat"}, 3, "Lifeboat", False),
+        ({2: "noir", 3: None}, 3, None, False),
+        ({2: "noir", 3: ""}, 3, "", False),
+        ({2: "noir", 3: "Lifeboat"}, 3, None, False),
+        ({2: "noir", 3: "Lifeboat"}, None, None, False),
+        ({2: "Lifeboat"}, 2, "Lifeboat", False),
+    ],
+    ids=["same", "another has the label too", "gone", "moved", "reused", "other case", "no label", "empty label", "label not recorded", "index not recorded", "our own"],
+)
+def test_may_remove(labels: dict[int, str | None], index: int | None, label: str | None, allowed: bool) -> None:
+    assert may_remove(Pairings(labels, own=2), Adopted(Kind.MATTER, ["7"], index, label)) is allowed

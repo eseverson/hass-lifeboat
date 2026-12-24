@@ -21,7 +21,7 @@ from .fake_standby import TOKEN, FakeStandby, Pauses, until
 async def set_up(hass: HomeAssistant, entry: MockConfigEntry) -> StandbyLink:
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    return entry.runtime_data
+    return entry.runtime_data.link
 
 
 @pytest.fixture
@@ -182,10 +182,10 @@ async def test_goodbye_is_given_up_after_5_s(hass: HomeAssistant, link: StandbyL
 
 async def test_call(link: StandbyLink, server: FakeStandby) -> None:
     server.replies["lifeboat/adopt_matter"] = {"node_id": 7}
-    assert await link.call("lifeboat/adopt_matter", timeout=300, code="123") == {"node_id": 7}
+    assert await link.call("lifeboat/adopt_matter", timeout=300, token="123") == {"node_id": 7}
     sent = server.received[-1]
     del sent["id"]
-    assert sent == {"type": "lifeboat/adopt_matter", "code": "123"}
+    assert sent == {"type": "lifeboat/adopt_matter", "token": "123"}
 
     server.replies["lifeboat/test"] = "boom"
     with pytest.raises(StandbyError) as error:
@@ -277,7 +277,7 @@ async def test_a_rejected_token_starts_reauth_and_waits_an_hour(hass: HomeAssist
     result = await hass.config_entries.flow.async_configure(reauth_flows(hass)[0]["flow_id"], {"token": TOKEN})
     assert result["reason"] == "reauth_successful"
     await hass.async_block_till_done()
-    await until(lambda: primary_entry.runtime_data.connected)
+    await until(lambda: primary_entry.runtime_data.link.connected)
 
 
 async def test_reauth_is_asked_again_after_an_abandoned_reconfigure(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
@@ -341,3 +341,14 @@ async def test_on_connected(hass: HomeAssistant, link: StandbyLink, server: Fake
     assert not removed
     assert link.connected
     assert [record for record in caplog.records if record.levelno == logging.ERROR and record.exc_info and "broken callback" in str(record.exc_info[1])]
+
+
+async def test_refresh_asks_again_who_the_standby_is(link: StandbyLink, server: FakeStandby) -> None:
+    connected: list[bool] = []
+    link.on_connected(lambda: connected.append(True))
+    server.replies["lifeboat/hello"] = {"protocol": 1, "matter_label": "Cabin"}
+    assert (await link.refresh()).matter_label == "Cabin"
+    assert link.info.matter_label == "Cabin"
+    first, second = [{key: value for key, value in message.items() if key != "id"} for message in server.received if message["type"] == "lifeboat/hello"]
+    assert first == second
+    assert connected == []

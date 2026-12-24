@@ -56,7 +56,7 @@
         },
         "data_description": {
           "url": "The standby's Home Assistant, for example http://standby.local:8123.",
-          "label": "Devices with this label are kept controllable from the standby.",
+          "label": "Devices with this label are kept controllable from the standby. After a change, devices that only have the old label are unpaired from it.",
           "address": "The URL at which the standby reaches this server.",
           "router_host": "Optional. The standby raises no outage alert while the router is unreachable too."
         }
@@ -113,6 +113,66 @@
     "protocol_mismatch": {
       "title": "The standby runs an incompatible version",
       "description": "The two instances run incompatible versions of Lifeboat. Outages are still detected, but nothing else is kept up to date. Update the older one."
+    },
+    "label_missing": {
+      "title": "The label \"{label}\" does not exist",
+      "description": "Lifeboat keeps the devices with the label \"{label}\" controllable from the standby, but there is no such label. Until there is, no further device is shared, and none is taken back. Create the label and give it to those devices, or choose another one by reconfiguring Lifeboat."
+    },
+    "last_slot": {
+      "title": "{device} has only one free pairing slot",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Use the last pairing slot of {device}?",
+            "description": "A Matter device can be paired with a limited number of controllers, and {device} has room for one more. If you confirm, the standby takes that slot. No other app or hub can then be paired with the device until one of its controllers is removed.\n\nIf you do not want this, remove a controller you no longer use from the device, or remove the label from it."
+          }
+        },
+        "abort": {
+          "not_loaded": "Lifeboat is not running. Try again once it is."
+        }
+      }
+    },
+    "no_slot": {
+      "title": "{device} has no free pairing slot",
+      "description": "{device} is already paired with as many controllers as it supports, so the standby cannot control it. Remove a controller you no longer use from the device. Lifeboat looks again at least once a day."
+    },
+    "standby_replaced": {
+      "title": "The standby was replaced",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Pair these devices with the new standby?",
+            "description": "The standby has a new Matter identity, as after a reinstallation. The pairings of the previous one are still on these devices: {devices}.\n\nIf you confirm, Lifeboat removes the previous standby's pairing from each of them and pairs those that have the label with the new one. The previous standby can then no longer control them.\n\nIf the previous standby will be back, do not confirm. Until one of the two happens, no Matter device is paired or unpaired."
+          }
+        },
+        "abort": {
+          "not_loaded": "Lifeboat is not running. Try again once it is.",
+          "not_replaced": "The previous standby is back, or the new one cannot be identified right now. Nothing was changed."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "not_primary": {
+      "message": "Lifeboat is not running as the primary on this Home Assistant instance."
+    },
+    "no_pairing": {
+      "message": "Lifeboat has no pairing of the standby on record for {device}."
+    },
+    "pairing_not_removed": {
+      "message": "The standby's pairing was not removed from {device}. {reason}."
+    }
+  },
+  "services": {
+    "remove_orphaned_pairing": {
+      "name": "Remove orphaned pairing",
+      "description": "Removes the standby's pairing from a Matter device without the standby's help, for example because the standby no longer exists. Does nothing unless the pairing is still recognizably the standby's.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "The Matter device to remove the pairing from."
+        }
+      }
     }
   }
 }
