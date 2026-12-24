@@ -138,7 +138,7 @@ async def test_broken_link_is_a_warning(hass: HomeAssistant, standby: MockConfig
 async def test_down_alert_says_since_when(hass: HomeAssistant, standby: MockConfigEntry, freezer, now: str, since: str) -> None:
     freezer.move_to(dt_util.utc_from_timestamp(at(now)))
     config = build(hass, [add(hass, "light.hall")], "noir", status=Status.DOWN, since=at("2026-12-23 14:32"))
-    assert alert(hass, primary_card(config)) == f"noir is down {since} These controls still work without it."
+    assert alert(hass, primary_card(config)) == f"noir has been down {since} These controls still work without it."
     # Across the whole page on a wide screen, not one column of it.
     assert config["views"][0]["sections"][0]["column_span"] == 4
     assert [card["entity"] for card in tiles(config)] == ["light.hall"]
@@ -234,7 +234,7 @@ async def test_open_page_turns_green_with_the_first_heartbeat(hass: HomeAssistan
 
 async def test_open_page_turns_to_the_down_alert_and_back(hass: HomeAssistant, page: OpenPage, primary, world: World) -> None:
     await go_down(hass, world)
-    assert alert(hass, await page.reloaded()) == "noir is down since 16:05."
+    assert alert(hass, await page.reloaded()) == "noir has been down since 16:05."
     await primary("lifeboat/heartbeat")
     assert green(await page.reloaded())
 
@@ -242,7 +242,7 @@ async def test_open_page_turns_to_the_down_alert_and_back(hass: HomeAssistant, p
 async def test_down_alert_keeps_its_start_across_a_restart(hass: HomeAssistant, standby: MockConfigEntry, page: OpenPage, world: World) -> None:
     await go_down(hass, world)
     await restart(hass, standby, world)
-    assert alert(hass, await page.card()) == "noir is down since 16:05."
+    assert alert(hass, await page.card()) == "noir has been down since 16:05."
 
 
 async def test_open_page_adds_the_day_at_midnight(hass: HomeAssistant, page: OpenPage, world: World, freezer) -> None:
@@ -250,7 +250,7 @@ async def test_open_page_adds_the_day_at_midnight(hass: HomeAssistant, page: Ope
     await page.reloaded()
     freezer.move_to(dt_util.utc_from_timestamp(at("2026-12-24 00:00:01")))
     async_fire_time_changed(hass, dt_util.utcnow())
-    assert alert(hass, await page.reloaded()) == "noir is down since 16:05 on December 23."
+    assert alert(hass, await page.reloaded()) == "noir has been down since 16:05 on December 23."
 
 
 async def test_open_page_drops_the_green_when_heartbeats_stop(hass: HomeAssistant, page: OpenPage, world: World) -> None:

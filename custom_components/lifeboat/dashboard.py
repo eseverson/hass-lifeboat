@@ -84,7 +84,7 @@ def _down_text(name: str, since: float | None, controls: bool) -> str:
     text = f"{name} is down"
     if since is not None:
         start = dt_util.as_local(dt_util.utc_from_timestamp(since))
-        text += f" since {start:%H:%M}"
+        text = f"{name} has been down since {start:%H:%M}"
         if start.date() != dt_util.now().date():
             text += f" on {start:%B} {start.day}"
     text += "."
