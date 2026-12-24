@@ -216,6 +216,9 @@ class MatterSharing(ABC):
             raise MatterFailed(REASON_UNCLEAR)
         self._show_slots(device_id, SlotDecision.OK)
         await self._async_record(device_id, replace(self.adopted[device_id], fabric_index=index, fabric_label=label))
+        if all(other == index for other, name in pairings.labels.items() if name == label):
+            # Nothing else had the name when that was read, before a new pairing. Whoever still followed the issue would remove the one in use.
+            self._clear_issue(f"{MAY_REMAIN_ISSUE}_{device_id}")
 
     def _is_other_node(self, device_id: str, found: dict[str, Any], pairings: Pairings) -> bool:
         """Whether the node that the standby found is certainly not its pairing with this device. It can be another device's, because not every maker gives its devices IDs of their own, or a pairing that was removed."""

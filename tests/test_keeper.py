@@ -125,6 +125,22 @@ async def test_a_pairing_that_may_remain_is_shown_until_the_user_has_looked(hous
     assert house.keeper._last_slot == set()  # noqa: SLF001
 
 
+@pytest.mark.parametrize("left", [False, True], ids=["nothing left", "one left"])
+async def test_a_new_pairing_settles_whether_an_old_one_remains(house: Household, left: bool) -> None:
+    lock = await leave_unclear_pairing(house, {1: "Google", 3: "noir"})
+    if left:
+        # The old one is of a standby that has been replaced since, by one of the same name.
+        house.labels(lock).update({2: "Lifeboat", 4: "Lifeboat"})
+        house.nodes = {9: (house.node(lock).device, 4)}
+    else:
+        house.joins = ["Lifeboat"]
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {lock: house.record(lock, "9" if left else "7", 4 if left else 2)}
+    # Whoever follows the issue removes an entry with the standby's name, which would now be the one in use.
+    assert (house.issue(f"pairing_may_remain_{lock}") is not None) is left
+
+
 async def test_removing_the_entry_also_removes_the_issue_about_a_pairing_that_may_remain(house: Household) -> None:
     lock = await leave_unclear_pairing(house, {1: "Google", 3: "noir"})
     await house.hass.config_entries.async_remove(house.entry.entry_id)
