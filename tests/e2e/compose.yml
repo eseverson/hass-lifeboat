@@ -80,6 +80,15 @@ services:
     ports:
       - 127.0.0.1:6054:6054
 
+  # Has no encryption key, without which the standby could set one of its own.
+  esphome-open:
+    <<: *esphome
+    container_name: lifeboat-e2e-esphome-open
+    volumes:
+      - ./esphome/open:/config
+    ports:
+      - 127.0.0.1:6055:6055
+
 volumes:
   matter-primary:
   matter-standby:

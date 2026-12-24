@@ -6,7 +6,7 @@ Runs on a developer machine and drives everything on a throwaway Docker host ove
 
 The containers come from compose.yml. This script reaches them through SSH port forwards, and the standby's notifications come back through a reverse forward to a stub here. Everything it creates on the host is removed at the end, also after a failure or Ctrl-C; images stay.
 
---fast installs the integration with shortened timing constants. --esphome adds two ESPHome devices on ESPHome's host platform, one of which must not be shared. --screenshots DIR also operates the standby's page in a phone-sized Chromium (add `--with playwright`). --logs DIR keeps the container logs.
+--fast installs the integration with shortened timing constants. --esphome adds three ESPHome devices on ESPHome's host platform, two of which must not be shared. --screenshots DIR also operates the standby's page in a phone-sized Chromium (add `--with playwright`). --logs DIR keeps the container logs.
 """
 
 import argparse
@@ -43,7 +43,7 @@ WORK = PREFIX
 
 PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT = 8123, 8124, 5580, 5581, 1883
 LIGHT_PORT, NOTIFY_PORT = 5540, 8199
-ESPHOME_PORTS = {"switch": 6053, "serial": 6054}
+ESPHOME_PORTS = {"switch": 6053, "serial": 6054, "open": 6055}
 
 ESPHOME_DEVICE = """\
 esphome:
@@ -58,9 +58,7 @@ logger:
 
 api:
   port: {port}
-  encryption:
-    key: "{key}"
-
+{encryption}
 switch:
   - platform: template
     name: Relay
@@ -69,6 +67,10 @@ switch:
       - logger.log: "relay is now ON"
     on_turn_off:
       - logger.log: "relay is now OFF"
+"""
+ENCRYPTION = """\
+  encryption:
+    key: "{key}"
 """
 # Any port would do: it only has to be there for the device to offer it.
 SERIAL_PROXY = """
@@ -138,10 +140,14 @@ LOCK = {"entity_id": "lock.side_entrance", "name": "Side door", "area": "Hallway
 BUTTON = {"entity_id": "button.feed_the_cat", "name": "Cat feeder", "area": "Kitchen"}
 RELAY = {"entity_id": "switch.garage_relay", "name": "Garage relay", "area": "Garage"}
 SERIAL = {"entity_id": "switch.cellar_serial", "name": "Cellar serial", "area": "Cellar"}
+KEYLESS = {"entity_id": "switch.attic_fan", "name": "Attic fan", "area": "Attic"}
 # By name, how the coverage sensor on the primary has to say each was tested.
 EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored", RELAY["name"]: "live"}
 NO_ANSWER = "The standby got no answer from the device"
-REFUSED = {SERIAL["name"]: "Serial adapter: a second connection could take it away from this server"}
+REFUSED = {
+    SERIAL["name"]: "Serial adapter: a second connection could take it away from this server",
+    KEYLESS["name"]: "Give the device an encryption key in ESPHome: without one, the standby could set its own and lock this server out",
+}
 
 MQTT_DEVICES = {
     "lock": {
@@ -583,7 +589,7 @@ async def lose_the_light(host: Host, primary: HomeAssistant, standby: HomeAssist
 
 
 async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssistant, notifications: Notifications, key: str, page) -> None:
-    """A device the standby connects to with an entry of its own, and one it must leave alone."""
+    """A device the standby connects to with an entry of its own, and two it must leave alone."""
 
     async def entries(instance: HomeAssistant) -> list[dict]:
         return await instance.ws("config_entries/get", domain="esphome")
@@ -607,19 +613,20 @@ async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssis
     ids = {}
     for kind, port in ESPHOME_PORTS.items():
         require(await until(lambda kind=kind: running(kind), 900, 5), f"the ESPHome {kind} device is compiled and running")
-        await primary.flow("esphome", {"host": "127.0.0.1", "port": port}, {"noise_psk": key})
-    for kind, wanted in (("switch", RELAY), ("serial", SERIAL)):
+        steps = [{"host": "127.0.0.1", "port": port}] + ([] if kind == "open" else [{"noise_psk": key}])
+        await primary.flow("esphome", *steps)
+    for kind, wanted in (("switch", RELAY), ("serial", SERIAL), ("open", KEYLESS)):
         ids[kind] = await name_on_primary(primary, "esphome", "switch", wanted, current=f"e2e_{kind}")
     (mine,) = [entry for entry in await entries(primary) if entry["title"] == "E2E switch"]
     check(await entries(standby) == [], "the standby has no ESPHome entry yet", await entries(standby))
 
-    log("--- ESPHome: labeling both")
-    await primary.add_label(ids["switch"], ["critical"])
-    await primary.add_label(ids["serial"], ["critical"])
+    log("--- ESPHome: labeling all three")
+    for device_id in ids.values():
+        await primary.add_label(device_id, ["critical"])
     require(await mirrored(standby, "esphome", "switch", RELAY, 180), "the relay reached the standby")
-    await coverage(primary, [LOCK, BUTTON, RELAY], 180, "with the ESPHome devices labeled", refused=(SERIAL,))
+    await coverage(primary, [LOCK, BUTTON, RELAY], 180, "with the ESPHome devices labeled", refused=(SERIAL, KEYLESS))
     found = await entries(standby)
-    check([(entry["title"], entry["state"]) for entry in found] == [("E2E switch", "loaded")], "the standby has its own entry for the relay, and none for the serial adapter", found)
+    check([(entry["title"], entry["state"]) for entry in found] == [("E2E switch", "loaded")], "the standby has its own entry for the relay, and none for the others", found)
 
     async def shown():
         return RELAY["entity_id"] in await standby.page()
@@ -647,8 +654,8 @@ async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssis
     check(await primary.state_is(RELAY["entity_id"], "off", 180), "primary has the relay again")
 
     log("--- ESPHome: taking the labels off")
-    await primary.add_label(ids["switch"], [])
-    await primary.add_label(ids["serial"], [])
+    for device_id in ids.values():
+        await primary.add_label(device_id, [])
 
     async def released():
         entities, _, _ = await standby.registries()
@@ -684,7 +691,7 @@ def stage(directory: Path, host: Host, fast: bool, key: str | None) -> None:
         for number, (kind, port) in enumerate(ESPHOME_PORTS.items(), 1):
             device = directory / "esphome" / kind
             device.mkdir(parents=True)
-            text = ESPHOME_DEVICE.format(kind=kind, number=number, port=port, key=key)
+            text = ESPHOME_DEVICE.format(kind=kind, number=number, port=port, encryption="" if kind == "open" else ENCRYPTION.format(key=key))
             (device / "device.yaml").write_text(text + (SERIAL_PROXY if kind == "serial" else ""))
     (directory / "mosquitto.conf").write_text(f"listener {MQTT_PORT} 127.0.0.1\nallow_anonymous true\n")
     (directory / "mosquitto.conf").chmod(0o644)
@@ -1119,7 +1126,7 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="cachy", help="SSH name of the Docker host")
     parser.add_argument("--fast", action="store_true", help="shortened timing constants")
-    parser.add_argument("--esphome", action="store_true", help="also two ESPHome devices on the host platform")
+    parser.add_argument("--esphome", action="store_true", help="also three ESPHome devices on the host platform")
     parser.add_argument("--clean", action="store_true", help="first remove what a killed run left behind")
     parser.add_argument("--screenshots", type=Path, metavar="DIR")
     parser.add_argument("--logs", type=Path, metavar="DIR")
