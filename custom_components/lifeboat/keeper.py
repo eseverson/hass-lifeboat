@@ -126,10 +126,10 @@ class Keeper:
             self._replaced = _load(data["replaced"])
             self._last_slot = set(data["last_slot"])
             self._label = Label(**data["label"]) if data.get("label") else None
-        self.entry.async_on_unload(self.link.on_connected(self._async_connected))
+        self.entry.async_on_unload(self.link.on_connected(self._async_describe_anew))
         for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
             self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
-        self.entry.async_on_unload(async_track_time_interval(self.hass, self.async_request, timedelta(seconds=RUN_INTERVAL)))
+        self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_describe_anew, timedelta(seconds=RUN_INTERVAL)))
         self.entry.async_on_unload(async_at_started(self.hass, self.async_request))
 
     async def stop(self) -> None:
@@ -162,8 +162,9 @@ class Keeper:
         task.add_done_callback(self._tasks.discard)
 
     @callback
-    def _async_connected(self) -> None:
-        # The standby may be another one, or have lost what it was told.
+    def _async_describe_anew(self, *_: Any) -> None:
+        """Run, and send the description even if it is unchanged."""
+        # After connecting, the standby may be another one or have lost what it was told. And once a day, what was blocked there or edited there is put right.
         self._described = None
         self.async_request()
 

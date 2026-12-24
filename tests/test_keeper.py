@@ -1411,6 +1411,12 @@ def described(house: Household) -> list[list[dict[str, Any]]]:
     return [message["devices"] for message in house.sent("describe")]
 
 
+async def asked(house: Household, count: int) -> None:
+    """Wait for the standby to have been told that often, and for the keeper to have read its reply, which is what schedules the next try."""
+    await until(lambda: len(described(house)) == count)
+    await house.keeper.reconcile()
+
+
 @pytest.fixture
 def mqtt(hass: HomeAssistant, home: Home):
     """A running MQTT integration."""
@@ -1418,6 +1424,8 @@ def mqtt(hass: HomeAssistant, home: Home):
     entry.mock_state(hass, ConfigEntryState.LOADED)
     yield entry
     entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
 
 
 def mqtt_plug(house: Household, *, labeled: bool = True) -> str:
@@ -1483,15 +1491,66 @@ async def test_missing_entities_are_asked_for_again(house: Household) -> None:
     assert house.keeper.missing == {lock: ["lock.lock"]}
     for count in range(2, 7):
         await house.later(31)
-        await until(lambda count=count: len(described(house)) == count)
+        await asked(house, count)
     await house.later(31)
     assert len(described(house)) == 6
     house.server.replies["lifeboat/describe"] = {"missing": []}
     await house.later(11 * MINUTES)
-    await until(lambda: len(described(house)) == 7)
+    await asked(house, 7)
     assert house.keeper.missing == {}
     await house.later(11 * MINUTES)
     assert len(described(house)) == 7
+
+
+async def test_the_daily_run_sends_the_description_even_if_unchanged(house: Household) -> None:
+    await house.start()
+    await until(lambda: described(house) == [[]])
+    await house.later(DAY + MINUTES)
+    await until(lambda: described(house) == [[], []])
+
+
+async def test_stopping_cancels_the_retry_for_missing_entities(house: Household) -> None:
+    house.add()
+    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock"]}
+    await house.start()
+    await until(lambda: described(house))
+    # The keeper alone, so that the link could still carry a retry.
+    await house.keeper.stop()
+    sent = len(described(house))
+    await house.later(31)
+    await house.later(11 * MINUTES)
+    assert len(described(house)) == sent
+
+
+async def test_a_connection_lost_during_a_description_sends_it_again(hass: HomeAssistant, house: Household) -> None:
+    house.add()
+    house.server.replies["lifeboat/describe"] = lambda _message: None
+    # Not house.start(), which would wait for the run that is waiting for the reply.
+    assert await hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: described(house))
+    house.server.replies["lifeboat/describe"] = {"missing": []}
+    await house.reconnect()
+    await until(lambda: len(described(house)) == 2)
+    await house.keeper.reconcile()
+    assert len(described(house)) == 2
+    assert described(house)[0] == described(house)[1]
+
+
+async def test_a_reconnect_while_entities_are_missing_starts_the_retries_over(house: Household) -> None:
+    house.add()
+    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock"]}
+    await house.start()
+    await until(lambda: len(described(house)) == 1)
+    for count in range(2, 7):
+        await house.later(31)
+        await asked(house, count)
+    # Now it is ten minutes to the next try, unless the standby is back from somewhere.
+    await house.reconnect()
+    await asked(house, 7)
+    await house.later(31)
+    await until(lambda: len(described(house)) == 8)
+    await asyncio.sleep(0.05)
+    assert len(described(house)) == 8
 
 
 async def test_an_older_standby_without_the_command_is_left_at_that(house: Household, caplog: pytest.LogCaptureFixture) -> None:

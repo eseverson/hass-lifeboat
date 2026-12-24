@@ -11,15 +11,18 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util.hass_dict import HassKey
 
+from .matter import async_fabric_id
 from .plan import Adopted, Kind, Target, paired_entities
 
 _LOGGER = logging.getLogger(__name__)
 
 # A Matter unique ID starts with the controller's fabric and its node ID for the device, both of which differ between the two instances.
-_MATTER_UNIQUE_ID: Final = re.compile(r"[0-9A-Fa-f]{16}-([0-9A-Fa-f]{16})-(.+)")
+_MATTER_UNIQUE_ID: Final = re.compile(r"([0-9A-Fa-f]{16})-([0-9A-Fa-f]{16})-(.+)")
 
-# The taken entity IDs already reported.
-_REPORTED: HassKey[set[tuple[str, str]]] = HassKey("lifeboat_taken_ids")
+_KINDS: Final = frozenset(Kind) - {Kind.UNSUPPORTED}
+
+# What could not be applied and has been logged, so that it is not logged on every description.
+_REPORTED: HassKey[set[tuple[str, str]]] = HassKey("lifeboat_reported")
 
 
 def _optional(kind: Any) -> vol.Any:
@@ -53,7 +56,7 @@ _ENTITY: Final = vol.Schema(
 def entity_key(platform: str, unique_id: str) -> str:
     """What identifies an entity of a device on both instances."""
     if platform == Kind.MATTER and (match := _MATTER_UNIQUE_ID.fullmatch(unique_id)):
-        return match[2]
+        return match[3]
     return unique_id
 
 
@@ -113,7 +116,7 @@ def _order(item: dict[str, Any]) -> tuple[str, str]:
 def async_apply(hass: HomeAssistant, items: list[Any]) -> tuple[list[str], list[str]]:
     """Name what is here as the primary describes it. Returns the entity IDs to show, and the primary's IDs of the entities that are not here."""
     entities = er.async_get(hass)
-    matter = _matter_entities(entities)
+    matter = _matter_entities(entities, async_fabric_id(hass))
     missing: list[str] = []
     # The registry IDs of the entities to show, which renaming does not change.
     shown: list[str] = []
@@ -124,42 +127,73 @@ def async_apply(hass: HomeAssistant, items: list[Any]) -> tuple[list[str], list[
             _apply_item(hass, _DEVICE(item), matter, missing, shown, renames)
         # Whatever is wrong with one item must not keep the others from being applied.
         except Exception:
-            _LOGGER.exception("Could not apply a device the primary described")
+            if _unreported(hass, "device", repr(item)):
+                _LOGGER.exception("Could not apply a device the primary described")
     _rename(hass, renames)
     return [entities.entities.get_entry(registry_id).entity_id for registry_id in shown], missing
 
 
-def _matter_entities(entities: er.EntityRegistry) -> dict[tuple[str, int, str], er.RegistryEntry]:
-    """This instance's Matter entities by domain, node and key."""
+def _unreported(hass: HomeAssistant, what: str, which: str) -> bool:
+    """Whether this has not been logged yet. From now on it counts as logged."""
+    reported = hass.data.setdefault(_REPORTED, set())
+    if (what, which) in reported:
+        return False
+    reported.add((what, which))
+    return True
+
+
+def _matter_entities(entities: er.EntityRegistry, fabric: str | None) -> dict[tuple[str, int, str], er.RegistryEntry]:
+    """This instance's Matter entities by domain, node and key. The registry can still hold those of an earlier fabric, with the same node IDs."""
     found = {}
     for entry in entities.entities.values():
-        if entry.platform == Kind.MATTER and (match := _MATTER_UNIQUE_ID.fullmatch(entry.unique_id)):
-            found[entry.domain, int(match[1], 16), match[2]] = entry
+        if entry.platform == Kind.MATTER and (match := _MATTER_UNIQUE_ID.fullmatch(entry.unique_id)) and match[1].upper() == fabric:
+            found[entry.domain, int(match[2], 16), match[3]] = entry
     return found
 
 
 def _apply_item(hass: HomeAssistant, item: dict[str, Any], matter: dict[tuple[str, int, str], er.RegistryEntry], missing: list[str], shown: list[str], renames: dict[str, str]) -> None:
-    entities = er.async_get(hass)
-    kind = Kind(item["kind"])
-    node = int(item["standby_ref"][0]) if kind is Kind.MATTER else None
+    if (kind := item["kind"]) not in _KINDS:
+        if _unreported(hass, "kind", kind):
+            _LOGGER.warning("The primary describes devices of the kind %s, which this version does not know", kind)
+        return
+    node = int(item["standby_ref"][0]) if kind == Kind.MATTER else None
     device_ids: dict[str, None] = {}
-    for described in map(_ENTITY, item["entities"]):
-        domain = split_entity_id(described["entity_id"])[0]
-        if kind is Kind.MATTER:
-            entry = matter.get((domain, node, described["key"]))
-        else:
-            entry = entities.async_get(entities.async_get_entity_id(domain, kind, described["key"]) or "")
-        if entry is None:
-            missing.append(described["entity_id"])
+    for described in item["entities"]:
+        try:
+            entry = _apply_entity(hass, kind, node, _ENTITY(described), matter, missing, shown, renames)
+        # One entity must not cost its device the name, the area and the other entities.
+        except Exception:
+            if _unreported(hass, "entity", repr(described)):
+                _LOGGER.exception("Could not apply an entity the primary described")
             continue
-        entities.async_update_entity(entry.entity_id, name=described["name"], icon=described["icon"], area_id=_area_id(hass, described["area"]))
-        renames[entry.id] = described["entity_id"]
-        if described["show"]:
-            shown.append(entry.id)
-        if entry.device_id:
+        if entry and entry.device_id:
             device_ids[entry.device_id] = None
     for device_id in device_ids:
         _apply_device(hass, device_id, item["name"], item["area"])
+
+
+def _apply_entity(
+    hass: HomeAssistant, kind: str, node: int | None, described: dict[str, Any], matter: dict[tuple[str, int, str], er.RegistryEntry], missing: list[str], shown: list[str], renames: dict[str, str]
+) -> er.RegistryEntry | None:
+    """Name one entity and note what else is to happen with it. None if it is not here."""
+    entities = er.async_get(hass)
+    domain = split_entity_id(described["entity_id"])[0]
+    if kind == Kind.MATTER:
+        entry = matter.get((domain, node, described["key"]))
+    else:
+        entry = entities.async_get(entities.async_get_entity_id(domain, kind, described["key"]) or "")
+    if entry is None:
+        missing.append(described["entity_id"])
+        return None
+    changes: dict[str, Any] = {"name": described["name"], "icon": described["icon"], "area_id": _area_id(hass, described["area"])}
+    # The page is to offer it. Home Assistant then reloads the config entry by itself; what a user disabled stays that way.
+    if described["show"] and entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION:
+        changes["disabled_by"] = None
+    entities.async_update_entity(entry.entity_id, **changes)
+    renames[entry.id] = described["entity_id"]
+    if described["show"]:
+        shown.append(entry.id)
+    return entry
 
 
 def _apply_device(hass: HomeAssistant, device_id: str, name: str | None, area: str | None) -> None:
@@ -197,6 +231,5 @@ def _rename(hass: HomeAssistant, renames: dict[str, str]) -> None:
             reported.discard((registry_id, wanted))
             progressed = True
     for registry_id, wanted in pending.items():
-        if (registry_id, wanted) not in reported:
-            reported.add((registry_id, wanted))
+        if _unreported(hass, registry_id, wanted):
             _LOGGER.warning("%s cannot be renamed to %s, which is taken here or not a valid ID", entities.entities.get_entry(registry_id).entity_id, wanted)

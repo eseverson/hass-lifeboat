@@ -12,6 +12,7 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.naming import entity_key
 
+from .fake_matter import FakeMatterHelpers
 from .home import Home
 
 # The standby's own fabric and the primary's differ, so only the part after the node is shared.
@@ -39,12 +40,12 @@ class Copy:
         self.devices = dr.async_get(hass)
         self.areas = ar.async_get(hass)
 
-    def matter(self, entity_id: str, node: int, key: str = PRIMARY_KEY, device_id: str | None = None) -> str:
+    def matter(self, entity_id: str, node: int, key: str = PRIMARY_KEY, device_id: str | None = None, fabric: str = FABRIC, **kwargs: Any) -> str:
         if device_id is None:
-            device_id = self.home.device("matter", f"node {node}", identifier=f"deviceid_{FABRIC}-{node:016X}-MatterNodeDevice")
+            device_id = self.home.device("matter", f"node {node} of {fabric}", identifier=f"deviceid_{fabric}-{node:016X}-MatterNodeDevice")
         domain, object_id = entity_id.split(".")
-        unique_id = f"{FABRIC}-{node:016X}-{key}"
-        entry = self.entities.async_get_or_create(domain, "matter", unique_id, suggested_object_id=object_id, device_id=device_id, config_entry=self.home.entry("matter"))
+        unique_id = f"{fabric}-{node:016X}-{key}"
+        entry = self.entities.async_get_or_create(domain, "matter", unique_id, suggested_object_id=object_id, device_id=device_id, config_entry=self.home.entry("matter"), **kwargs)
         assert entry.entity_id == entity_id
         return device_id
 
@@ -56,7 +57,8 @@ class Copy:
 
 
 @pytest.fixture
-def copy(hass: HomeAssistant, home: Home) -> Copy:
+def copy(hass: HomeAssistant, home: Home, matter: FakeMatterHelpers) -> Copy:
+    matter.client.server_info.compressed_fabric_id = int(FABRIC, 16)
     return Copy(hass, home)
 
 
@@ -186,9 +188,59 @@ async def test_a_child_device_gets_its_own_name(standby: MockConfigEntry, primar
 
 async def test_one_bad_item_does_not_stop_the_others(standby: MockConfigEntry, primary, copy: Copy, caplog: pytest.LogCaptureFixture) -> None:
     copy.matter("lock.matter_lock", 7)
-    bad = [None, {"kind": "matter"}, {**lock_item(), "standby_ref": ["no node"]}, {**lock_item(), "entities": [{"key": PRIMARY_KEY}]}, {**lock_item(), "kind": "added_later"}]
+    bad = [None, {"kind": "matter"}, {**lock_item(), "standby_ref": ["no node"]}]
     good = {**lock_item(), "added_later": 1}
     assert await describe(primary, *bad, good) == []
     assert copy.entry("lock.front_door").name == "Bolt"
     assert standby.runtime_data.shown == ["lock.front_door"]
     assert "Could not apply" in caplog.text
+
+
+async def test_one_bad_entity_does_not_cost_its_device_the_rest(standby: MockConfigEntry, primary, copy: Copy) -> None:
+    device_id = copy.matter("lock.matter_lock", 7)
+    item = lock_item()
+    item["entities"] = [None, {"key": PRIMARY_KEY}, {**item["entities"][0], "name": 5}, *item["entities"]]
+    assert await describe(primary, item) == []
+    assert copy.entry("lock.front_door").name == "Bolt"
+    device = copy.devices.async_get(device_id)
+    assert (device.name_by_user, copy.area_name(device.area_id)) == ("Front door", "Entry Hall")
+    assert standby.runtime_data.shown == ["lock.front_door"]
+
+
+async def test_what_cannot_be_applied_is_logged_once(standby: MockConfigEntry, primary, copy: Copy, caplog: pytest.LogCaptureFixture) -> None:
+    copy.matter("lock.matter_lock", 7)
+    bad_entity = {**lock_item(), "entities": [{"key": PRIMARY_KEY}]}
+    unknown = {**lock_item(), "kind": "added_later"}
+    for _ in range(2):
+        assert await describe(primary, {"kind": "matter"}, bad_entity, unknown, {**unknown, "name": "Another"}) == []
+    records = [record for record in caplog.records if record.name.startswith("custom_components") and record.levelno >= logging.WARNING]
+    assert len(records) == 3
+    assert [bool(record.exc_info) for record in records if "added_later" in record.getMessage()] == [False]
+
+
+async def test_only_the_current_fabric_counts(standby: MockConfigEntry, primary, copy: Copy, matter: FakeMatterHelpers) -> None:
+    old = copy.matter("lock.old_lock", 7, fabric="1111111111111111")
+    assert await describe(primary, lock_item()) == ["lock.front_door"]
+    copy.matter("lock.matter_lock", 7)
+    # Registered before and after the current one, so that order does not decide.
+    copy.matter("lock.older_lock", 7, fabric="2222222222222222")
+    assert await describe(primary, lock_item()) == []
+    assert copy.entry("lock.front_door").unique_id.startswith(FABRIC)
+    assert copy.devices.async_get(old).name_by_user is None
+
+    # While Matter cannot say which fabric is its own, nothing is guessed.
+    matter.client.server_info = None
+    assert await describe(primary, lock_item()) == ["lock.front_door"]
+
+
+async def test_a_shown_entity_that_its_integration_disabled_is_enabled(standby: MockConfigEntry, primary, copy: Copy) -> None:
+    off = er.RegistryEntryDisabler.INTEGRATION
+    copy.matter("lock.matter_lock", 7, disabled_by=off)
+    copy.matter("lock.hidden_one", 8, disabled_by=off)
+    copy.matter("lock.by_the_user", 9, disabled_by=er.RegistryEntryDisabler.USER)
+    hidden = lock_item(8, entity_id="lock.hidden_one", show=False)
+    by_the_user = lock_item(9, entity_id="lock.by_the_user")
+    assert await describe(primary, lock_item(), hidden, by_the_user) == []
+    assert copy.entry("lock.front_door").disabled_by is None
+    assert copy.entry("lock.hidden_one").disabled_by is off
+    assert copy.entry("lock.by_the_user").disabled_by is er.RegistryEntryDisabler.USER

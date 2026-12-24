@@ -83,6 +83,16 @@ async def async_fabric(hass: HomeAssistant) -> tuple[str | None, str | None]:
         return fabric, None
 
 
+@callback
+def async_fabric_id(hass: HomeAssistant) -> str | None:
+    """The identity of this instance's Matter controller as its unique IDs start with it, if it can be told."""
+    try:
+        info = _client(hass).server_info
+    except MatterNotReady:
+        return None
+    return f"{info.compressed_fabric_id:016X}" if info else None
+
+
 # On the primary.
 
 
