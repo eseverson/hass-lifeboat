@@ -133,10 +133,10 @@ async def test_a_device_that_does_not_name_our_pairing_is_adopted_all_the_same(p
 @pytest.mark.parametrize(
     ("error", "reason"),
     [
-        (NodeCommissionFailed(f"Commissioning with {CODE} failed"), "NodeCommissionFailed"),
-        (TypeError(f"Value {CODE} of type str is invalid"), "TypeError"),
+        (NodeCommissionFailed(f"Commissioning with {CODE} failed"), "The Matter server or the device answered with an error"),
+        (TypeError(f"Value {CODE} of type str is invalid"), "The Matter server or the device answered with an error"),
         # What the client does to its calls when it loses the Matter server.
-        (asyncio.CancelledError(), "lost"),
+        (asyncio.CancelledError(), "The connection to the Matter server was lost"),
     ],
 )
 async def test_the_pairing_code_is_never_logged_or_sent_back(
@@ -149,7 +149,10 @@ async def test_the_pairing_code_is_never_logged_or_sent_back(
     await client.send_json_auto_id({"type": "lifeboat/adopt_matter", "token": CODE})
     reply = await client.receive_json()
     assert reply["error"]["code"] == "matter_failed"
-    assert reason in reply["error"]["message"]
+    assert reply["error"]["message"] == reason
+    # The kind of error is for whoever reads the log.
+    logged = [record.getMessage() for record in caplog.records if record.name == "custom_components.lifeboat.matter" and record.levelno == logging.WARNING]
+    assert logged == ([] if isinstance(error, asyncio.CancelledError) else [f"The Matter server or the device answered with {type(error).__name__}"])
     # Neither may a message that is refused for its format.
     await client.send_json_auto_id({"type": "lifeboat/adopt_matter", "token": [CODE]})
     assert (await client.receive_json())["error"]["code"] == "invalid_format"

@@ -13,7 +13,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 
-from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
+from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, REASON_UPDATE, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
 from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, can_tell, find_pairing, may_remove, slots
@@ -41,6 +41,8 @@ class Refused(Exception):
 
 def _reason(err: Exception) -> str:
     """What went wrong, for the user. The code of an error from the standby is for the log."""
+    if isinstance(err, StandbyError) and err.code == "unknown_command":
+        return REASON_UPDATE
     return (isinstance(err, StandbyError) and err.message) or str(err)
 
 

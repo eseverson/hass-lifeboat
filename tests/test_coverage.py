@@ -232,6 +232,13 @@ async def test_a_failed_pairing_is_explained_in_plain_words(house: Household) ->
     assert verdict(house, "The door") == (False, "The standby did not answer in time")
 
 
+async def test_a_standby_too_old_to_pair_is_to_be_updated(house: Household) -> None:
+    house.add()
+    house.server.replies["lifeboat/adopt_matter"] = "unknown_command"
+    await house.start()
+    assert verdict(house) == (False, "Update Lifeboat on the standby")
+
+
 async def test_a_device_shared_as_another_kind_is_not_covered(house: Household, mqtt: MockConfigEntry) -> None:
     plug = add_plug(house)
     await house.start()

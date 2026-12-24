@@ -1345,6 +1345,10 @@ async def test_a_failure_on_one_device_does_not_stop_the_others(house: Household
     assert not any(CODE in problem for problem in house.keeper.problems.values())
     assert house.sent("adopt_matter") == []
     assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
+    # The kind of error is in the log and not in the reason, which is for the user.
+    assert type(error).__name__ not in "".join(house.keeper.problems.values())
+    logged = [record.levelno for record in caplog.records if record.getMessage().endswith(f"answered with {type(error).__name__}")]
+    assert logged == ([] if isinstance(error, asyncio.CancelledError) else [logging.WARNING] * 2)
 
 
 async def test_reconcile_never_raises(house: Household, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:

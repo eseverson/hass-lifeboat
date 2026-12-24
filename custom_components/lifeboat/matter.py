@@ -1,6 +1,7 @@
 """Every call into Home Assistant's Matter integration and its Matter client, for both roles."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,8 @@ if TYPE_CHECKING:
     from matter_server.client import MatterClient
     from chip.clusters.Objects import BasicInformation
     from matter_server.client.models.node import MatterNode
+
+_LOGGER = logging.getLogger(__name__)
 
 # OperationalCredentials, on the node itself.
 _SUPPORTED_FABRICS = "0/62/2"
@@ -40,8 +43,8 @@ class OtherDevice(MatterFailed):
 
 
 @asynccontextmanager
-async def _calls(limit: float) -> AsyncIterator[None]:
-    """Turn every way in which a Matter call can fail into MatterFailed."""
+async def _calls(limit: float, level: int = logging.DEBUG) -> AsyncIterator[None]:
+    """Turn every way in which a Matter call can fail into MatterFailed. The level is for logging what the text leaves out."""
     try:
         async with asyncio.timeout(limit):
             yield
@@ -55,8 +58,9 @@ async def _calls(limit: float) -> AsyncIterator[None]:
     except TimeoutError:
         raise MatterFailed("The Matter server or the device did not answer in time") from None
     except Exception as err:
-        # Any type, because the client also lets through what its parser and its connection raise.
-        raise MatterFailed(f"The Matter server or the device answered with an error ({type(err).__name__})") from None
+        # Any type, because the client also lets through what its parser and its connection raise. Only its name is logged: the rest can quote a pairing code.
+        _LOGGER.log(level, "The Matter server or the device answered with %s", type(err).__name__)
+        raise MatterFailed("The Matter server or the device answered with an error") from None
 
 
 @callback
@@ -135,7 +139,7 @@ async def async_slots(hass: HomeAssistant, device_id: str) -> tuple[int, int]:
 async def async_open_window(hass: HomeAssistant, device_id: str) -> str:
     """Let one more controller pair with the device, and return the code it needs."""
     client, node = _node(hass, device_id)
-    async with _calls(MATTER_TIMEOUT):
+    async with _calls(MATTER_TIMEOUT, logging.WARNING):
         return (await client.open_commissioning_window(node.node_id, timeout=PAIRING_TIMEOUT)).setup_manual_code
 
 
@@ -171,7 +175,7 @@ async def async_commission(hass: HomeAssistant, code: str) -> int:
     _check_not_pairing(hass)
     hass.data[_PAIRING] = True
     try:
-        async with _calls(COMMISSION_TIMEOUT):
+        async with _calls(COMMISSION_TIMEOUT, logging.WARNING):
             return (await client.commission_with_code(code, network_only=True)).node_id
     finally:
         hass.data[_PAIRING] = False
