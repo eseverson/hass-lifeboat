@@ -81,6 +81,7 @@ LOSS_REPORTED_AFTER: Final = 900
 # Why a device is not covered, as either role may have to say it.
 REASON_NO_MATTER: Final = "Matter is not running on the standby"
 REASON_UPDATE: Final = "Update Lifeboat on the standby"
+REASON_STARTING: Final = "Home Assistant is still starting on the standby"
 
 # How long the standby has to find the same thing wrong with its alerts until the user is told, in seconds. Right after its start, the action of a phone can still be missing.
 ALERT_REPORTED_AFTER: Final = 900
@@ -90,6 +91,9 @@ EVALUATE_INTERVAL: Final = 15
 NOTIFY_RETRY: Final = 60
 # A call that hangs would otherwise block its retries for good.
 NOTIFY_TIMEOUT: Final = 60
+
+# A little more than the standby gives each action.
+TEST_ALERT_TIMEOUT: Final = 75
 
 # The router is checked on its DNS port.
 ROUTER_PORT: Final = 53

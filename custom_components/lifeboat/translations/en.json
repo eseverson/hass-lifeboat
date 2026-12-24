@@ -191,6 +191,9 @@
     },
     "pairing_not_removed": {
       "message": "The standby's pairing was not removed from {device}. {reason}."
+    },
+    "test_alert_failed": {
+      "message": "The test alert failed: {reason}."
     }
   },
   "services": {
@@ -203,6 +206,10 @@
           "description": "The Matter device to remove the pairing from."
         }
       }
+    },
+    "send_test_alert": {
+      "name": "Send test alert",
+      "description": "Makes the standby send a message that says it is a test, the same way and to the same phones as an outage alert, and fails if a notify action does not accept it. That a phone shows it, and that tapping it opens the standby's page, is for you to check."
     }
   }
 }

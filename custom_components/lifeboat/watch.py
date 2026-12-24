@@ -26,6 +26,12 @@ _LOGGER = logging.getLogger(__name__)
 
 type LifeboatConfigEntry = ConfigEntry[Watcher]
 
+NO_ACTION = "No notify action is chosen on the standby: choose one there in the Lifeboat options"
+
+
+class AlertNotAccepted(Exception):
+    """A test alert did not get through. The user gets to read the text."""
+
 
 @dataclass(frozen=True)
 class Primary:
@@ -77,6 +83,19 @@ async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
             if not await tcp_open(parts.hostname, parts.port or 443):
                 raise HomeAssistantError("The push service cannot be reached")
         return
+
+
+async def _async_notify(hass: HomeAssistant, action: str, payload: dict[str, Any]) -> None:
+    """Hand a message to a notify action. It can fail in any way its integration likes."""
+    domain, _, service = action.partition(".")
+    async with asyncio.timeout(NOTIFY_TIMEOUT):
+        await _async_check_push_service(hass, action)
+        await hass.services.async_call(domain, service, payload, blocking=True)
+
+
+def _message(title: str, message: str) -> dict[str, Any]:
+    """A message that opens the page when tapped."""
+    return {"title": title, "message": message, "data": {"url": DASHBOARD_PATH, "clickAction": DASHBOARD_PATH}}
 
 
 def _status(stored: str) -> Status:
@@ -141,7 +160,7 @@ class Watcher:
         if self._probe is None or self.hass.state is not CoreState.running:
             return None
         actions = self.entry.options.get(CONF_NOTIFY_ACTIONS, [])
-        problems = [] if actions else ["No notify action is chosen on the standby: choose one there in the Lifeboat options"]
+        problems = [] if actions else [NO_ACTION]
         problems += [f"The action {action} does not exist on the standby: choose another one there in the Lifeboat options" for action in actions if not self.hass.services.has_service(*action.split(".", 1))]
         if not self._probe.router_ok:
             problems.append(
@@ -278,8 +297,7 @@ class Watcher:
             case Event.LINK_RESTORED:
                 title = "Lifeboat is working again"
                 message = f"Contact with {name} is restored."
-        payload = {"title": title, "message": message, "data": {"url": DASHBOARD_PATH, "clickAction": DASHBOARD_PATH}}
-        self._send(payload, self.entry.options.get(CONF_NOTIFY_ACTIONS, []))
+        self._send(_message(title, message), self.entry.options.get(CONF_NOTIFY_ACTIONS, []))
 
     @callback
     def _send(self, payload: dict[str, Any], actions: list[str]) -> None:
@@ -292,16 +310,13 @@ class Watcher:
 
     async def _async_deliver(self, action: str, pending: dict[str, Any]) -> None:
         """Call one notify action until it succeeds or is no longer wanted."""
-        domain, _, service = action.partition(".")
         level = logging.WARNING
         # An action removed from the options while its alert was still pending is given up on.
         while action in self.entry.options.get(CONF_NOTIFY_ACTIONS, []):
             try:
-                async with asyncio.timeout(NOTIFY_TIMEOUT):
-                    await _async_check_push_service(self.hass, action)
-                    await self.hass.services.async_call(domain, service, pending["payload"], blocking=True)
+                await _async_notify(self.hass, action, pending["payload"])
                 break
-            # A notify action can fail in any way its integration likes, and the alert must still get out.
+            # Whatever went wrong, the alert must still get out.
             except Exception as err:  # noqa: BLE001
                 _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, str(err) or type(err).__name__)
                 level = logging.DEBUG
@@ -313,6 +328,29 @@ class Watcher:
         if not pending["actions"]:
             self._pending = None
         await self._async_save()
+
+    async def async_test_alert(self) -> None:
+        """Send a message that says it is a test through every notify action, as an alert would be. Once, and beside an alert that is still being sent: that one is neither replaced nor held up."""
+        if not (actions := self.entry.options.get(CONF_NOTIFY_ACTIONS, [])):
+            raise AlertNotAccepted(NO_ACTION)
+        payload = _message("Lifeboat test alert", f"This is only a test. In an outage, tap a message like this one to control the essentials. {self.entry.options.get(CONF_AWAY_HINT, '')}".rstrip())
+        failures = await asyncio.gather(*(self._async_try(action, payload) for action in actions))
+        if failed := [f"{action}: {failure}" for action, failure in zip(actions, failures, strict=True) if failure]:
+            raise AlertNotAccepted("; ".join(failed))
+
+    async def _async_try(self, action: str, payload: dict[str, Any]) -> str | None:
+        """Call one notify action once, and return what went wrong."""
+        try:
+            await _async_notify(self.hass, action, payload)
+        except TimeoutError:
+            return "no answer in time"
+        except HomeAssistantError as err:
+            return str(err) or type(err).__name__
+        except Exception as err:
+            # The text of any other error is not meant for the user, and can carry an address with a secret in it.
+            _LOGGER.exception("Could not send a test alert through %s", action)
+            return f"{type(err).__name__}, see the log of the standby"
+        return None
 
     @callback
     def _cancel_deliveries(self) -> None:

@@ -8,10 +8,11 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant.common import MockConfigEntry, MockUser, async_fire_time_changed
 
 from custom_components.lifeboat.const import DOMAIN
 from custom_components.lifeboat.link import HelloInfo, StandbyError, StandbyLink, StandbyUnavailable
@@ -475,3 +476,49 @@ async def test_an_incompatible_standby_still_reports_problems_with_its_alerts(ha
     await heartbeats.after(30, ROUTER)
     await heartbeats.after(14 * MINUTES, ROUTER)
     assert await heartbeats.after(1 * MINUTES, ROUTER) == [ROUTER]
+
+
+async def send_test_alert(hass: HomeAssistant, context: Context | None = None) -> None:
+    await hass.services.async_call(DOMAIN, "send_test_alert", {}, blocking=True, context=context)
+
+
+async def test_send_test_alert(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, hass_read_only_user: MockUser) -> None:
+    with pytest.raises(Unauthorized):
+        await send_test_alert(hass, Context(user_id=hass_read_only_user.id))
+    assert "test_alert" not in server.types()
+    await send_test_alert(hass)
+    assert server.types().count("test_alert") == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [("test_alert_failed", "refused: test_alert_failed"), ("unknown_command", "Update Lifeboat on the standby"), (None, "The standby did not answer in time")],
+    ids=["not accepted", "older standby", "no answer"],
+)
+async def test_send_test_alert_fails_with_the_reason(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, reply: str | None, reason: str) -> None:
+    server.replies["lifeboat/test_alert"] = reply
+    sending = asyncio.create_task(send_test_alert(hass))
+    await until(lambda: "test_alert" in server.types())
+    if reply is None:
+        # The standby itself allows each action 60 s.
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=65))
+        await asyncio.sleep(0.05)
+        assert not sending.done()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=76))
+    with pytest.raises(HomeAssistantError) as error:
+        await sending
+    assert (error.value.translation_key, error.value.translation_placeholders) == ("test_alert_failed", {"reason": reason})
+
+
+async def test_send_test_alert_without_a_connection(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:
+    await server.drop()
+    await until(lambda: not link.connected)
+    with pytest.raises(HomeAssistantError) as error:
+        await send_test_alert(hass)
+    assert error.value.translation_placeholders == {"reason": "Not connected to the standby"}
+
+
+async def test_send_test_alert_on_a_standby(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    with pytest.raises(HomeAssistantError) as error:
+        await send_test_alert(hass)
+    assert error.value.translation_key == "not_primary"

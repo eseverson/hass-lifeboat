@@ -13,13 +13,13 @@ from homeassistant.core import CoreState, HomeAssistant, State, callback, split_
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
-from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_UPDATE
+from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_STARTING, REASON_UPDATE
 from .dashboard import async_has_dashboard
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
-from .watch import Primary, Watcher
+from .watch import AlertNotAccepted, Primary, Watcher
 
 # Why a device would not work here in an outage, for the user of the primary.
 REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
@@ -40,7 +40,7 @@ def _schema(fields: dict[Any, Any]) -> vol.All:
 
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
-    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_adopt_entry, ws_release_entry, ws_describe, ws_test):
+    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_adopt_entry, ws_release_entry, ws_describe, ws_test, ws_test_alert):
         websocket_api.async_register_command(hass, command)
 
 
@@ -275,7 +275,7 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         return
     if hass.state is not CoreState.running:
         # Much is still unavailable, which says nothing about an outage later on.
-        connection.send_error(msg["id"], "not_ready", "Home Assistant is still starting on the standby")
+        connection.send_error(msg["id"], "not_ready", REASON_STARTING)
         return
     entries = async_entities_of(hass, msg["kind"], msg["standby_ref"])
     match msg["kind"]:
@@ -296,6 +296,25 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         reason = _test_page(hass, msg["entities"], entries, watcher.shown)
     # The entities are named because a version that does not know the field would leave them out, and the primary must not take that for a yes.
     connection.send_result(msg["id"], {"ok": True, **result, "confirmed": [entity["entity_id"] for entity in msg["entities"]]} if reason is None else {"ok": False, **result, "reason": reason})
+
+
+@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/test_alert"}))
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_test_alert(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Let the user see whether an alert would reach them."""
+    if (watcher := _watcher(hass, connection, msg)) is None:
+        return
+    if hass.state is not CoreState.running:
+        # The action of a phone may still be missing.
+        connection.send_error(msg["id"], "not_ready", REASON_STARTING)
+        return
+    try:
+        await watcher.async_test_alert()
+    except AlertNotAccepted as err:
+        connection.send_error(msg["id"], "test_alert_failed", str(err))
+        return
+    connection.send_result(msg["id"], {})
 
 
 async def _test_matter(hass: HomeAssistant, msg: dict[str, Any]) -> str | None:

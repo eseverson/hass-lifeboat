@@ -11,7 +11,7 @@ import probatio as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_DEVICE_ID
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -23,10 +23,10 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
-from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL
+from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, TEST_ALERT_TIMEOUT
 from .entries import async_does_harm
 from .entry_sharing import EntrySharing
-from .link import StandbyError, StandbyLink, StandbyUnavailable
+from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter_sharing import MatterSharing
 from .naming import async_describe, async_name
 from .plan import (
@@ -59,6 +59,7 @@ _LOGGER = logging.getLogger(__name__)
 LABEL_ISSUE: Final = "label_missing"
 LABEL_CHANGED_ISSUE: Final = "label_changed"
 REMOVE_ORPHANED_PAIRING: Final = "remove_orphaned_pairing"
+SEND_TEST_ALERT: Final = "send_test_alert"
 
 
 def keeper_store(hass: HomeAssistant) -> Store[dict[str, Any]]:
@@ -516,9 +517,19 @@ def async_get_keeper(hass: HomeAssistant) -> Keeper | None:
 
 @callback
 def async_register_actions(hass: HomeAssistant) -> None:
-    async def remove_orphaned_pairing(call: ServiceCall) -> None:
+    def running_keeper() -> Keeper:
         if (keeper := async_get_keeper(hass)) is None:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_primary")
-        await keeper.async_remove_orphaned_pairing(call.data[ATTR_DEVICE_ID])
+        return keeper
+
+    async def remove_orphaned_pairing(call: ServiceCall) -> None:
+        await running_keeper().async_remove_orphaned_pairing(call.data[ATTR_DEVICE_ID])
+
+    async def send_test_alert(_call: ServiceCall) -> None:
+        try:
+            await running_keeper().link.call("lifeboat/test_alert", timeout=TEST_ALERT_TIMEOUT)
+        except (StandbyUnavailable, StandbyError) as err:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="test_alert_failed", translation_placeholders={"reason": describe_error(err)}) from err
 
     async_register_admin_service(hass, DOMAIN, REMOVE_ORPHANED_PAIRING, remove_orphaned_pairing, vol.Schema({vol.Required(ATTR_DEVICE_ID): cv.string}))
+    async_register_admin_service(hass, DOMAIN, SEND_TEST_ALERT, send_test_alert, vol.Schema({}))

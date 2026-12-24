@@ -13,8 +13,8 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 
-from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, REASON_UPDATE, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
-from .link import StandbyError, StandbyLink, StandbyUnavailable
+from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
+from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
 from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, find_pairing, may_remove, slots, why_kept
 
@@ -37,13 +37,6 @@ REASON_UNEXPECTED: Final = "Unexpected error, see the log"
 
 class Refused(Exception):
     """A device must not be paired as things are. Unlike a failure, trying again would not help."""
-
-
-def _reason(err: Exception) -> str:
-    """What went wrong, for the user. The code of an error from the standby is for the log."""
-    if isinstance(err, StandbyError) and err.code == "unknown_command":
-        return REASON_UPDATE
-    return (isinstance(err, StandbyError) and err.message) or str(err)
 
 
 class MatterSharing(ABC):
@@ -126,7 +119,7 @@ class MatterSharing(ABC):
         try:
             info = await self.link.refresh()
         except (StandbyUnavailable, StandbyError) as err:
-            return _reason(err)
+            return describe_error(err)
         if info.matter_fabric is None:
             # Not a replaced standby: its Matter server may still be starting.
             self._follow_up()
@@ -154,9 +147,9 @@ class MatterSharing(ABC):
             failed = False
         except (MatterFailed, StandbyUnavailable, StandbyError) as err:
             # A release is tried every ten minutes for as long as it takes.
-            if self.problems.get(device_id) != _reason(err):
+            if self.problems.get(device_id) != describe_error(err):
                 _LOGGER.warning("%s: %s", self._name(device_id), err)
-            self.problems[device_id] = _reason(err)
+            self.problems[device_id] = describe_error(err)
         # One device must not keep the others from being shared.
         except Exception:
             self.problems[device_id] = REASON_UNEXPECTED

@@ -16,6 +16,7 @@ from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.watch import tcp_open
 
 from .conftest import HELLO, World
+from .fake_standby import until
 
 SENSOR = "binary_sensor.lifeboat_primary"
 LINK = {"url": "/lifeboat", "clickAction": "/lifeboat"}
@@ -608,3 +609,94 @@ async def test_what_was_found_out_about_an_old_address_does_not_count_for_a_new_
     assert await alert_problems(paired) is None
     await world.advance(hass, 15)
     assert await alert_problems(paired) == []
+
+
+TEST_ALERT = {"title": "Lifeboat test alert", "message": "This is only a test. In an outage, tap a message like this one to control the essentials. Turn on Tailscale.", "data": LINK}
+
+
+async def test_a_test_alert_goes_the_way_of_a_real_one(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    tablet = async_mock_service(hass, "notify", "tablet")
+    hass.config_entries.async_update_entry(standby, options={**standby.options, "notify_actions": ["notify.phone", "notify.tablet"]})
+    before = hass_storage["lifeboat.standby"]["data"]
+    reply = await paired("lifeboat/test_alert", added_later=1)
+    assert (reply["success"], reply["result"]) == (True, {})
+    assert [[call.data for call in calls] for calls in (phone, tablet)] == [[TEST_ALERT], [TEST_ALERT]]
+    # Nothing has happened to the primary.
+    assert hass.states.get(SENSOR).state == "on"
+    assert hass_storage["lifeboat.standby"]["data"] == before
+    await go_down(hass, world)
+    assert titles(phone) == titles(tablet) == ["Lifeboat test alert", "noir is down"]
+
+
+async def test_a_test_alert_says_what_did_not_accept_it(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, caplog: pytest.LogCaptureFixture) -> None:
+    push = Push(hass, "tablet")
+    add_phone(hass, "https://push.test/secret-path")
+    calls = async_mock_service(hass, "notify", "mobile_app_pixel_9")
+
+    async def broken(call: ServiceCall) -> None:
+        raise ValueError("https://api.test/secret-key")
+
+    hass.services.async_register("notify", "broken", broken)
+    notify_through(hass, standby, "notify.tablet", "notify.phone", "notify.mobile_app_pixel_9", "notify.gone", "notify.broken")
+    reply = await paired("lifeboat/test_alert")
+    assert reply["error"] == {
+        "code": "test_alert_failed",
+        "message": "notify.tablet: no internet; notify.mobile_app_pixel_9: The push service cannot be reached; notify.gone: Action notify.gone not found; notify.broken: ValueError, see the log of the standby",
+    }
+    assert "notify.broken" in caplog.text
+    assert titles(phone) == ["Lifeboat test alert"]
+    # The user is looking, so it is not sent again behind their back.
+    push.reachable = True
+    world.open_hosts.add("push.test")
+    await world.advance(hass, 60)
+    await world.advance(hass, 60)
+    assert (push.delivered, calls) == ([], [])
+
+
+async def test_a_test_alert_that_nobody_would_get_fails(hass: HomeAssistant, standby: MockConfigEntry, paired, phone) -> None:
+    notify_through(hass, standby)
+    reply = await paired("lifeboat/test_alert")
+    assert reply["error"] == {"code": "test_alert_failed", "message": "No notify action is chosen on the standby: choose one there in the Lifeboat options"}
+    notify_through(hass, standby, "notify.phone")
+    hass.set_state(CoreState.starting)
+    # A phone's action may not be there yet.
+    assert (await paired("lifeboat/test_alert"))["error"] == {"code": "not_ready", "message": "Home Assistant is still starting on the standby"}
+    hass.set_state(CoreState.running)
+    assert not phone
+
+
+async def test_a_test_alert_leaves_a_pending_alert_alone(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    push = Push(hass, "tablet")
+    notify_through(hass, standby, "notify.phone", "notify.tablet")
+    await go_down(hass, world)
+    pending = hass_storage["lifeboat.standby"]["data"]["pending"]
+    assert (pending["payload"]["title"], pending["actions"]) == ("noir is down", ["notify.tablet"])
+    push.reachable = True
+    assert (await paired("lifeboat/test_alert"))["success"]
+    assert push.delivered == ["Lifeboat test alert"]
+    assert hass_storage["lifeboat.standby"]["data"]["pending"] == pending
+    await world.advance(hass, 60)
+    assert push.delivered == ["Lifeboat test alert", "noir is down"]
+    assert titles(phone) == ["noir is down", "Lifeboat test alert"]
+
+
+async def test_a_hanging_test_alert_does_not_hold_up_a_real_one(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World) -> None:
+    received: list[str] = []
+
+    async def slow_at_first(call: ServiceCall) -> None:
+        received.append(call.data["title"])
+        if len(received) == 1:
+            await asyncio.Event().wait()
+
+    hass.services.async_register("notify", "phone", slow_at_first)
+    test = asyncio.create_task(paired("lifeboat/test_alert"))
+    await until(lambda: received)
+    world.open_hosts.discard("primary.test")
+    world.mono += 180
+    world.wall += 180
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=16))
+    await until(lambda: len(received) == 2)
+    assert received == ["Lifeboat test alert", "noir is down"]
+    assert not test.done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    assert (await test)["error"]["message"] == "notify.phone: no answer in time"

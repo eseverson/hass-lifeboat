@@ -5,3 +5,4 @@ remove_orphaned_pairing:
       selector:
         device:
           integration: matter
+send_test_alert:

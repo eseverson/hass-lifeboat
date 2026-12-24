@@ -34,6 +34,7 @@ from .const import (
     PROTOCOL,
     RECONNECT_FIRST,
     RECONNECT_MAX,
+    REASON_UPDATE,
     UNREACHABLE_AFTER,
 )
 
@@ -61,6 +62,13 @@ class StandbyError(Exception):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+
+
+def describe_error(err: Exception) -> str:
+    """What went wrong, for the user. The code of an error from the standby is for the log."""
+    if isinstance(err, StandbyError) and err.code == "unknown_command":
+        return REASON_UPDATE
+    return (isinstance(err, StandbyError) and err.message) or str(err)
 
 
 @dataclass(frozen=True)
