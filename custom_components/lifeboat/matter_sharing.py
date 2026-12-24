@@ -200,11 +200,15 @@ class MatterSharing(ABC):
             raise MatterFailed("The device did not say what it is")
         reply = await self._call_matter("lifeboat/find_matter", **identity)
         index = self._standby_index(reply, pairings, label)
+        node_id = reply.get("node_id")
         if device_id not in self.adopted:
             # A standby that does not tell its index leaves only the label to go by, which has to be unmistakable.
-            if (node_id := reply.get("node_id")) is None or (index is None and "fabric_index" not in reply):
+            if node_id is None or (index is None and "fabric_index" not in reply):
                 raise Refused(REASON_NAME)
             await self._async_record(device_id, Adopted(Kind.MATTER, [str(node_id)], identity=identity))
+        elif node_id is not None:
+            # The index belongs to the node the standby has now, so a release has to name that one.
+            await self._async_record(device_id, replace(self.adopted[device_id], standby_ref=[str(node_id)], identity=identity))
         return index
 
     @staticmethod

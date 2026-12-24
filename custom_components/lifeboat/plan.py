@@ -89,6 +89,12 @@ REASON_BLUETOOTH_PROXY: Final = "Bluetooth proxy: a second connection could take
 REASON_HELPER: Final = "Helper: label the underlying device instead"
 REASON_NO_ENTITIES: Final = "No entity that can be controlled"
 
+# Why the standby keeps a device that is no target any more.
+KEPT_NOT_RUNNING: Final = "Still shared with the standby: its integration is not running on this server"
+KEPT_DISABLED: Final = "Still shared with the standby: it is disabled on this server"
+KEPT_PART_MISSING: Final = "Still shared with the standby: a part of it that had the label is missing. If that will not come back, give the device itself the label for a minute"
+KEPT_LABEL_CHANGED: Final = "Still shared with the standby: confirm the new label in Repairs"
+
 # The Matter integration identifies a device as deviceid_<fabric>-<node>-<part>, and a node's own device has this part.
 _MATTER_PREFIX: Final = "deviceid_"
 _MATTER_NODE_PART: Final = "MatterNodeDevice"
@@ -173,25 +179,44 @@ def diff(targets: list[Target], adopted: Mapping[str, Adopted]) -> Changes:
     )
 
 
-def is_labeled(hass: HomeAssistant, label: str, device_id: str) -> bool:
-    """Whether the label is on anything paired together under this device. What is disabled counts: it is no target, but nobody took the label off."""
+def find_carriers(hass: HomeAssistant, label: str, device_id: str) -> set[str]:
+    """The registry IDs of what has the label among everything paired together under this device. What is disabled counts: it is no target, but nobody took the label off."""
     entities = er.async_get(hass)
     if (entry := entities.async_get(device_id)) is not None:
-        return label in entry.labels
+        return {entry.id} if label in entry.labels else set()
     if (top := dr.async_get(hass).async_get(device_id)) is None:
-        return False
+        return set()
     devices = _paired_devices(hass, top)
-    return any(label in device.labels for device in devices) or any(
-        label in entry.labels for device in devices for entry in er.async_entries_for_device(entities, device.id, include_disabled_entities=True)
-    )
+    members = [entry for device in devices for entry in er.async_entries_for_device(entities, device.id, include_disabled_entities=True)]
+    return {member.id for member in (*devices, *members) if label in member.labels}
+
+
+def is_labeled(hass: HomeAssistant, label: str, device_id: str) -> bool:
+    return bool(find_carriers(hass, label, device_id))
+
+
+def find_missing(hass: HomeAssistant, carriers: Iterable[str]) -> set[str]:
+    """Which of those registry IDs are gone. A part of a Matter bridge that drops out for a while takes its label along, and brings it back."""
+    devices, entities = dr.async_get(hass), er.async_get(hass).entities
+    return {carrier for carrier in carriers if devices.async_get(carrier) is None and entities.get_entry(carrier) is None}
+
+
+def why_kept(hass: HomeAssistant, kind: Kind, device_id: str, carriers: Iterable[str] = ()) -> str | None:
+    """Why a missing label does not mean that somebody took it off, given what used to have it. None if it does. Disabling an integration disables its devices and removing it removes them, and neither is a wish to unpair them."""
+    if not hass.config_entries.async_loaded_entries(kind):
+        return KEPT_NOT_RUNNING
+    entry = er.async_get(hass).async_get(device_id) or dr.async_get(hass).async_get(device_id)
+    # Gone as a whole.
+    if entry is None:
+        return None
+    if entry.disabled:
+        return KEPT_DISABLED
+    return KEPT_PART_MISSING if find_missing(hass, carriers) else None
 
 
 def can_tell(hass: HomeAssistant, kind: Kind, device_id: str) -> bool:
-    """Whether a missing label means that somebody took it off. Disabling an integration disables its devices and removing it removes them, and neither is a wish to unpair them."""
-    if not hass.config_entries.async_loaded_entries(kind):
-        return False
-    entry = er.async_get(hass).async_get(device_id) or dr.async_get(hass).async_get(device_id)
-    return entry is None or not entry.disabled
+    """Whether a missing label, or a device that is gone, means what it seems to."""
+    return why_kept(hass, kind, device_id) is None
 
 
 def _is_control(entry: er.RegistryEntry) -> bool:

@@ -177,6 +177,7 @@ async def test_pairing_stores_the_node_and_the_new_index(house: Household, hass_
         "replaced": {},
         "last_slot": [],
         "label": {"configured": "critical", "label_id": "critical", "created_at": lr.async_get(house.hass).async_get_label("critical").created_at.isoformat()},
+        "carriers": {lock: [lock]},
     }
 
     # Neither another run nor a restart pairs it again.
@@ -242,6 +243,33 @@ async def test_a_pairing_that_gets_its_label_late_is_completed(house: Household,
     await until(lambda: house.keeper.adopted == {lock: house.record(lock, "7", 3)})
     assert house.keeper.problems == {}
     assert len(house.sent("adopt_matter")) == 1
+
+
+async def test_completing_a_record_takes_the_node_the_standby_has_now(house: Household) -> None:
+    lock = house.add()
+    house.joins = [""]
+    await house.start()
+    assert house.keeper.adopted == {lock: house.record(lock, "7")}
+    device, index = house.nodes.pop(7)
+    house.nodes[9] = (device, index)
+    house.labels(lock)[index] = "Lifeboat"
+    await house.later(11 * MINUTES)
+    await until(lambda: house.keeper.adopted == {lock: house.record(lock, "9", index)})
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert [message["node_id"] for message in house.sent("release_matter")] == [9]
+    assert house.nodes == {}
+
+
+async def test_a_record_keeps_its_node_if_the_standby_does_not_find_the_device(house: Household) -> None:
+    lock = house.add()
+    house.joins = [""]
+    await house.start()
+    house.nodes.clear()
+    await house.later(11 * MINUTES)
+    await until(lambda: house.sent("find_matter"))
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {lock: house.record(lock, "7")}
 
 
 async def test_a_late_label_on_another_pairing_completes_nothing(house: Household) -> None:
@@ -651,6 +679,149 @@ async def test_disabling_the_labeled_entity_releases_nothing(house: Household) -
     await house.keeper.reconcile()
     assert house.sent("release_matter") == []
     house.home.entities.async_update_entity("lock.lock", labels=set())
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+
+
+async def test_a_release_that_is_held_back_says_why(hass: HomeAssistant, house: Household) -> None:
+    lock, light = house.add(), house.add("light")
+    await house.start()
+    house.label(light, False)
+    house.home.devices.async_update_device(light, disabled_by=dr.DeviceEntryDisabler.USER)
+    await house.keeper.reconcile()
+    assert set(house.keeper.problems) == {light}
+    assert "disabled" in house.keeper.problems[light]
+    house.home.devices.async_update_device(light, disabled_by=None)
+
+    house.home.entry("matter").mock_state(hass, ConfigEntryState.SETUP_RETRY)
+    await house.keeper.reconcile()
+    assert set(house.keeper.problems) == {light}
+    assert "not running" in house.keeper.problems[light]
+    # Having the label again settles it.
+    house.label(light, True)
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {}
+    house.home.entry("matter").mock_state(hass, ConfigEntryState.LOADED)
+
+    # The label can also be on what is disabled.
+    house.home.devices.async_update_device(light, disabled_by=dr.DeviceEntryDisabler.USER)
+    recreate_label(house)
+    house.home.devices.async_update_device(light, labels={house.home.label})
+    await house.keeper.reconcile()
+    assert "disabled" in house.keeper.problems[light]
+    assert "Repairs" in house.keeper.problems[lock]
+    # Without the label there is another message for all of them.
+    lr.async_get(hass).async_delete(house.home.label)
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {}
+    assert house.sent("release_matter") == []
+
+
+async def test_a_device_that_can_no_longer_be_shared_keeps_that_reason(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.home.entities.async_remove("lock.lock")
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {lock: "No entity that can be controlled"}
+    assert house.sent("release_matter") == []
+
+
+def add_bridge(house: Household, *, labeled: str = "device") -> tuple[str, str]:
+    """Add a bridge with a part, and put the label on the part or on its entity."""
+    bridge = house.add("bridge", labeled=False)
+    identifier = f"deviceid_{0xAA:016X}-{house.node(bridge).node_id:016X}-5"
+    part = house.home.device("matter", "bulb", identifier=identifier, labeled=labeled == "device")
+    house.home.entity("light.bulb", "matter", part, labeled=labeled == "entity")
+    return bridge, part
+
+
+def bring_back(house: Household, bridge: str, part: str) -> None:
+    """What the Matter integration does when the part is there again. Home Assistant remembers IDs and labels."""
+    assert house.home.device("matter", "bulb", identifier=f"deviceid_{0xAA:016X}-{house.node(bridge).node_id:016X}-5") == part
+    house.home.entity("light.bulb", "matter", part)
+
+
+@pytest.mark.parametrize("labeled", ["device", "entity"])
+async def test_a_labeled_part_of_a_bridge_that_drops_out_for_a_while_releases_nothing(house: Household, labeled: str) -> None:
+    bridge, part = add_bridge(house, labeled=labeled)
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    # In the very run that shares it, so that no later one has to notice the label first.
+    await until(lambda: bridge in house.keeper.adopted and house.keeper.adopted[bridge].fabric_index)
+    house.home.devices.async_remove_device(part)
+    await house.keeper.reconcile()
+    assert house.home.entities.async_get("light.bulb") is None
+    assert house.sent("release_matter") == []
+    assert "missing" in house.keeper.problems[bridge]
+
+    # A restart does not forget what is missing.
+    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == []
+
+    bring_back(house, bridge, part)
+    await house.keeper.reconcile()
+    assert list(house.keeper.adopted) == [bridge]
+    assert house.keeper.problems == {}
+    assert len(house.sent("adopt_matter")) == 1
+
+    house.home.devices.async_update_device(part, labels=set())
+    house.home.entities.async_update_entity("light.bulb", labels=set())
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+
+
+async def test_a_missing_part_also_counts_when_another_one_loses_its_label(house: Household) -> None:
+    bridge, part = add_bridge(house)
+    house.home.entities.async_update_entity("lock.bridge", labels={house.home.label})
+    await house.start()
+    house.home.devices.async_remove_device(part)
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {}
+    house.home.entities.async_update_entity("lock.bridge", labels=set())
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == []
+    assert "missing" in house.keeper.problems[bridge]
+
+    # Unlike one that was there without its label.
+    bring_back(house, bridge, part)
+    house.home.devices.async_update_device(part, labels=set())
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+
+
+async def test_a_part_that_never_had_the_label_or_lost_it_before_holds_nothing_back(house: Household) -> None:
+    bridge, part = add_bridge(house, labeled="nothing")
+    house.home.entities.async_update_entity("lock.bridge", labels={house.home.label})
+    await house.start()
+    house.home.devices.async_update_device(part, labels={house.home.label})
+    await house.keeper.reconcile()
+    house.home.devices.async_update_device(part, labels=set())
+    await house.keeper.reconcile()
+    house.home.devices.async_remove_device(part)
+    house.home.entities.async_update_entity("lock.bridge", labels=set())
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+
+
+async def test_a_bridge_whose_labeled_part_is_gone_for_good_can_still_be_released(house: Household) -> None:
+    bridge, part = add_bridge(house)
+    await house.start()
+    house.home.devices.async_remove_device(part)
+    await house.keeper.reconcile()
+    # A label on the device itself stands for all of its parts, and so does taking it off.
+    house.label(bridge, True)
+    await house.keeper.reconcile()
+    house.label(bridge, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+
+
+async def test_a_bridge_that_is_removed_with_its_labeled_part_is_released(house: Household) -> None:
+    bridge, part = add_bridge(house)
+    await house.start()
+    for device_id in (part, bridge):
+        house.home.devices.async_remove_device(device_id)
     await house.keeper.reconcile()
     assert house.keeper.adopted == {}
 
@@ -1146,6 +1317,68 @@ async def test_the_question_about_a_label_goes_away_once_every_device_has_it(hou
     assert house.keeper.adopted == {}
 
 
+async def open_form(house: Household) -> str:
+    return (await repairs_flow_manager(house.hass).async_init(DOMAIN, context={"issue_id": "label_changed"}))["flow_id"]
+
+
+@pytest.mark.parametrize("noticed", [True, False])
+@pytest.mark.parametrize("change", ["label", "device"])
+async def test_an_open_form_about_a_label_confirms_only_what_it_named(house: Household, change: str, noticed: bool) -> None:
+    lock = house.add()
+    house.add("light")
+    await house.start()
+    recreate_label(house)
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert house.issue("label_changed").translation_placeholders["devices"] == "The light"
+    form = await open_form(house)
+    if change == "label":
+        recreate_label(house)
+    else:
+        house.label(lock, False)
+    if noticed:
+        await house.keeper.reconcile()
+    result = await repairs_flow_manager(house.hass).async_configure(form, {})
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "nothing_to_confirm")
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == []
+    assert house.issue("label_changed").translation_placeholders["devices"] == "The light, The lock"
+    # Asked again, with everything named.
+    await house.confirm("label_changed")
+    assert house.keeper.adopted == {}
+
+
+async def test_an_open_form_about_a_label_does_not_count_for_the_next_one(house: Household) -> None:
+    lock = house.add()
+    house.add("light")
+    await house.start()
+    recreate_label(house)
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    form = await open_form(house)
+    recreate_label(house)
+    house.label(lock, True)
+    # The same device is named, but the user may be about to give it this label too.
+    result = await repairs_flow_manager(house.hass).async_configure(form, {})
+    assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "nothing_to_confirm")
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == []
+
+
+async def test_an_open_form_about_a_label_still_counts_for_fewer_devices(house: Household) -> None:
+    lock = house.add()
+    house.add("light")
+    await house.start()
+    recreate_label(house)
+    await house.keeper.reconcile()
+    form = await open_form(house)
+    house.label(lock, True)
+    result = await repairs_flow_manager(house.hass).async_configure(form, {})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await house.keeper.reconcile()
+    assert list(house.keeper.adopted) == [lock]
+
+
 async def test_a_recreated_label_is_not_accepted_while_matter_is_not_running(hass: HomeAssistant, house: Household) -> None:
     lock = house.add()
     await house.start()
@@ -1160,22 +1393,36 @@ async def test_a_recreated_label_is_not_accepted_while_matter_is_not_running(has
     assert lock in house.keeper.adopted
 
 
+async def choose_other_label(house: Household, label: str) -> None:
+    house.hass.config_entries.async_update_entry(house.entry, data={**house.entry.data, "label": label})
+    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+
+
+async def test_a_part_that_drops_out_while_another_label_is_chosen_releases_nothing(house: Household) -> None:
+    bridge, part = add_bridge(house)
+    await house.start()
+    lr.async_get(house.hass).async_create("Vital")
+    await choose_other_label(house, "vital")
+    assert house.issue("label_changed") is not None
+    house.home.devices.async_remove_device(part)
+    # The user thinks better of it.
+    await choose_other_label(house, "critical")
+    assert house.sent("release_matter") == []
+    assert "missing" in house.keeper.problems[bridge]
+
+
 async def test_another_label_chosen_in_reconfigure_asks_too(house: Household) -> None:
     lock = house.add()
     await house.start()
     vital = lr.async_get(house.hass).async_create("Vital").label_id
-    house.hass.config_entries.async_update_entry(house.entry, data={**house.entry.data, "label": "vital"})
-    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
-    await until(lambda: house.entry.runtime_data.link.connected)
-    await house.keeper.reconcile()
+    await choose_other_label(house, "vital")
     assert house.issue("label_changed").translation_placeholders == {"label": "Vital", "devices": "The lock"}
     assert house.sent("release_matter") == []
 
     # Back to the old one.
-    house.hass.config_entries.async_update_entry(house.entry, data={**house.entry.data, "label": "critical"})
-    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
-    await until(lambda: house.entry.runtime_data.link.connected)
-    await house.keeper.reconcile()
+    await choose_other_label(house, "critical")
     assert house.issue("label_changed") is None
     house.home.devices.async_update_device(lock, labels={vital})
     await house.keeper.reconcile()

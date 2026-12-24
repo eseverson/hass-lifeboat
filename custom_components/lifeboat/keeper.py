@@ -27,7 +27,23 @@ from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISS
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import MatterSharing
 from .naming import async_describe
-from .plan import Adopted, Changes, Kind, Label, Target, can_tell, choose_label, diff, find_targets, is_labeled, paired_entities
+from .plan import (
+    KEPT_DISABLED,
+    KEPT_LABEL_CHANGED,
+    Adopted,
+    Changes,
+    Kind,
+    Label,
+    Target,
+    choose_label,
+    diff,
+    find_carriers,
+    find_missing,
+    find_targets,
+    is_labeled,
+    paired_entities,
+    why_kept,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,9 +82,12 @@ class Keeper(MatterSharing):
         self._fabric: str | None = None
         # The pairings of a replaced standby that are still on their devices.
         self._replaced: dict[str, Adopted] = {}
-        # The label whose absence releases a device, and one that is to take its place if the user agrees.
+        # The label whose absence releases a device.
         self._label: Label | None = None
-        self._offered: Label | None = None
+        # What had that label, as registry IDs by device ID. It tells a part that is missing from one whose label was taken off.
+        self._carriers: dict[str, list[str]] = {}
+        # Those of the problems that say why a device is not released.
+        self._kept: dict[str, str] = {}
         # The devices to be released, begun or not. The standby is to stop showing them.
         self._leaving: list[str] = []
         # The devices whose last free slot the user lets the standby take.
@@ -97,6 +116,7 @@ class Keeper(MatterSharing):
             self._replaced = _load(data["replaced"])
             self._last_slot = set(data["last_slot"])
             self._label = Label(**data["label"]) if data.get("label") else None
+            self._carriers = data.get("carriers", {})
         self.entry.async_on_unload(self.link.on_connected(self._async_describe_anew))
         for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
             self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
@@ -184,43 +204,76 @@ class Keeper(MatterSharing):
         if (label := choose_label(self.hass, configured, self._label)) is None:
             # Nothing is released: a label deleted by mistake would unpair everything. Only what has been begun is finished.
             self._raise_issue(LABEL_ISSUE, LABEL_ISSUE, {"label": configured})
-            self._offered = None
             self._clear_issue(LABEL_CHANGED_ISSUE)
             self._forget_others(set())
+            self._explain_kept({})
             await self._share_matter(Changes([], [device_id for device_id, held in self.adopted.items() if held.releasing]))
             return
         self._clear_issue(LABEL_ISSUE)
         targets = find_targets(self.hass, label.label_id)
         self._forget_others({target.device_id for target in targets if target.kind is not Kind.UNSUPPORTED})
-        changes = self._check_releases(label, diff(targets, self.adopted))
+        changes = self._check_releases(label, targets)
         self._leaving = changes.release
+        self._note_carriers(label, targets)
         await self._async_save()
         await self._share_matter(changes)
         await self._share_mqtt(targets, changes.release)
         await self._describe(targets)
 
     @callback
-    def _check_releases(self, label: Label, changes: Changes) -> Changes:
-        """Leave only the releases that somebody asked for by taking the label off."""
+    def _check_releases(self, label: Label, targets: list[Target]) -> Changes:
+        """What to share and to release. Of the releases, only those that somebody asked for by taking the label off."""
+        changes = diff(targets, self.adopted)
         begun = [device_id for device_id in changes.release if self.adopted[device_id].releasing]
         unlabeled = [device_id for device_id in changes.release if device_id not in begun and not is_labeled(self.hass, label.label_id, device_id)]
-        release = [device_id for device_id in unlabeled if can_tell(self.hass, self.adopted[device_id].kind, device_id)]
+        # What has the label without being shared is disabled, or cannot be shared any more.
+        unsupported = {target.device_id: target.reason for target in targets if target.kind is Kind.UNSUPPORTED}
+        kept = {device_id: unsupported.get(device_id) or KEPT_DISABLED for device_id in changes.release if device_id not in begun and device_id not in unlabeled}
+        kept |= {device_id: reason for device_id in unlabeled if (reason := why_kept(self.hass, self.adopted[device_id].kind, device_id, self._carriers.get(device_id, [])))}
+        release = [device_id for device_id in unlabeled if device_id not in kept]
         entries = self.hass.config_entries
         if any(not entries.async_loaded_entries(kind) and entries.async_entries(kind, include_disabled=False) for kind in {self.adopted[device_id].kind for device_id in unlabeled}):
             # The integration will be back, and nothing says when.
             self._follow_up()
-        self._offered = None
         if label.is_same(self._label) or not unlabeled:
             self._label = label
+            self._clear_issue(LABEL_CHANGED_ISSUE)
         elif release:
             # Nobody took anything off: the label is another one, which these devices never had. Accepting it settles it for all of them, also for those that cannot be released yet.
-            self._offered = label
             name = lr.async_get(self.hass).async_get_label(label.label_id).name
-            self._raise_issue(LABEL_CHANGED_ISSUE, LABEL_CHANGED_ISSUE, {"label": name, "devices": self._names(unlabeled)}, fixable=True)
+            question = {"label_id": label.label_id, "created_at": label.created_at, "devices": ",".join(unlabeled)}
+            self._raise_issue(LABEL_CHANGED_ISSUE, LABEL_CHANGED_ISSUE, {"label": name, "devices": self._names(unlabeled)}, fixable=True, data=question)
+            kept |= dict.fromkeys(release, KEPT_LABEL_CHANGED)
             release = []
-        if self._offered is None:
+        else:
             self._clear_issue(LABEL_CHANGED_ISSUE)
+        self._explain_kept(kept)
         return Changes(changes.adopt, [*begun, *release])
+
+    @callback
+    def _explain_kept(self, kept: dict[str, str]) -> None:
+        """Say why these devices are not released, and no longer why others were not."""
+        for device_id, reason in self._kept.items():
+            if self.problems.get(device_id) == reason:
+                del self.problems[device_id]
+        self._kept = kept
+        self.problems |= kept
+
+    @callback
+    def _note_carriers(self, label: Label, targets: list[Target]) -> None:
+        """Remember what has the label now, and what had it and is missing."""
+        # While the user is asked about another label, what had the old one still matters.
+        if not label.is_same(self._label):
+            return
+        noted: dict[str, list[str]] = {}
+        for device_id in sorted({*self.adopted, *(target.device_id for target in targets)}):
+            carriers = find_carriers(self.hass, label.label_id, device_id)
+            # A label on the device itself stands for all of its parts, missing ones included.
+            if device_id not in carriers:
+                carriers |= find_missing(self.hass, self._carriers.get(device_id, []))
+            if carriers:
+                noted[device_id] = sorted(carriers)
+        self._carriers = noted
 
     @callback
     def _forget_others(self, wanted: set[str]) -> None:
@@ -261,10 +314,10 @@ class Keeper(MatterSharing):
             records = {device_id: held for device_id, held in records.items() if held.kind is not Kind.MATTER}
         described = async_describe(self.hass, targets, records)
         # What nobody wants to be taken back stays on the standby's page as it is, whatever keeps it from being a target.
-        kept = [held for device_id, held in records.items() if device_id not in described and device_id not in self._leaving]
+        others = [held for device_id, held in records.items() if device_id not in described and device_id not in self._leaving]
         message = {
             "devices": [item for group in described.values() for item in group],
-            "held": [{"kind": held.kind.value, "standby_ref": held.standby_ref} for held in kept],
+            "held": [{"kind": held.kind.value, "standby_ref": held.standby_ref} for held in others],
         }
         if message != self._described:
             self._asked_again = 0
@@ -312,11 +365,15 @@ class Keeper(MatterSharing):
 
     # What the user decides.
 
-    async def async_confirm_label(self) -> bool:
-        """Go by the new label, which releases the devices that do not have it. False if there is no question any more."""
-        if self._offered is None:
+    async def async_confirm_label(self, label_id: str, created_at: str, devices: str) -> bool:
+        """Go by the new label, which releases the devices that do not have it. False if that is not what the user was asked: there is no question any more, the label is yet another one, or it would release more devices."""
+        label = choose_label(self.hass, self.entry.data[CONF_LABEL], self._label)
+        if label is None or label.is_same(self._label) or (label.label_id, label.created_at) != (label_id, created_at):
             return False
-        self._label, self._offered = self._offered, None
+        unlabeled = {device_id for device_id, held in self.adopted.items() if not held.releasing and not is_labeled(self.hass, label_id, device_id)}
+        if not unlabeled <= set(devices.split(",")):
+            return False
+        self._label = label
         await self._async_save()
         self.async_request()
         return True
@@ -336,6 +393,7 @@ class Keeper(MatterSharing):
             "replaced": {device_id: asdict(held) for device_id, held in self._replaced.items()},
             "last_slot": sorted(self._last_slot),
             "label": self._label and asdict(self._label),
+            "carriers": self._carriers,
         }
 
     async def _async_save(self) -> None:
@@ -351,13 +409,13 @@ class Keeper(MatterSharing):
         return ", ".join(sorted(self._name(device_id) for device_id in device_ids))
 
     @callback
-    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, device_id: str | None = None) -> None:
+    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None:
         self._issues[issue_id] = device_id
         ir.async_create_issue(
             self.hass,
             DOMAIN,
             issue_id,
-            data={ATTR_DEVICE_ID: device_id},
+            data={ATTR_DEVICE_ID: device_id, **(data or {})},
             is_fixable=fixable,
             severity=ir.IssueSeverity.WARNING,
             translation_key=translation_key,

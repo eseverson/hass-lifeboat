@@ -24,7 +24,8 @@ class KeeperRepairFlow(ConfirmRepairFlow):
             if device_id := self.data[ATTR_DEVICE_ID]:
                 await keeper.async_confirm_last_slot(device_id)
             elif self.issue_id == LABEL_CHANGED_ISSUE:
-                if not await keeper.async_confirm_label():
+                # The form's own data, from when it was opened: the issue may ask about something else by now.
+                if not await keeper.async_confirm_label(self.data["label_id"], self.data["created_at"], self.data["devices"]):
                     return self.async_abort(reason="nothing_to_confirm")
             elif not await keeper.async_confirm_replaced():
                 return self.async_abort(reason="not_replaced")
