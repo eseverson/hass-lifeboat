@@ -34,13 +34,13 @@ class PrimarySensor(BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        if self._watcher.status is Status.UNKNOWN:
+        if self._watcher.visible_status is Status.UNKNOWN:
             return None
-        return self._watcher.status is not Status.DOWN
+        return self._watcher.visible_status is not Status.DOWN
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        if self._watcher.since is None:
+        if self._watcher.since is None or self._watcher.visible_status is Status.UNKNOWN:
             return {}
         return {"since": dt_util.utc_from_timestamp(self._watcher.since)}
 

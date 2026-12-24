@@ -46,21 +46,22 @@ def _perform(action: str, entity_id: str, **extra: Any) -> dict[str, Any]:
     return {"action": "perform-action", "perform_action": action, "target": {"entity_id": entity_id}, **extra}
 
 
-def _asked(action: str, entity_id: str, verb: str, name: str) -> dict[str, Any]:
-    return _perform(action, entity_id, confirmation={"title": f"{verb} {name}?", "text": NO_TEXT, "confirm_text": verb})
+def _asked(action: str, entity_id: str, verb: str, name: str, area: str | None) -> dict[str, Any]:
+    # The area tells two devices with similar names apart.
+    return _perform(action, entity_id, confirmation={"title": f"{verb} {name}?", "text": area or NO_TEXT, "confirm_text": verb})
 
 
-def _cards(entity_id: str, name: str) -> list[dict[str, Any]]:
+def _cards(entity_id: str, name: str, area: str | None) -> list[dict[str, Any]]:
     """The cards for one entity. Those that ask first are given the name they ask about, so that tile and question agree."""
     domain = split_entity_id(entity_id)[0]
     if domain == "lock":
         # A confirmation cannot depend on the state, so each direction has a card that shows only when it applies.
         return [
-            _tile(entity_id, _asked("lock.unlock", entity_id, "Unlock", name), name=name, visibility=[{"condition": "state", "entity": entity_id, "state": "locked"}]),
+            _tile(entity_id, _asked("lock.unlock", entity_id, "Unlock", name, area), name=name, visibility=[{"condition": "state", "entity": entity_id, "state": "locked"}]),
             _tile(entity_id, _perform("lock.lock", entity_id), name=name, visibility=[{"condition": "state", "entity": entity_id, "state_not": "locked"}]),
         ]
     if domain in PRESSED:
-        return [_tile(entity_id, _asked(f"{domain}.press", entity_id, "Press", name), name=name)]
+        return [_tile(entity_id, _asked(f"{domain}.press", entity_id, "Press", name, area), name=name)]
     return [_tile(entity_id, {"action": "toggle" if domain in TOGGLED else "more-info"})]
 
 
@@ -75,8 +76,12 @@ def _literal(text: str) -> str:
     return "".join(char if char.isalnum() or char == " " else f"&#{ord(char)};" for char in " ".join(text.split()))
 
 
-def _down_alert(primary_name: str, since: float | None, controls: bool) -> dict[str, Any]:
-    text = f"{_literal(primary_name) or 'The main server'} is down"
+def _alert(kind: str, text: str) -> dict[str, Any]:
+    return {"type": "markdown", "content": f'<ha-alert alert-type="{kind}">{text}</ha-alert>', "text_only": True, "grid_options": FULL_WIDTH}
+
+
+def _down_text(name: str, since: float | None, controls: bool) -> str:
+    text = f"{name} is down"
     if since is not None:
         start = dt_util.as_local(dt_util.utc_from_timestamp(since))
         text += f" since {start:%H:%M}"
@@ -85,14 +90,19 @@ def _down_alert(primary_name: str, since: float | None, controls: bool) -> dict[
     text += "."
     if controls:
         text += " These controls still work without it."
-    return {"type": "markdown", "content": f'<ha-alert alert-type="error">{text}</ha-alert>', "text_only": True, "grid_options": FULL_WIDTH}
+    return text
 
 
 def _primary_section(primary_name: str, status: Status, since: float | None, controls: bool) -> dict[str, Any]:
-    if status is Status.DOWN:
-        return {"type": "grid", "column_span": ALL_COLUMNS, "cards": [_down_alert(primary_name, since, controls)]}
+    if status in (Status.DOWN, Status.LINK_BROKEN):
+        name = _literal(primary_name) or "The main server"
+        if status is Status.DOWN:
+            card = _alert("error", _down_text(name, since, controls))
+        else:
+            card = _alert("warning", f"{name} still answers, but has stopped reporting to Lifeboat. Outage alerts may not work.")
+        return {"type": "grid", "column_span": ALL_COLUMNS, "cards": [card]}
     extra: dict[str, Any] = {"name": primary_name} if primary_name else {}
-    if status is not Status.UNKNOWN:
+    if status is Status.UP:
         extra["color"] = "green"
     return {"type": "grid", "cards": [_tile(PRIMARY_SENSOR, {"action": "more-info"}, **extra)]}
 
@@ -110,7 +120,7 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
         if entry and not area_id and entry.device_id and (device := devices.async_get(entry.device_id)):
             area_id = device.area_id
         area = areas.async_get_area(area_id) if area_id else None
-        groups.setdefault(area.id if area else None, (area.name if area else "Other", []))[1].extend(_cards(entity_id, _name(hass, entity_id, entry)))
+        groups.setdefault(area.id if area else None, (area.name if area else "Other", []))[1].extend(_cards(entity_id, _name(hass, entity_id, entry), area.name if area else None))
     ordered = sorted(groups.items(), key=lambda group: (group[0] is None, group[1][0].casefold()))
 
     sections = [[{"type": "heading", "heading": name}, *cards] for _, (name, cards) in ordered]
@@ -155,7 +165,7 @@ class LifeboatDashboard(LovelaceConfig):
 
     def _build(self) -> dict[str, Any]:
         primary = self._watcher.primary
-        return build(self.hass, self._watcher.shown, primary.name if primary else "", status=self._watcher.status, since=self._watcher.since)
+        return build(self.hass, self._watcher.shown, primary.name if primary else "", status=self._watcher.visible_status, since=self._watcher.since)
 
 
 @callback

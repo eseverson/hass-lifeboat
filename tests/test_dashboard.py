@@ -70,11 +70,11 @@ def primary_card(config: dict[str, Any]) -> dict[str, Any]:
     return card
 
 
-def alert(hass: HomeAssistant, card: dict[str, Any]) -> str:
-    """What the down alert says, rendered as the markdown card renders it."""
+def alert(hass: HomeAssistant, card: dict[str, Any], kind: str = "error") -> str:
+    """What an alert says, rendered as the markdown card renders it."""
     assert (card["type"], card["text_only"], card["grid_options"]) == ("markdown", True, FULL)
     markup = Markup(Template(card["content"], hass).async_render(parse_result=False))
-    assert markup.tags == [("ha-alert", {"alert-type": "error"})]
+    assert markup.tags == [("ha-alert", {"alert-type": kind})]
     return markup.text
 
 
@@ -108,15 +108,22 @@ async def test_primary_comes_first(hass: HomeAssistant, standby: MockConfigEntry
     assert "name" not in sections(build(hass, [], ""))[0][0]
 
 
-@pytest.mark.parametrize("status", [Status.UP, Status.WAITING, Status.LINK_BROKEN])
-async def test_primary_is_green_while_up(hass: HomeAssistant, standby: MockConfigEntry, status: Status) -> None:
-    card = primary_card(build(hass, [], "noir", status=status, since=at("2026-12-23 14:32")))
+async def test_primary_is_green_while_heartbeats_arrive(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    card = primary_card(build(hass, [], "noir", status=Status.UP, since=at("2026-12-23 14:32")))
     assert (card["type"], card["entity"], card["color"]) == ("tile", SENSOR, "green")
 
 
-async def test_primary_is_a_plain_tile_before_anything_is_known(hass: HomeAssistant, standby: MockConfigEntry) -> None:
-    card = primary_card(build(hass, [], "noir", status=Status.UNKNOWN))
+@pytest.mark.parametrize("status", [Status.UNKNOWN, Status.WAITING])
+async def test_primary_is_a_plain_tile_without_a_recent_heartbeat(hass: HomeAssistant, standby: MockConfigEntry, status: Status) -> None:
+    card = primary_card(build(hass, [], "noir", status=status))
     assert card["type"] == "tile" and "color" not in card
+
+
+@pytest.mark.parametrize(("name", "said"), [("noir", "noir"), ("", "The main server"), ("<b>{{ 1 }}</b> [x](y)", "<b>{{ 1 }}</b> [x](y)")])
+async def test_broken_link_is_a_warning(hass: HomeAssistant, standby: MockConfigEntry, name: str, said: str) -> None:
+    config = build(hass, [add(hass, "light.hall")], name, status=Status.LINK_BROKEN)
+    assert alert(hass, primary_card(config), "warning") == f"{said} still answers, but has stopped reporting to Lifeboat. Outage alerts may not work."
+    assert config["views"][0]["sections"][0]["column_span"] == 4
 
 
 @pytest.mark.parametrize(
@@ -194,6 +201,32 @@ async def test_open_page_follows_the_primary(hass: HomeAssistant, standby: MockC
 
     await primary("lifeboat/heartbeat")
     assert (await card())["color"] == "green"
+
+    # A restarted standby does not call it connected until it hears from it again.
+    world.open_hosts.add("primary.test")
+    world.mono = 5.0
+    assert await hass.config_entries.async_reload(standby.entry_id)
+    await hass.async_block_till_done()
+    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
+    assert "color" not in await card()
+    seen = updates(events)
+    await primary("lifeboat/heartbeat")
+    assert (await card())["color"] == "green"
+    assert updates(events) == seen + 1
+
+    # Overdue, but the port answers.
+    await world.advance(hass, 200)
+    assert "color" not in await card()
+    await world.advance(hass, 700)
+    assert alert(hass, await card(), "warning").startswith("noir still answers")
+
+
+async def test_a_question_says_where_the_device_is(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    add(hass, "lock.front", "Hallway")
+    add(hass, "button.feed", "Kitchen")
+    add(hass, "lock.loose")
+    asked = [card["tap_action"]["confirmation"]["text"] for card in tiles(build(hass, ["lock.front", "button.feed", "lock.loose"], "noir")) if "confirmation" in card["tap_action"]]
+    assert asked == ["Hallway", "Kitchen", BLANK]
 
 
 async def test_every_tile_is_full_width(hass: HomeAssistant, standby: MockConfigEntry) -> None:

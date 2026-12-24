@@ -157,6 +157,49 @@ async def test_restart_while_up_waits_600s(hass: HomeAssistant, standby: MockCon
     assert titles(phone) == ["noir is down"]
 
 
+async def restart(hass: HomeAssistant, standby: MockConfigEntry, world: World) -> None:
+    world.mono = 5.0
+    assert await hass.config_entries.async_reload(standby.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_a_stored_up_is_not_shown_as_connected(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    await restart(hass, standby, world)
+    state = hass.states.get(SENSOR)
+    assert state.state == "unknown" and "since" not in state.attributes
+    # Only what is shown: what is stored and what is announced stay as they were.
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "up"
+    await paired("lifeboat/heartbeat")
+    state = hass.states.get(SENSOR)
+    assert state.state == "on" and state.attributes["since"].isoformat() == "2026-12-23T14:05:00+00:00"
+    assert not phone
+
+
+async def test_an_answering_port_is_no_heartbeat_after_a_restart(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    await restart(hass, standby, world)
+    await world.advance(hass, 600)
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "waiting"
+    assert hass.states.get(SENSOR).state == "unknown"
+    # The standby has now found out for itself that something is wrong, and says so.
+    await world.advance(hass, 300)
+    assert titles(phone) == ["Lifeboat lost contact with noir"]
+    assert hass.states.get(SENSOR).state == "on"
+
+
+async def test_a_primary_that_died_while_the_standby_was_off_is_shown_down(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
+    await restart(hass, standby, world)
+    await go_down(hass, world, 600)
+    assert titles(phone) == ["noir is down"]
+    assert hass.states.get(SENSOR).state == "off"
+
+
+async def test_a_stored_broken_link_is_not_shown_as_connected(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
+    await world.advance(hass, 900)
+    assert hass.states.get(SENSOR).state == "on"
+    await restart(hass, standby, world)
+    assert hass.states.get(SENSOR).state == "unknown"
+
+
 async def test_state_is_saved_only_on_change(hass: HomeAssistant, paired, world: World, hass_storage: dict[str, Any]) -> None:
     del hass_storage["lifeboat.standby"]
     await paired(HELLO)

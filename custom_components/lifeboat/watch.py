@@ -94,6 +94,8 @@ class Watcher:
         # Wall-clock copy of the detector's down_since, which is on the monotonic clock.
         self._down_since: float | None = None
         self._detector = OutageDetector(monotonic())
+        # A status restored from storage says nothing about now, until there is a heartbeat or the detector concludes something itself.
+        self._stale = False
         self._store = standby_store(hass)
         self._saved: dict[str, Any] | None = None
         # The alert still being sent: its payload and the actions that have not accepted it.
@@ -108,6 +110,11 @@ class Watcher:
     def status(self) -> Status:
         return self._detector.status
 
+    @property
+    def visible_status(self) -> Status:
+        """What the user is shown. The exception to staleness is an outage, which goes on until the primary is heard from."""
+        return Status.UNKNOWN if self._stale and self.status is not Status.DOWN else self.status
+
     async def async_start(self) -> None:
         """Resume from storage and start the evaluation loop."""
         pending = None
@@ -118,6 +125,7 @@ class Watcher:
             self.shown = data.get("shown", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), Status(data["status"]), self._down_since)
+            self._stale = True
             pending = data.get("pending")
         self._notified = self._listened_to()
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=EVALUATE_INTERVAL)))
@@ -142,6 +150,7 @@ class Watcher:
         await self._async_save()
 
     async def async_heartbeat(self) -> None:
+        self._stale = False
         await self._async_apply(self._detector.heartbeat(monotonic()))
 
     @callback
@@ -172,12 +181,13 @@ class Watcher:
                 self.since = now
         # Alert before any await, so a change that arrives meanwhile cannot be announced first and then overtaken by this one.
         if event is not None:
+            self._stale = False
             self._announce(event, outage_started, now)
         self._notify()
         await self._async_save()
 
     def _listened_to(self) -> tuple[Any, ...]:
-        return self.status, self.since, self.primary, tuple(self.shown)
+        return self.status, self.visible_status, self.since, self.primary, tuple(self.shown)
 
     @callback
     def _notify(self) -> None:
