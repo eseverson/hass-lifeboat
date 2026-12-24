@@ -15,7 +15,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_UPDATE
 from .dashboard import async_has_dashboard
-from .entries import EntryFailed, SharedEntry, async_hand_back, async_release, async_release_others, async_set_up
+from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
@@ -28,6 +28,9 @@ REASON_NO_ENTITY = "The standby has no entity of this device"
 REASON_NO_PAGE = f"The standby could not add its page: {DASHBOARD_PATH} is already in use there"
 REASON_NOT_SHOWN = "The standby's page does not show this device"
 REASON_NOT_LOADED = "The device is set up on the standby but not running there: see Settings > Devices & services there"
+
+# A text would otherwise pass for the list of its letters.
+_IDS = vol.Schema([str])
 
 
 def _schema(fields: dict[Any, Any]) -> vol.All:
@@ -95,7 +98,6 @@ async def ws_heartbeat(hass: HomeAssistant, connection: websocket_api.ActiveConn
         return
     await watcher.async_heartbeat()
     connection.send_result(msg["id"], {})
-    await async_hand_back(hass, watcher)
 
 
 @websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/goodbye"}))
@@ -249,11 +251,12 @@ async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConne
     await watcher.async_set_shown(shown)
     connection.send_result(msg["id"], {"missing": missing, "unchecked": unchecked})
     try:
-        held = {ref for item in (*msg["devices"], *msg["held"]) for ref in item["standby_ref"]}
-    except (KeyError, TypeError):
+        held = {ref for item in (*msg["devices"], *msg["held"]) for ref in _IDS(item["standby_ref"])}
+        wanted = _IDS(msg["wanted"])
+    except (KeyError, TypeError, vol.Invalid):
         # It could be about any of them.
         return
-    await async_release_others(hass, watcher, held, msg["wanted"])
+    await async_release_others(hass, watcher, held, wanted)
 
 
 @websocket_api.websocket_command(
@@ -292,7 +295,7 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
             reason = _test_entities(hass, entries)
         case Kind.WLED | Kind.ESPHOME:
             result = {"evidence": "live"}
-            reason = _test_entry(hass, msg, entries)
+            reason = await _test_entry(hass, msg, entries)
         case _:
             result = {}
             reason = REASON_UPDATE
@@ -317,14 +320,16 @@ async def _test_matter(hass: HomeAssistant, msg: dict[str, Any]) -> str | None:
     return None
 
 
-@callback
-def _test_entry(hass: HomeAssistant, msg: dict[str, Any], entries: list[er.RegistryEntry]) -> str | None:
+async def _test_entry(hass: HomeAssistant, msg: dict[str, Any], entries: list[er.RegistryEntry]) -> str | None:
     """Why a device with a config entry of its own cannot be used from here, as far as the entry tells. Whether the device answers is up to its entities: the integration is connected to it, or polls it."""
     entry = hass.config_entries.async_get_entry(msg["standby_ref"][0]) if msg["standby_ref"] else None
     if entry is None or entry.domain != msg["kind"]:
         return REASON_GONE
     if entry.state is not ConfigEntryState.LOADED:
         return REASON_NOT_LOADED
+    if await async_has_set_key(hass, entry):
+        # It would work, but at the expense of the primary.
+        return REASON_OWN_KEY
     if not any(hass.states.get(entity.entity_id) for entity in entries):
         return REASON_NO_ENTITY
     return None

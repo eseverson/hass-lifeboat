@@ -50,7 +50,8 @@ REASON_CANNOT_TELL: Final = "Update Lifeboat on this server: it cannot tell with
 REASON_IGNORED: Final = "The device is ignored on the standby: stop ignoring it there under Settings > Devices & services"
 
 REASON_OTHER_KEY: Final = "The device and the primary do not agree on the encryption key"
-REASON_OWN_KEY: Final = "The standby has set an encryption key on the device and cannot take it back while the device is out of reach. If the device no longer exists, delete it on the standby"
+# Lifeboat never clears a key itself. The primary may have set another one meanwhile, and the one stored here can be that, typed in by the user.
+REASON_OWN_KEY: Final = "The standby has set its own encryption key on the device, which the main server does not know. While the device is on, delete it on the standby under Settings > Devices & services, which clears that key. Then reload it on the main server, and confirm there that encryption was removed"
 
 _FAILED: Final = "The standby could not set up the device"
 
@@ -211,16 +212,23 @@ async def _set_up(hass: HomeAssistant, watcher: Watcher, shared: SharedEntry, re
     last = sent.get(shared.unique_id, shared)
     moved = (last.host, last.port) != address
     sent[shared.unique_id] = shared
-    if entry is None:
-        # Before the entry has the same key: should this be cut off, the primary's would pass for one that this standby has set.
+    if entry is None or _key(entry) == shared.token:
+        # The primary is connected with this key. First of all, because it would otherwise pass for one that only this standby has if the rest fails or is cut off.
         await _forget_key(hass, shared.kind, shared.unique_id)
+    if entry is None:
         entry = await _create(hass, watcher, shared)
     # An address that works may be another one than the primary's: that can be a name, and discovery here finds the number.
     elif _key(entry) != shared.token or ((entry.data.get("host"), entry.data.get("port")) != address and (moved or not _is_connected(entry))):
-        await _reconfigure(hass, entry, shared)
+        try:
+            await _reconfigure(hass, entry, shared)
+        except EntryFailed:
+            if await async_has_set_key(hass, entry):
+                raise EntryFailed(REASON_OWN_KEY) from None
+            raise
+        # The device has taken the primary's key, so what is stored here is an older one.
+        await _forget_key(hass, shared.kind, shared.unique_id)
     if _key(entry) != shared.token:
         raise EntryFailed(REASON_OTHER_KEY)
-    await _forget_key(hass, shared.kind, shared.unique_id)
     if entry.entry_id in watcher.created:
         await _maintain(hass, entry, shared)
     return entry
@@ -232,6 +240,9 @@ async def _create(hass: HomeAssistant, watcher: Watcher, shared: SharedEntry) ->
     made: ConfigEntry | None = None
     task = asyncio.current_task()
 
+    def is_shared(entry: ConfigEntry) -> bool:
+        return (entry.unique_id, _key(entry)) == (shared.unique_id, shared.token)
+
     @callback
     def note(change: ConfigEntryChange, entry: ConfigEntry) -> None:
         nonlocal made
@@ -239,7 +250,7 @@ async def _create(hass: HomeAssistant, watcher: Watcher, shared: SharedEntry) ->
         if change is not ConfigEntryChange.ADDED or asyncio.current_task() is not task:
             return
         made = entry
-        if (entry.unique_id, _key(entry)) != (shared.unique_id, shared.token):
+        if not is_shared(entry):
             # This comes before the setup, which is left out then. To connect can be enough to take a device over or to set a key on it.
             entry.disabled_by = ConfigEntryDisabler.USER
 
@@ -255,9 +266,15 @@ async def _create(hass: HomeAssistant, watcher: Watcher, shared: SharedEntry) ->
                 entries.async_update_entry(made, data={**made.data, _PSK: None})
             await entries.async_remove(made.entry_id)
         elif made is not None:
-            await watcher.async_set_created([*(entry_id for entry_id in watcher.created if entries.async_get_entry(entry_id)), made.entry_id])
+            await _record(hass, watcher, made)
+    if made is None and result["type"] is FlowResultType.CREATE_ENTRY:
+        # A later Home Assistant may announce it from another task. Then it has been set up by now.
+        made = result["result"]
+        await _record(hass, watcher, made)
+        if not is_shared(made):
+            await _delete(hass, watcher, made)
     if made is not None:
-        if made.disabled_by is None:
+        if is_shared(made):
             return made
         if made.unique_id == shared.unique_id:
             raise EntryFailed(REASON_OTHER_KEY)
@@ -267,6 +284,11 @@ async def _create(hass: HomeAssistant, watcher: Watcher, shared: SharedEntry) ->
     elif (entry := entries.async_entry_for_domain_unique_id(shared.kind, shared.unique_id)) is not None:
         return entry
     raise EntryFailed(f"The standby found another device at {shared.host}")
+
+
+async def _record(hass: HomeAssistant, watcher: Watcher, entry: ConfigEntry) -> None:
+    """Remember that Lifeboat created an entry."""
+    await watcher.async_set_created([*(entry_id for entry_id in watcher.created if hass.config_entries.async_get_entry(entry_id)), entry.entry_id])
 
 
 async def _reconfigure(hass: HomeAssistant, entry: ConfigEntry, shared: SharedEntry) -> None:
@@ -340,21 +362,9 @@ async def _forget_key(hass: HomeAssistant, kind: str, unique_id: str) -> None:
         await (await _stored_keys(hass)).async_remove_key(unique_id)
 
 
-async def _has_set_key(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Whether it was this standby that set the key on the device. Nobody else knows that key."""
+async def async_has_set_key(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Whether this standby connects to a device with a key that it has set itself. Nobody else may know that key, and it locks the primary out."""
     return entry.domain == ESPHOME and (key := _key(entry)) is not None and await (await _stored_keys(hass)).async_get_key(entry.unique_id) == key
-
-
-async def _take_back_key(entry: ConfigEntry) -> None:
-    """Clear the key on the device. Home Assistant would do that too, but if the device does not answer just then, it deletes the entry all the same, and the device keeps a key that nobody has."""
-    from aioesphomeapi import APIConnectionError  # noqa: PLC0415
-
-    try:
-        cleared = _is_connected(entry) and await entry.runtime_data.client.noise_encryption_set_key(b"")
-    except APIConnectionError:
-        cleared = False
-    if not cleared:
-        raise EntryFailed(REASON_OWN_KEY)
 
 
 # Letting go of devices.
@@ -370,39 +380,20 @@ async def async_release(hass: HomeAssistant, watcher: Watcher, entry_id: str) ->
 async def async_release_others(hass: HomeAssistant, watcher: Watcher, held: Collection[str], wanted: Collection[str]) -> None:
     """Delete what Lifeboat created and the primary neither has on record nor is still trying to share. It has no record if a reply was lost, or if this standby was restored from a backup."""
     async with _lock(hass):
-        for entry in _created(hass, watcher):
-            if entry.entry_id not in held and entry.unique_id not in wanted:
-                await _try_delete(hass, watcher, entry)
-
-
-async def async_hand_back(hass: HomeAssistant, watcher: Watcher) -> None:
-    """Let go of every device that this standby has set a key on: that locks the primary out. To be called while the primary is there: in an outage, the standby has to keep the device."""
-    # Something else is going on. This is called again soon.
-    if _lock(hass).locked():
-        return
-    async with _lock(hass):
-        for entry in _created(hass, watcher):
-            if _is_connected(entry) and await _has_set_key(hass, entry):
-                _LOGGER.warning("This standby had set an encryption key on %s, which locks the primary out: clearing it", entry.title)
-                await _try_delete(hass, watcher, entry)
-
-
-@callback
-def _created(hass: HomeAssistant, watcher: Watcher) -> list[ConfigEntry]:
-    return [entry for entry_id in watcher.created if (entry := hass.config_entries.async_get_entry(entry_id)) is not None]
-
-
-async def _try_delete(hass: HomeAssistant, watcher: Watcher, entry: ConfigEntry) -> None:
-    try:
-        await _delete(hass, watcher, entry)
-    except EntryFailed as err:
-        _LOGGER.warning("Could not delete %s: %s", entry.title, err)
+        for entry_id in tuple(watcher.created):
+            entry = hass.config_entries.async_get_entry(entry_id)
+            if entry is None or entry_id in held or entry.unique_id in wanted:
+                continue
+            try:
+                await _delete(hass, watcher, entry)
+            except EntryFailed as err:
+                _LOGGER.warning("Could not delete %s: %s", entry.title, err)
 
 
 async def _delete(hass: HomeAssistant, watcher: Watcher, entry: ConfigEntry) -> None:
-    """Delete an entry that Lifeboat created, and leave the device as it was without this standby. Raises EntryFailed if that is not possible now."""
-    if await _has_set_key(hass, entry):
-        await _take_back_key(entry)
+    """Delete an entry that Lifeboat created, which changes nothing on the device. Raises EntryFailed if only this standby has the key of the device."""
+    if await async_has_set_key(hass, entry):
+        raise EntryFailed(REASON_OWN_KEY)
     await _forget_key(hass, entry.domain, entry.unique_id)
     await hass.config_entries.async_remove(entry.entry_id)
     await watcher.async_set_created([entry_id for entry_id in watcher.created if entry_id != entry.entry_id])

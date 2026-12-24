@@ -189,104 +189,109 @@ async def test_the_primarys_key_stays_after_a_cut_off(hass: HomeAssistant, prima
     [entry_id] = created(hass_storage)
 
     # As after a restart: the standby connects, and the primary has not sent anything yet.
-    hass.data.pop("lifeboat_sent", None)
     await hass.config_entries.async_setup(entry_id)
-    await primary(HELLO)
-    await primary("lifeboat/heartbeat")
-    await settle(hass)
     assert hass.config_entries.async_get_entry(entry_id).runtime_data.available
     assert (await primary("lifeboat/release_entry", entry_id=entry_id))["result"] == {}
     assert hass.config_entries.async_entries("esphome") == []
     assert (esphome.keys_set, desk.psk) == ([], NOISE_PSK)
 
 
-async def flash_anew(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, *, takes_key: bool) -> tuple[FakeESPHome, str]:
-    """A shared device has no key any more, and somebody confirms that on the standby. Returns the device and the standby's entry."""
-    desk = esphome.add()
-    entry_id = (await primary(DESK))["result"]["entry_id"]
+async def flash_anew(hass: HomeAssistant, esphome: ESPHomeNetwork, entry_id: str, *, takes_key: bool) -> FakeESPHome:
+    """A shared device has no key any more, and somebody confirms that on the standby."""
+    [desk] = esphome.devices
     desk.psk, desk.takes_key = None, takes_key
+    await answer(hass, entry_id, "reauth_encryption_removed_confirm")
+    return desk
+
+
+async def answer(hass: HomeAssistant, entry_id: str, step_id: str, **data: Any) -> None:
+    """The entry cannot connect with the key it has, and somebody answers what Home Assistant then asks."""
     await hass.config_entries.async_reload(entry_id)
     await hass.async_block_till_done()
-    assert esphome.keys_set == []
     [question] = hass.config_entries.flow.async_progress()
-    assert question["step_id"] == "reauth_encryption_removed_confirm"
-    await hass.config_entries.flow.async_configure(question["flow_id"], {})
+    assert question["step_id"] == step_id
+    await hass.config_entries.flow.async_configure(question["flow_id"], data)
     await hass.async_block_till_done()
-    return desk, entry_id
 
 
 async def lock_out(hass: HomeAssistant, primary, esphome: ESPHomeNetwork) -> tuple[FakeESPHome, str]:
-    """The standby's Home Assistant sets a key on such a device if it takes one."""
-    desk, entry_id = await flash_anew(hass, primary, esphome, takes_key=True)
+    """The standby's Home Assistant sets a key on such a device if it takes one, and the primary cannot connect any more. Returns the device and the standby's entry."""
+    esphome.add()
+    entry_id = (await primary(DESK))["result"]["entry_id"]
+    desk = await flash_anew(hass, esphome, entry_id, takes_key=True)
     assert desk.psk not in (None, NOISE_PSK)
     assert await stored_key(hass) == desk.psk
     return desk, entry_id
 
 
-async def test_a_key_the_standby_has_set_is_taken_back(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hass_storage: dict[str, Any]) -> None:
-    """The primary cannot connect to the device any more, so this cannot wait until the label is taken off. The next heartbeat says that the primary is there."""
-    desk, _ = await lock_out(hass, primary, esphome)
+OWN_KEY = "The standby has set its own encryption key on the device, which the main server does not know. While the device is on, delete it on the standby under Settings > Devices & services, which clears that key. Then reload it on the main server, and confirm there that encryption was removed"
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_a_key_the_standby_has_set_is_left_to_the_user(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hass_storage: dict[str, Any], on: bool) -> None:
+    """Only the standby has that key, and Lifeboat clears none by itself."""
+    desk, entry_id = await lock_out(hass, primary, esphome)
+    key = desk.psk
+    await show(hass, primary, "esphome", entry_id, "switch.desk_relay")
+    if not on:
+        esphome.devices.clear()
+        await hass.config_entries.async_reload(entry_id)
     await primary(HELLO)
     await primary("lifeboat/heartbeat")
+    assert await refused(primary, DESK) == OWN_KEY
+    assert await refused(primary, {"type": "lifeboat/release_entry", "entry_id": entry_id}) == OWN_KEY
+    assert (await primary("lifeboat/describe", devices=[]))["success"]
     await settle(hass)
-    assert desk.psk is None
+    test = {"type": "lifeboat/test", "kind": "esphome", "standby_ref": [entry_id]}
+    assert (await primary(test))["result"] == {"ok": False, "evidence": "live", "reason": OWN_KEY}
+    assert (desk.psk, await stored_key(hass), len(esphome.keys_set)) == (key, key, 1)
+    assert created(hass_storage) == [entry_id]
+
+
+async def test_a_deletion_by_hand_clears_the_key_the_standby_has_set(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hass_storage: dict[str, Any]) -> None:
+    """As the reason says. Home Assistant does that, and the device can then be shared again."""
+    desk, entry_id = await lock_out(hass, primary, esphome)
+    await hass.config_entries.async_remove(entry_id)
+    assert esphome.keys_set[1:] == [("11:22:33:44:55:AA", b"")]
+    assert (desk.psk, await stored_key(hass)) == (None, None)
+    desk.psk = NEW_PSK
+    reply = await primary({**DESK, "token": NEW_PSK})
+    assert created(hass_storage) == [reply["result"]["entry_id"]]
+
+
+@pytest.mark.parametrize("typed", [False, True])
+async def test_the_primarys_new_key_takes_the_place_of_the_standbys(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, typed: bool) -> None:
+    """The device was erased meanwhile, and the primary has set a key. If somebody types that into the standby's dialog, Home Assistant stores it in the place of its own."""
+    desk, entry_id = await lock_out(hass, primary, esphome)
+    desk.psk = NEW_PSK
+    if typed:
+        await answer(hass, entry_id, "reauth_confirm", noise_psk=NEW_PSK)
+        assert await stored_key(hass) == NEW_PSK
+        await primary(HELLO)
+        await primary("lifeboat/heartbeat")
+        await settle(hass)
+        # It has to be the same whether or not the standby reaches the address that the primary has.
+        assert 'step "user": resolve_error' in await refused(primary, {**DESK, "host": "nowhere.test", "token": NEW_PSK})
+    assert (await primary({**DESK, "token": NEW_PSK}))["result"]["entry_id"] == entry_id
+    assert hass.config_entries.async_get_entry(entry_id).runtime_data.available
     assert await stored_key(hass) is None
-    assert hass.config_entries.async_entries("esphome") == []
-    assert created(hass_storage) == []
+    assert (await primary("lifeboat/release_entry", entry_id=entry_id))["result"] == {}
+    assert (desk.psk, len(esphome.keys_set)) == (NEW_PSK, 1)
 
 
-async def test_a_device_that_takes_no_key_has_none_to_take_back(hass: HomeAssistant, primary, esphome: ESPHomeNetwork) -> None:
-    _, entry_id = await flash_anew(hass, primary, esphome, takes_key=False)
-    await primary(HELLO)
-    await primary("lifeboat/heartbeat")
-    await settle(hass)
+@pytest.mark.parametrize("had_own", [False, True])
+async def test_an_entry_without_a_key_is_released(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, had_own: bool) -> None:
+    """The device takes no key any more, so whatever Home Assistant has stored means nothing."""
+    if had_own:
+        desk, entry_id = await lock_out(hass, primary, esphome)
+    else:
+        desk, entry_id = esphome.add(), (await primary(DESK))["result"]["entry_id"]
+    keys_set = list(esphome.keys_set)
+    await flash_anew(hass, esphome, entry_id, takes_key=False)
     assert hass.config_entries.async_get_entry(entry_id).runtime_data.available
     assert (await primary("lifeboat/release_entry", entry_id=entry_id))["result"] == {}
     assert hass.config_entries.async_entries("esphome") == []
-    assert esphome.keys_set == []
-
-
-async def test_a_heartbeat_leaves_all_other_devices_alone(hass: HomeAssistant, primary, esphome: ESPHomeNetwork) -> None:
-    esphome.add()
-    await primary(DESK)
-    esphome.add("other.test", mac=OTHER_MAC, name="other", psk=None, takes_key=True)
-    await set_up_by_user(hass, "esphome", host="other.test", port=6053)
-    [(_, key)] = esphome.keys_set
-    await primary(HELLO)
-    await primary("lifeboat/heartbeat")
-    await settle(hass)
-    assert len(hass.config_entries.async_entries("esphome")) == 2
-    # The user has set that up here, and the primary has nothing to do with it.
-    assert await stored_key(hass, OTHER_MAC) == key.decode()
-
-
-async def test_the_only_copy_of_a_key_is_not_lost(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hass_storage: dict[str, Any], caplog: pytest.LogCaptureFixture) -> None:
-    desk, entry_id = await lock_out(hass, primary, esphome)
-    key = desk.psk
-    # The primary cannot be right, whatever it says.
-    assert "invalid_psk" in await refused(primary, DESK)
-    assert await stored_key(hass) == key
-
-    esphome.devices.clear()
-    await hass.config_entries.async_reload(entry_id)
-    await primary(HELLO)
-    await primary("lifeboat/heartbeat")
-    await settle(hass)
-    # Every heartbeat comes by here, so there is nothing to say while the device is away.
-    assert "clearing it" not in caplog.text
-    release = {"type": "lifeboat/release_entry", "entry_id": entry_id}
-    assert (await refused(primary, release)).startswith("The standby has set an encryption key on the device and cannot take it back")
-    assert await stored_key(hass) == key
-    assert created(hass_storage) == [entry_id]
-
-    esphome.devices.append(desk)
-    await hass.config_entries.async_set_disabled_by(entry_id, ConfigEntryDisabler.USER)
-    assert (await refused(primary, release)).startswith("The standby has set an encryption key on the device and cannot take it back")
-    await hass.config_entries.async_set_disabled_by(entry_id, None)
-    assert (await primary(release))["result"] == {}
-    assert desk.psk is None
-    assert await stored_key(hass) is None
-    assert hass.config_entries.async_entries("esphome") == []
+    assert (desk.psk, esphome.keys_set) == (None, keys_set)
 
 
 @pytest.mark.parametrize("by_user", [False, True])
@@ -475,6 +480,31 @@ async def test_another_device_does_not_stay_after_a_cut_off(hass: HomeAssistant,
     assert STORE not in hass_storage or created(hass_storage) == []
 
 
+@pytest.mark.parametrize("command", [SHELF, DESK], ids=["WLED", "ESPHome"])
+async def test_an_entry_that_is_not_announced_is_judged_too(hass: HomeAssistant, primary, wled: WLEDNetwork, esphome: ESPHomeNetwork, hass_storage: dict[str, Any], command: dict[str, Any]) -> None:
+    """A later Home Assistant may tell about new entries in another way. This one then has connected already."""
+    with patch("custom_components.lifeboat.entries.async_dispatcher_connect", return_value=lambda: None):
+        wled.devices["shelf.test"] = "010203040506"
+        esphome.add(mac=OTHER_MAC, name="other")
+        assert await refused(primary, command) == f"The standby found another device at {command['host']}"
+        assert hass.config_entries.async_entries(command["kind"]) == []
+
+        wled.devices["shelf.test"] = "aabbccddeeff"
+        esphome.devices.clear()
+        esphome.add()
+        entry_id = (await primary(command))["result"]["entry_id"]
+        assert created(hass_storage) == [entry_id]
+
+
+async def test_a_key_set_by_an_entry_that_is_not_announced_is_not_lost(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hass_storage: dict[str, Any]) -> None:
+    desk = esphome.add(psk=None, takes_key=True)
+    with patch("custom_components.lifeboat.entries.async_dispatcher_connect", return_value=lambda: None):
+        assert await refused(primary, DESK) == OWN_KEY
+    [entry] = hass.config_entries.async_entries("esphome")
+    assert created(hass_storage) == [entry.entry_id]
+    assert await stored_key(hass) == desk.psk is not None
+
+
 async def test_an_unknown_kind_needs_an_update(primary) -> None:
     assert await refused(primary, {**SHELF, "kind": "shelly"}) == REASON_UPDATE
 
@@ -629,20 +659,12 @@ async def test_an_entry_the_primary_does_not_know_is_deleted(hass: HomeAssistant
     # Still to be shared, and only the reply was lost.
     assert await left(wanted=["aabbccddeeff"], **held) == everything
     # Whatever cannot be read could be about any of them.
-    for unreadable in ("shelf", {"kind": "wled"}, {"kind": "wled", "standby_ref": None}):
+    for unreadable in ("shelf", {"kind": "wled"}, *({"kind": "wled", "standby_ref": refs} for refs in (None, shelf, [1]))):
         assert await left(devices=[unreadable]) == everything
+        assert await left(held=[unreadable]) == everything
+    assert await left(wanted=[None]) == everything
     assert await left(**held) == {users.entry_id, desk}
     assert await left() == {users.entry_id}
-
-
-async def test_a_description_does_not_lose_a_key(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hass_storage: dict[str, Any]) -> None:
-    desk, entry_id = await lock_out(hass, primary, esphome)
-    esphome.devices.clear()
-    await hass.config_entries.async_reload(entry_id)
-    await primary("lifeboat/describe", devices=[])
-    await settle(hass)
-    assert await stored_key(hass) == desk.psk
-    assert created(hass_storage) == [entry_id]
 
 
 # Whether it would work in an outage.

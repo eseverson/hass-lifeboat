@@ -223,6 +223,29 @@ async def test_a_device_that_loses_its_key_is_released(house: Household, shared:
     assert (device["covered"], device["reason"]) == (False, REASON_NO_KEY)
 
 
+async def test_this_server_connects_again_once_the_standbys_key_is_cleared(house: Household, shared: Shared) -> None:
+    """The standby's reason tells the user to do this, so it has to be all there is to do. Home Assistant gives up on a device whose key is wrong, hence the reload."""
+
+    async def question() -> dict[str, Any]:
+        await house.hass.config_entries.async_reload(entry.entry_id)
+        await house.hass.async_block_till_done()
+        [flow] = house.hass.config_entries.flow.async_progress_by_handler("esphome")
+        return flow
+
+    await shared.add_desk()
+    [desk], entry = shared.esphome.devices, shared.entry("esphome")
+    desk.psk = NEW_PSK
+    assert (await question())["step_id"] == "reauth_confirm"
+    desk.psk, desk.takes_key = None, True
+    flow = await question()
+    assert flow["step_id"] == "reauth_encryption_removed_confirm"
+    await house.hass.config_entries.flow.async_configure(flow["flow_id"], {})
+    await house.hass.async_block_till_done()
+    assert entry.runtime_data.available
+    await house.start()
+    assert told(house) == {"esphome": {**DESK, "token": desk.psk}}
+
+
 @pytest.mark.parametrize("cannot_tell", [False, True])
 async def test_only_the_device_itself_can_cause_such_a_release(house: Household, shared: Shared, cannot_tell: bool) -> None:
     """Home Assistant also remembers what a device said before a restart, and a later version may keep it elsewhere."""
