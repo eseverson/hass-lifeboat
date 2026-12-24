@@ -59,6 +59,8 @@ logger:
 
 api:
   port: {port}
+  # A device nobody has connected to for 15 minutes restarts, which on the host platform ends the program, and a full run gets there later than that.
+  reboot_timeout: 0s
 {encryption}
 switch:
   - platform: template
