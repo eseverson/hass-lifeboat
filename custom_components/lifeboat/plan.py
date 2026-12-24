@@ -1,7 +1,7 @@
 """Which labeled devices exist, how each can be shared with the standby, and what has to change. Decides only; changes nothing."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum, auto
 from typing import Any, Final
 
@@ -46,6 +46,8 @@ class Adopted:
     identity: dict[str, Any] | None = None
     # Set before the standby is told to release the device: from then on it may no longer hold it.
     releasing: bool = False
+    # What a later version has stored about it. It would miss that after a rollback to this one and back.
+    unknown: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,8 @@ REASON_HELPER: Final = "Helper: label the underlying device instead"
 REASON_NO_ENTITIES: Final = "No entity that can be controlled"
 REASON_DISABLED: Final = "Disabled on this server"
 REASON_PART_MISSING: Final = "A part of it that had the label is missing. If that will not come back, give the device itself the label for a minute"
+
+REASON_UNREADABLE: Final = "Its record is from a version of Lifeboat that this one cannot read: update Lifeboat on this server"
 
 # Why the standby keeps a device that is no target any more.
 KEPT_NOT_RUNNING: Final = "Still shared with the standby: its integration is not running on this server"

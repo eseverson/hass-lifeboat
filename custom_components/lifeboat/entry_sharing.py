@@ -69,7 +69,7 @@ class EntrySharing(ABC):
         recorded = {"entry_id": held.standby_ref[0]} if held is not None else {}
         reply = await self._call_entry("lifeboat/adopt_entry", ENTRY_TIMEOUT, **shared.as_fields(), **recorded)
         # Another one than before if the standby was replaced or has lost it.
-        await self._async_record(device_id, Adopted(Kind(shared.kind), [reply["entry_id"]]))
+        await self._async_record(device_id, replace(held or Adopted(Kind(shared.kind), []), standby_ref=[reply["entry_id"]]))
 
     async def _release_entry(self, device_id: str) -> None:
         held = self.adopted[device_id]

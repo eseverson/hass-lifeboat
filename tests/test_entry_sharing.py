@@ -114,6 +114,15 @@ async def test_devices_are_shared_and_recorded(house: Household, shared: Shared,
     assert [entity["entity_id"] for entity in group["entities"] if entity["show"]] == ["button.shelf_next_playlist_entry", "light.shelf"]
 
 
+async def test_what_a_later_version_has_stored_in_a_record_is_kept(house: Household, shared: Shared, hass_storage: dict[str, Any]) -> None:
+    shelf = await shared.add_shelf()
+    record = {"kind": "wled", "standby_ref": ["entry-0"], "added_later": [1]}
+    hass_storage["lifeboat.primary"] = {"version": 1, "minor_version": 1, "key": "lifeboat.primary", "data": {"matter_fabric": None, "adopted": {shelf: record}, "replaced": {}, "last_slot": []}}
+    await house.start()
+    stored = hass_storage["lifeboat.primary"]["data"]["adopted"][shelf]
+    assert (stored["standby_ref"], stored["added_later"]) == (["entry-1"], [1])
+
+
 async def test_a_shared_device_is_covered(house: Household, shared: Shared) -> None:
     await shared.add_shelf()
     await house.start()

@@ -2057,3 +2057,133 @@ async def test_an_error_in_a_listener_keeps_nothing_from_being_shared(house: Hou
     heard.clear()
     await house.keeper.reconcile()
     assert heard == []
+
+
+# Records of another version, as after a rollback.
+
+UNREADABLE = "Its record is from a version of Lifeboat that this one cannot read: update Lifeboat on this server"
+
+
+def store(hass_storage: dict[str, Any], adopted: dict[str, Any], **data: Any) -> None:
+    hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": {"matter_fabric": "0000000000000ABC", "adopted": adopted, "replaced": {}, "last_slot": [], **data}}
+
+
+def stored_lock(house: Household, lock: str, **changes: Any) -> dict[str, Any]:
+    """The record of a lock that is paired with the standby, and the pairing itself."""
+    house.labels(lock)[2] = "Lifeboat"
+    house.nodes[7] = (house.node(lock).device, 2)
+    return {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": False, **changes}
+
+
+def current_label(house: Household) -> dict[str, str]:
+    return {"configured": "critical", "label_id": "critical", "created_at": lr.async_get(house.hass).async_get_label("critical").created_at.isoformat()}
+
+
+async def test_what_a_later_version_has_stored_in_a_record_is_kept(house: Household, mqtt: MockConfigEntry, hass_storage: dict[str, Any]) -> None:
+    lock, plug = house.add(), mqtt_plug(house)
+    house.client.removes = False
+    old = house.add("light", labeled=False)
+    later = {"added_later": {"a": [1]}}
+    before = {lock: stored_lock(house, lock, **later), plug: {"kind": "mqtt", "standby_ref": ["plug"], **later}}
+    store(hass_storage, before, replaced={old: {**before[lock], "fabric_index": 1, "fabric_label": "Google", **later}})
+    await house.start()
+    house.hello(matter_label="Standby")
+    house.labels(lock)[2] = "Standby"
+    await house.keeper.reconcile()
+    data = hass_storage[STORE]["data"]
+    assert data["adopted"][lock] == {**before[lock], "fabric_label": "Standby"}
+    assert (data["adopted"][plug]["standby_ref"], data["adopted"][plug]["added_later"]) == (["plug", "power"], later["added_later"])
+    assert data["replaced"][old]["added_later"] == later["added_later"]
+    assert house.sent("adopt_matter") == []
+
+    # It is as good as any other.
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == [{"node_id": 7, **house.identity(lock)}]
+    assert lock not in hass_storage[STORE]["data"]["adopted"]
+
+
+@pytest.mark.parametrize("changes", [{"kind": "zwave"}, {"standby_ref": {"node": 7}}, {"standby_ref": [7]}, {"fabric_index": "2"}, None], ids=["kind", "reference", "node ID", "index", "form"])
+async def test_a_record_that_cannot_be_read_is_left_alone(house: Household, mqtt: MockConfigEntry, hass_storage: dict[str, Any], caplog: pytest.LogCaptureFixture, changes: dict[str, Any] | None) -> None:
+    lock, light, plug = house.add(), house.add("light"), mqtt_plug(house)
+    good = stored_lock(house, lock)
+    record = "as text" if changes is None else {**good, **changes}
+    store(hass_storage, {lock: record}, label=current_label(house))
+    await house.start()
+    # The others are shared all the same.
+    assert set(house.keeper.adopted) == {light, plug}
+    assert hass_storage[STORE]["data"]["adopted"][lock] == record
+    assert [target.reason for target in house.keeper.targets if target.device_id == lock] == [UNREADABLE]
+    assert [entry for entry in caplog.records if entry.levelno == logging.WARNING and "The lock" in entry.getMessage()]
+    # The standby has to know that there is something it cannot be told about, or it would let go of it.
+    assert held(house) == [{} if changes is None else {"kind": record["kind"], "standby_ref": record["standby_ref"]}]
+
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert (len(house.sent("adopt_matter")), house.sent("release_matter")) == (1, [])
+    assert house.labels(lock)[2] == "Lifeboat"
+    assert hass_storage[STORE]["data"]["adopted"][lock] == record
+
+    # A version that can read it takes over from there.
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    hass_storage[STORE]["data"]["adopted"][lock] = good
+    await house.start()
+    assert [message["node_id"] for message in house.sent("release_matter")] == [7]
+    assert set(house.keeper.adopted) == {light, plug}
+
+
+async def test_a_record_that_cannot_be_read_goes_with_its_standby(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = house.add()
+    record = stored_lock(house, lock, fabric_index="2")
+    store(hass_storage, {lock: record})
+    house.hello(matter_fabric="0000000000000DEF")
+    house.nodes.clear()
+    await house.start()
+    # Its node ID belongs to the old standby, and must not be taken for one of the new one later on.
+    assert house.issue("standby_replaced").translation_placeholders == {"devices": "The lock"}
+    assert hass_storage[STORE]["data"]["matter_fabric"] == "0000000000000ABC"
+    assert held(house) == []
+    await house.confirm("standby_replaced")
+    data = hass_storage[STORE]["data"]
+    assert (data["matter_fabric"], data["adopted"], data["replaced"]) == ("0000000000000DEF", {}, {lock: record})
+    # What is left of the old pairing has to go first, and only another version knows what that is.
+    assert house.sent("adopt_matter") == []
+    assert [target.reason for target in house.keeper.targets] == [UNREADABLE]
+
+
+async def test_what_is_decided_about_records_that_cannot_be_read_waits_for_them(house: Household, hass_storage: dict[str, Any]) -> None:
+    # Meanwhile the label was deleted and created again, and a labeled part of the device dropped out.
+    lock = house.add(labeled=False)
+    good = stored_lock(house, lock)
+    label = {**current_label(house), "created_at": "2026-01-01T00:00:00+00:00"}
+    store(hass_storage, {lock: {**good, "kind": "zwave"}}, label=label, carriers={lock: ["part"]})
+    await house.start()
+    # Something else to save.
+    house.add("light")
+    await house.keeper.reconcile()
+    data = hass_storage[STORE]["data"]
+    assert (data["label"], data["carriers"]) == (label, {lock: ["part"]})
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    data["adopted"][lock] = good
+    await house.start()
+    assert house.sent("release_matter") == []
+    assert house.labels(lock)[2] == "Lifeboat"
+
+    # The same label, and the part is still missing.
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    store(hass_storage, {lock: {**good, "kind": "zwave"}}, label=current_label(house), carriers={lock: ["part"]})
+    await house.start()
+    house.hello(matter_label="Standby")
+    await house.keeper.reconcile()
+    assert hass_storage[STORE]["data"]["carriers"][lock] == ["part"]
+
+
+@pytest.mark.parametrize(("label", "asks"), [({"added_later": 1}, False), ({"label_id": None}, True)], ids=["unknown field", "unreadable"])
+async def test_a_label_stored_by_another_version(house: Household, hass_storage: dict[str, Any], caplog: pytest.LogCaptureFixture, label: dict[str, Any], asks: bool) -> None:
+    lock = house.add(labeled=False)
+    store(hass_storage, {lock: stored_lock(house, lock)}, label={**current_label(house), **label})
+    await house.start()
+    # Without knowing which label it was, nobody can say that this one was taken off.
+    assert (house.issue("label_changed") is not None) is asks
+    assert bool(house.sent("release_matter")) is not asks
+    assert ("label" in " ".join(entry.getMessage() for entry in caplog.records if entry.levelno == logging.WARNING)) is asks

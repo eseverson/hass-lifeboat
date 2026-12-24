@@ -51,6 +51,8 @@ class MatterSharing(ABC):
     problems: dict[str, str]
     _fabric: str | None
     _replaced: dict[str, Adopted]
+    _unreadable: dict[str, Any]
+    _unreadable_replaced: dict[str, Any]
     _last_slot: set[str]
     _lock: Lock
     _failures: dict[str, int]
@@ -86,11 +88,13 @@ class MatterSharing(ABC):
         adopt = [target.device_id for target in changes.adopt if target.kind is Kind.MATTER]
         # Paired, but the pairing could not be told apart yet.
         adopt += [device_id for device_id in held if self.adopted[device_id].fabric_index is None and device_id not in release]
-        if not held:
+        # The node ID in a record that cannot be read is another device's on another standby all the same.
+        bound = [*held, *self._unreadable_matter()]
+        if not bound:
             self._clear_issue(REPLACED_ISSUE)
             if not adopt and not self._replaced:
                 return
-        if (problem := await self._matter_problem(held)) is not None:
+        if (problem := await self._matter_problem(bound)) is not None:
             # A device waiting to be paired again keeps the reason for that.
             self.problems.update({device_id: problem for device_id in (*release, *adopt) if device_id not in self._waiting})
             return
@@ -116,6 +120,9 @@ class MatterSharing(ABC):
                 continue
             if await self._failed(device_id, self._adopt_matter):
                 self._retry_later(device_id)
+
+    def _unreadable_matter(self) -> list[str]:
+        return [device_id for device_id, record in self._unreadable.items() if isinstance(record, dict) and record.get("kind") == Kind.MATTER]
 
     async def _matter_problem(self, held: list[str]) -> str | None:
         """Why nothing at all can be paired or released right now, if so."""
@@ -330,6 +337,7 @@ class MatterSharing(ABC):
                 return False
             self._replaced |= {device_id: held for device_id, held in self.adopted.items() if held.kind is Kind.MATTER}
             self.adopted = {device_id: held for device_id, held in self.adopted.items() if held.kind is not Kind.MATTER}
+            self._unreadable_replaced |= {device_id: self._unreadable.pop(device_id) for device_id in self._unreadable_matter()}
             self._fabric = self.link.info.matter_fabric
             await self._async_save()
         self.async_request()

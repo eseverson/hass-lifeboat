@@ -11,6 +11,7 @@ from time import time as wall_time
 from typing import Any
 from urllib.parse import urlsplit
 
+import probatio as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -41,6 +42,20 @@ class Primary:
     host: str
     port: int
     router_host: str | None = None
+
+
+_PRIMARY = vol.Schema({vol.Required("name"): str, vol.Required("host"): str, vol.Required("port"): int, vol.Optional("router_host"): vol.Any(str, None)}, extra=vol.REMOVE_EXTRA)
+
+
+def _load_primary(stored: Any) -> Primary | None:
+    """The stored primary. Without it, the next heartbeat is refused, and the primary says hello again."""
+    if stored is None:
+        return None
+    try:
+        return Primary(**_PRIMARY(stored))
+    except vol.Invalid as err:
+        _LOGGER.warning("The record of the main server cannot be read, so there is no outage alert until it is in contact again: %s", err)
+        return None
 
 
 def standby_store(hass: HomeAssistant) -> Store[dict[str, Any]]:
@@ -177,7 +192,7 @@ class Watcher:
         pending = None
         if data := await self._store.async_load():
             self._saved = data
-            self.primary = Primary(**data["primary"]) if data["primary"] else None
+            self.primary = _load_primary(data["primary"])
             self.since = data["since"]
             self.shown = data.get("shown", [])
             self.created = data.get("created", [])

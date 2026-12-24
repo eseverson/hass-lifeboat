@@ -515,6 +515,38 @@ async def test_a_stored_status_that_does_not_exist_any_more_keeps_the_watch_goin
     assert titles(phone) == ["noir is down"]
 
 
+@pytest.mark.parametrize("changes", [{"added_later": 1}, {"router_host": ...}], ids=["unknown field", "missing optional field"])
+async def test_a_primary_stored_by_another_version_is_still_watched(hass: HomeAssistant, world: World, phone, hass_storage: dict[str, Any], changes: dict[str, Any]) -> None:
+    await start_with_primary(hass, hass_storage, {"name": "noir", "host": "primary.test", "port": 8123, "router_host": None, **changes})
+    await go_down(hass, world, 600)
+    assert titles(phone) == ["noir is down"]
+
+
+@pytest.mark.parametrize("primary", [{"name": "noir", "host": "primary.test"}, {"name": "noir", "host": ["primary.test"], "port": 8123}, "noir"], ids=["missing field", "another type", "another form"])
+async def test_a_stored_primary_that_cannot_be_read_is_asked_to_say_hello_again(hass: HomeAssistant, world: World, phone, hass_storage: dict[str, Any], hass_ws_client, caplog: pytest.LogCaptureFixture, primary: Any) -> None:
+    entry = await start_with_primary(hass, hass_storage, primary)
+    assert entry.runtime_data.primary is None
+    assert [record for record in caplog.records if record.levelno == logging.WARNING and "main server" in record.getMessage()]
+    client = await hass_ws_client(hass)
+    for message, code in (({"type": "lifeboat/heartbeat"}, "not_paired"), (HELLO, None), ({"type": "lifeboat/heartbeat"}, None)):
+        await client.send_json_auto_id(message)
+        assert ((await client.receive_json()).get("error") or {}).get("code") == code
+    await go_down(hass, world)
+    assert titles(phone) == ["noir is down"]
+
+
+async def start_with_primary(hass: HomeAssistant, hass_storage: dict[str, Any], primary: Any) -> MockConfigEntry:
+    """A standby that starts with this stored about the primary, leaving out what is given as an ellipsis."""
+    if isinstance(primary, dict):
+        primary = {key: value for key, value in primary.items() if value is not ...}
+    data = {"status": "up", "down_since": None, "since": 1.0, "primary": primary, "pending": None}
+    hass_storage["lifeboat.standby"] = {"version": 1, "minor_version": 1, "key": "lifeboat.standby", "data": data}
+    entry = MockConfigEntry(domain="lifeboat", data={"role": "standby"}, options={"notify_actions": ["notify.phone"]})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    return entry
+
+
 async def test_listeners_hear_only_of_real_changes(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
     watcher = standby.runtime_data
     listener = Mock()

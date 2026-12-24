@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable, Collection, Coroutine
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -35,6 +35,7 @@ from .plan import (
     KEPT_DISABLED,
     KEPT_LABEL_CHANGED,
     KEPT_NO_LABEL,
+    REASON_UNREADABLE,
     Adopted,
     Changes,
     Kind,
@@ -68,8 +69,37 @@ def keeper_store(hass: HomeAssistant) -> Store[dict[str, Any]]:
     return Store(hass, 1, f"{DOMAIN}.primary")
 
 
-def _load(records: dict[str, dict[str, Any]]) -> dict[str, Adopted]:
-    return {device_id: Adopted(**{**record, "kind": Kind(record["kind"])}) for device_id, record in records.items()}
+_RECORD: Final = vol.Schema(
+    {
+        vol.Required("kind"): vol.Coerce(Kind),
+        vol.Required("standby_ref"): [str],
+        vol.Optional("fabric_index"): vol.Any(int, None),
+        vol.Optional("fabric_label"): vol.Any(str, None),
+        vol.Optional("identity"): vol.Any(dict, None),
+        vol.Optional("releasing"): bool,
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+_LABEL: Final = vol.Schema({vol.Required("configured"): str, vol.Required("label_id"): str, vol.Required("created_at"): str}, extra=vol.REMOVE_EXTRA)
+
+
+def _load(record: Any) -> Adopted:
+    """A stored record. Raises vol.Invalid if this version cannot read it."""
+    names = {field.name for field in fields(Adopted)} - {"unknown"}
+    known, unknown = {}, {}
+    for key, value in _RECORD(record).items():
+        (known if key in names else unknown)[key] = value
+    return Adopted(**known, unknown=unknown)
+
+
+def _dump(held: Adopted) -> dict[str, Any]:
+    known = asdict(held)
+    return {**known.pop("unknown"), **known}
+
+
+def _mention(record: Any) -> dict[str, Any]:
+    """A record that cannot be read, as lifeboat/describe takes what is held. The standby lets go of nothing while it does not understand one."""
+    return {key: record[key] for key in ("kind", "standby_ref") if key in record} if isinstance(record, dict) else {}
 
 
 def _pick(described: dict[str, list[dict[str, Any]]], entity_ids: Collection[str]) -> dict[str, list[str]]:
@@ -102,6 +132,9 @@ class Keeper(MatterSharing, EntrySharing):
         self._fabric: str | None = None
         # The pairings of a replaced standby that are still on their devices.
         self._replaced: dict[str, Adopted] = {}
+        # The records of both that this version cannot read, as they were stored. These devices are left alone.
+        self._unreadable: dict[str, Any] = {}
+        self._unreadable_replaced: dict[str, Any] = {}
         # The label whose absence releases a device.
         self._label: Label | None = None
         # What had that label, as registry IDs by device ID. It tells a part that is missing from one whose label was taken off.
@@ -133,16 +166,36 @@ class Keeper(MatterSharing, EntrySharing):
         if data := await self._store.async_load():
             self._saved = data
             self._fabric = data["matter_fabric"]
-            self.adopted = _load(data["adopted"])
-            self._replaced = _load(data["replaced"])
+            self.adopted, self._unreadable = self._read(data["adopted"])
+            self._replaced, self._unreadable_replaced = self._read(data["replaced"])
             self._last_slot = set(data["last_slot"])
-            self._label = Label(**data["label"]) if data.get("label") else None
+            self._label = self._read_label(data.get("label"))
             self._carriers = data.get("carriers", {})
         self.entry.async_on_unload(self.link.on_connected(self._async_describe_anew))
         for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
             self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_describe_anew, timedelta(seconds=RUN_INTERVAL)))
         self.entry.async_on_unload(async_at_started(self.hass, self.async_request))
+
+    def _read(self, stored: dict[str, Any]) -> tuple[dict[str, Adopted], dict[str, Any]]:
+        """The records by device ID, and apart from them those that cannot be read."""
+        records, unreadable = {}, {}
+        for device_id, record in stored.items():
+            try:
+                records[device_id] = _load(record)
+            except vol.Invalid as err:
+                unreadable[device_id] = record
+                _LOGGER.warning("The record of what the standby holds of %s cannot be read, probably because a later version of Lifeboat wrote it. It is kept, and the device is neither paired nor released until Lifeboat is updated: %s", self._name(device_id), err)
+        return records, unreadable
+
+    def _read_label(self, stored: Any) -> Label | None:
+        if stored is None:
+            return None
+        try:
+            return Label(**_LABEL(stored))
+        except vol.Invalid as err:
+            _LOGGER.warning("The record of the label cannot be read, so devices without the configured one are only released after a confirmation: %s", err)
+            return None
 
     async def stop(self) -> None:
         """End everything. A pairing in flight goes on at the standby, and is found there the next time."""
@@ -265,7 +318,7 @@ class Keeper(MatterSharing, EntrySharing):
             await self._share_entries([], begun)
             return
         self._clear_issue(LABEL_ISSUE)
-        targets = find_targets(self.hass, label.label_id)
+        targets = self._find_targets(label)
         self._forget_others({target.device_id for target in targets if target.kind is not Kind.UNSUPPORTED})
         changes = self._check_releases(label, targets)
         self._leaving = changes.release
@@ -278,6 +331,12 @@ class Keeper(MatterSharing, EntrySharing):
         await self._share_mqtt(targets, changes.release)
         await self._share_entries(targets, changes.release)
         await self._describe(targets)
+
+    @callback
+    def _find_targets(self, label: Label) -> list[Target]:
+        """The labeled devices. The standby may have those whose record cannot be read, so they are not to be shared again."""
+        unreadable = self._unreadable.keys() | self._unreadable_replaced.keys()
+        return [replace(target, kind=Kind.UNSUPPORTED, reason=REASON_UNREADABLE) if target.device_id in unreadable else target for target in find_targets(self.hass, label.label_id)]
 
     @callback
     def _check_releases(self, label: Label, targets: list[Target]) -> Changes:
@@ -296,7 +355,8 @@ class Keeper(MatterSharing, EntrySharing):
         if any(not entries.async_loaded_entries(kind) and entries.async_entries(kind, include_disabled=False) for kind in {self.adopted[device_id].kind for device_id in unlabeled}):
             # The integration will be back, and nothing says when.
             self._follow_up()
-        if label.is_same(self._label) or not unlabeled:
+        # What cannot be read may lack the label too.
+        if label.is_same(self._label) or not (unlabeled or self._unreadable):
             self._label = label
             self._clear_issue(LABEL_CHANGED_ISSUE)
         elif release:
@@ -327,7 +387,7 @@ class Keeper(MatterSharing, EntrySharing):
         if not label.is_same(self._label):
             return
         noted: dict[str, list[str]] = {}
-        for device_id in sorted({*self.adopted, *(target.device_id for target in targets)}):
+        for device_id in sorted({*self.adopted, *self._unreadable, *(target.device_id for target in targets)}):
             carriers = find_carriers(self.hass, label.label_id, device_id)
             # A label on the device itself stands for all of its parts, missing ones included.
             if device_id not in carriers:
@@ -360,7 +420,8 @@ class Keeper(MatterSharing, EntrySharing):
             if target.kind is not Kind.MQTT or (device_id in self.adopted and self.adopted[device_id].kind is not Kind.MQTT):
                 continue
             entries = [entry] if (entry := entities.async_get(device_id)) else paired_entities(self.hass, device_id)
-            self.adopted[device_id] = Adopted(Kind.MQTT, sorted(entry.unique_id for entry in entries if entry.platform == Kind.MQTT))
+            held = self.adopted.get(device_id) or Adopted(Kind.MQTT, [])
+            self.adopted[device_id] = replace(held, standby_ref=sorted(entry.unique_id for entry in entries if entry.platform == Kind.MQTT))
         await self._async_save()
 
     # Names and areas.
@@ -369,16 +430,17 @@ class Keeper(MatterSharing, EntrySharing):
         """Tell the standby the names and areas of what it holds, if they are news to it or some of it was missing."""
         if not self.link.connected:
             return
-        records = self.adopted
+        records, unreadable = self.adopted, [_mention(record) for record in self._unreadable.values()]
         if self.matter_mismatch:
             # The node IDs can belong to other devices there.
             records = {device_id: held for device_id, held in records.items() if held.kind is not Kind.MATTER}
+            unreadable = [item for item in unreadable if item.get("kind") != Kind.MATTER]
         described = async_describe(self.hass, targets, records)
         # What nobody wants to be taken back stays on the standby's page as it is, whatever keeps it from being a target.
         others = [held for device_id, held in records.items() if device_id not in described and device_id not in self._leaving]
         message = {
             "devices": [item for group in described.values() for item in group],
-            "held": [{"kind": held.kind.value, "standby_ref": held.standby_ref} for held in others],
+            "held": [*({"kind": held.kind.value, "standby_ref": held.standby_ref} for held in others), *unreadable],
             "wanted": self._wanted(targets),
         }
         if message != self._described:
@@ -421,7 +483,7 @@ class Keeper(MatterSharing, EntrySharing):
         async with self._lock:
             try:
                 if (label := choose_label(self.hass, self.entry.data[CONF_LABEL], self._label)) is not None:
-                    await self._describe(find_targets(self.hass, label.label_id), again=True)
+                    await self._describe(self._find_targets(label), again=True)
             except Exception:
                 _LOGGER.exception("Could not describe the devices to the standby")
             self._notify(True)
@@ -452,8 +514,8 @@ class Keeper(MatterSharing, EntrySharing):
     def _records(self) -> dict[str, Any]:
         return {
             "matter_fabric": self._fabric,
-            "adopted": {device_id: asdict(held) for device_id, held in self.adopted.items()},
-            "replaced": {device_id: asdict(held) for device_id, held in self._replaced.items()},
+            "adopted": {**self._unreadable, **{device_id: _dump(held) for device_id, held in self.adopted.items()}},
+            "replaced": {**self._unreadable_replaced, **{device_id: _dump(held) for device_id, held in self._replaced.items()}},
             "last_slot": sorted(self._last_slot),
             "label": self._label and asdict(self._label),
             "carriers": self._carriers,
