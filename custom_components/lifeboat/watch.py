@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
@@ -108,6 +108,8 @@ class Watcher:
         self._heard: float | None = None
         self._store = standby_store(hass)
         self._saved: dict[str, Any] | None = None
+        # What the last look at the network found. None until this primary has been looked for.
+        self._probe: Probe | None = None
         # The alert still being sent: its payload and the actions that have not accepted it.
         self._pending: dict[str, Any] | None = None
         self._deliveries: set[asyncio.Task[None]] = set()
@@ -126,6 +128,25 @@ class Watcher:
         if self.status in (Status.DOWN, Status.LINK_BROKEN):
             return self.status
         return Status.UP if self._heard is not None and monotonic() - self._heard < DOWN_AFTER else Status.UNKNOWN
+
+    @property
+    def alert_problems(self) -> list[str] | None:
+        """Why an outage of the primary would not be announced, or would be announced without one, for the user of the primary. Only true while heartbeats arrive: they prove that the network is fine. None if that cannot be told yet."""
+        # While this server starts, an action that will be there may still be missing.
+        if self._probe is None or self.hass.state is not CoreState.running:
+            return None
+        actions = self.entry.options.get(CONF_NOTIFY_ACTIONS, [])
+        problems = [] if actions else ["No notify action is chosen on the standby: choose one there in the Lifeboat options"]
+        problems += [f"The action {action} does not exist on the standby: choose another one there in the Lifeboat options" for action in actions if not self.hass.services.has_service(*action.split(".", 1))]
+        if not self._probe.router_ok:
+            problems.append(
+                f"The router address {self.primary.router_host} does not answer the standby on port {ROUTER_PORT}, and without that answer the standby takes no silence for an outage: correct it, or leave it empty, by reconfiguring Lifeboat on the main server"
+            )
+        if not self._probe.primary_port_open:
+            problems.append(
+                f"The main server does not answer the standby at {self.primary.host} on port {self.primary.port}, so any longer silence would pass for an outage: correct its address by reconfiguring Lifeboat there"
+            )
+        return problems
 
     async def async_start(self) -> None:
         """Resume from storage and start the evaluation loop."""
@@ -152,6 +173,8 @@ class Watcher:
         return lambda: self._listeners.discard(listener)
 
     async def async_hello(self, primary: Primary) -> None:
+        if primary != self.primary:
+            self._probe = None
         self.primary = primary
         self._notify()
         await self._async_save()
@@ -182,7 +205,8 @@ class Watcher:
         # The entry may have been unloaded, or the primary moved, while we were probing.
         if self._stopped or primary != self.primary:
             return
-        await self._async_apply(self._detector.evaluate(monotonic(), Probe(port_open, router_ok)))
+        self._probe = Probe(port_open, router_ok)
+        await self._async_apply(self._detector.evaluate(monotonic(), self._probe))
 
     async def _async_router_ok(self, primary: Primary) -> bool:
         return not primary.router_host or await tcp_open(primary.router_host, ROUTER_PORT)

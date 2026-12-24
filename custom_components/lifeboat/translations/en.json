@@ -116,6 +116,10 @@
       "title": "The standby cannot be reached",
       "description": "Lifeboat has not reached the standby for 10 minutes. Outage alerts and control from the standby may not work. Check that the standby is running and can be reached from here."
     },
+    "alert_not_ready": {
+      "title": "Outage alerts may not work",
+      "description": "The standby has found this wrong with its alerts:\n\n{problems}\n\nUntil that is corrected, you may not be told when this server goes down, or be told so while it is running. This message goes away by itself soon after."
+    },
     "protocol_mismatch": {
       "title": "The standby runs an incompatible version",
       "description": "The two instances run incompatible versions of Lifeboat. Outages are still detected, but nothing else is kept up to date. Update the older one."

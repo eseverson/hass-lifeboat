@@ -8,6 +8,8 @@ from contextlib import suppress
 from dataclasses import dataclass, fields
 from datetime import datetime
 from itertools import count
+from math import inf
+from time import monotonic
 from typing import Any, Self
 
 import aiohttp
@@ -20,6 +22,7 @@ from homeassistant.helpers.event import async_call_later
 from yarl import URL
 
 from .const import (
+    ALERT_REPORTED_AFTER,
     AUTH_RETRY,
     CALL_TIMEOUT,
     CLOSE_TIMEOUT,
@@ -38,6 +41,7 @@ _LOGGER = logging.getLogger(__name__)
 
 UNREACHABLE_ISSUE = "standby_unreachable"
 PROTOCOL_ISSUE = "protocol_mismatch"
+ALERT_ISSUE = "alert_not_ready"
 # What is still sent to a standby that speaks another protocol: outage alerts matter most.
 _ANY_PROTOCOL = ("lifeboat/heartbeat", "lifeboat/goodbye")
 
@@ -183,6 +187,42 @@ async def async_hello(hass: HomeAssistant, connection: Connection, data: Mapping
     return HelloInfo.from_reply(await connection.call("lifeboat/hello", CALL_TIMEOUT, _hello_fields(hass, data)))
 
 
+class AlertCheck:
+    """What the standby finds wrong with its outage alerts. The user is told here, on the server they look at, once it has lasted."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+        # Since when each problem has been in every report, and when the last report came. On the monotonic clock.
+        self._since: dict[str, float] = {}
+        self._reported = -inf
+
+    @callback
+    def async_note(self, reply: Mapping[str, Any]) -> None:
+        """Take in the reply to a heartbeat."""
+        now = monotonic()
+        problems = reply.get("alert_problems")
+        if now - self._reported >= ALERT_REPORTED_AFTER:
+            self._since = {}
+        elif not isinstance(problems, list):
+            # As while it is starting. An older version never says anything.
+            return
+        if isinstance(problems, list):
+            self._reported = now
+            self._since = {problem: self._since.get(problem, now) for problem in problems if isinstance(problem, str)}
+        if lasting := [problem for problem, since in self._since.items() if now - since >= ALERT_REPORTED_AFTER]:
+            ir.async_create_issue(
+                self._hass,
+                DOMAIN,
+                ALERT_ISSUE,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ALERT_ISSUE,
+                translation_placeholders={"problems": "\n".join(f"- {problem}" for problem in lasting)},
+            )
+        else:
+            ir.async_delete_issue(self._hass, DOMAIN, ALERT_ISSUE)
+
+
 class StandbyLink:
     """Keep a connection to the standby and send it heartbeats."""
 
@@ -197,6 +237,7 @@ class StandbyLink:
         self._listeners: list[Callable[[], None]] = []
         self._cancel_unreachable: CALLBACK_TYPE | None = None
         self._delay = RECONNECT_FIRST
+        self._alerts = AlertCheck(hass)
         self._stopped = False
 
     async def start(self) -> None:
@@ -237,7 +278,7 @@ class StandbyLink:
         if self._cancel_unreachable is not None:
             self._cancel_unreachable()
             self._cancel_unreachable = None
-        for issue_id in (UNREACHABLE_ISSUE, PROTOCOL_ISSUE):
+        for issue_id in (UNREACHABLE_ISSUE, PROTOCOL_ISSUE, ALERT_ISSUE):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     async def call(self, command: str, *, timeout: float = CALL_TIMEOUT, **fields: Any) -> dict[str, Any]:
@@ -283,7 +324,7 @@ class StandbyLink:
             await self._hello(connection)
             while not connection.lost:
                 try:
-                    await connection.call("lifeboat/heartbeat", CALL_TIMEOUT, {})
+                    self._alerts.async_note(await connection.call("lifeboat/heartbeat", CALL_TIMEOUT, {}))
                 except StandbyError as err:
                     if err.code != "not_paired":
                         raise

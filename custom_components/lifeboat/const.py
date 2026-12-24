@@ -82,6 +82,9 @@ LOSS_REPORTED_AFTER: Final = 900
 REASON_NO_MATTER: Final = "Matter is not running on the standby"
 REASON_UPDATE: Final = "Update Lifeboat on the standby"
 
+# How long the standby has to find the same thing wrong with its alerts until the user is told, in seconds. Right after its start, the action of a phone can still be missing.
+ALERT_REPORTED_AFTER: Final = 900
+
 # In seconds.
 EVALUATE_INTERVAL: Final = 15
 NOTIFY_RETRY: Final = 60

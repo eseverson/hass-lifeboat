@@ -7,7 +7,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import CoreState, HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed, async_mock_service
@@ -539,3 +539,72 @@ async def test_listeners_hear_only_of_real_changes(hass: HomeAssistant, standby:
     await paired("lifeboat/heartbeat")
     assert listener.call_count == 4
     assert hass.states.get(SENSOR).state == "on"
+
+
+# What the primary is told about the alerts.
+
+NO_ACTION = "No notify action is chosen on the standby: choose one there in the Lifeboat options"
+NO_ROUTER = "The router address router.test does not answer the standby on port 53, and without that answer the standby takes no silence for an outage: correct it, or leave it empty, by reconfiguring Lifeboat on the main server"
+NO_PRIMARY = "The main server does not answer the standby at primary.test on port 8123, so any longer silence would pass for an outage: correct its address by reconfiguring Lifeboat there"
+
+
+def missing(action: str) -> str:
+    return f"The action {action} does not exist on the standby: choose another one there in the Lifeboat options"
+
+
+async def alert_problems(primary) -> list[str] | None:
+    return (await primary("lifeboat/heartbeat"))["result"].get("alert_problems")
+
+
+async def test_a_heartbeat_is_answered_with_what_is_wrong_with_the_alerts(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
+    await world.advance(hass, 15)
+    assert await alert_problems(paired) == []
+
+    # Heartbeats arrive, so the network is fine and the setting is wrong.
+    world.open_hosts.discard("router.test")
+    await world.advance(hass, 15)
+    assert await alert_problems(paired) == [NO_ROUTER]
+    world.open_hosts = {"router.test"}
+    await world.advance(hass, 15)
+    assert await alert_problems(paired) == [NO_PRIMARY]
+    world.open_hosts.add("primary.test")
+    await world.advance(hass, 15)
+
+    notify_through(hass, standby, "notify.phone", "notify.old_phone", "notify.lost")
+    assert await alert_problems(paired) == [missing("notify.old_phone"), missing("notify.lost")]
+    notify_through(hass, standby)
+    assert await alert_problems(paired) == [NO_ACTION]
+    notify_through(hass, standby, "notify.phone")
+    assert await alert_problems(paired) == []
+
+
+async def test_a_primary_without_a_router_address_has_no_problem_with_that(hass: HomeAssistant, primary, world: World, phone) -> None:
+    await primary({key: value for key, value in HELLO.items() if key != "router_host"})
+    world.open_hosts.discard("router.test")
+    await world.advance(hass, 15)
+    assert await alert_problems(primary) == []
+
+
+async def test_a_standby_that_cannot_tell_yet_says_nothing_about_its_alerts(hass: HomeAssistant, primary, world: World) -> None:
+    await primary(HELLO)
+    # It has not looked yet.
+    assert await alert_problems(primary) is None
+    # Its phone is not loaded yet.
+    hass.set_state(CoreState.starting)
+    await world.advance(hass, 15)
+    assert await alert_problems(primary) is None
+    hass.set_state(CoreState.running)
+    assert await alert_problems(primary) == [missing("notify.phone")]
+
+
+async def test_what_was_found_out_about_an_old_address_does_not_count_for_a_new_one(hass: HomeAssistant, paired, world: World, phone) -> None:
+    world.open_hosts.discard("router.test")
+    await world.advance(hass, 15)
+    assert await alert_problems(paired) == [NO_ROUTER]
+    await paired(HELLO)
+    assert await alert_problems(paired) == [NO_ROUTER]
+    world.open_hosts.add("192.0.2.1")
+    await paired(HELLO, router_host="192.0.2.1")
+    assert await alert_problems(paired) is None
+    await world.advance(hass, 15)
+    assert await alert_problems(paired) == []

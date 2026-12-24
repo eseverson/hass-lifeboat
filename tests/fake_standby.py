@@ -106,9 +106,13 @@ class Pauses:
         self._waiting.append(future)
         await future
 
+    @property
+    def waiting(self) -> bool:
+        return any(not future.done() for future in self._waiting)
+
     async def end(self) -> None:
         """End the current pause once there is one."""
-        await until(lambda: any(not future.done() for future in self._waiting))
+        await until(lambda: self.waiting)
         for future in self._waiting:
             if not future.done():
                 future.set_result(None)

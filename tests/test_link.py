@@ -4,6 +4,7 @@ import asyncio
 import logging
 from datetime import timedelta
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -354,3 +355,123 @@ async def test_refresh_asks_again_who_the_standby_is(link: StandbyLink, server: 
     first, second = [{key: value for key, value in message.items() if key != "id"} for message in server.received if message["type"] == "lifeboat/hello"]
     assert first == second
     assert connected == []
+
+
+# What the standby says about its alerts.
+
+ROUTER = "The router address does not answer"
+PHONE = "The action notify.phone does not exist"
+MINUTES = 60
+
+
+class Heartbeats:
+    """Lets the primary's clock run, and has it send a heartbeat whenever the test wants one."""
+
+    def __init__(self, hass: HomeAssistant, server: FakeStandby, pauses: Pauses) -> None:
+        self.hass = hass
+        self.server = server
+        self.pauses = pauses
+        self.now = 1000.0
+
+    async def after(self, seconds: float, *problems: Any) -> list[str] | None:
+        """Let time pass, then have the standby answer a heartbeat with these problems. Returns those the user is told about."""
+        self.now += seconds
+        return await self.answered({"alert_problems": list(problems)})
+
+    async def answered(self, reply: dict[str, Any]) -> list[str] | None:
+        self.server.replies["lifeboat/heartbeat"] = reply
+        await until(lambda: self.pauses.waiting)
+        paused = len(self.pauses.lengths)
+        await self.pauses.end()
+        # The link pauses again once it has dealt with the reply.
+        await until(lambda: len(self.pauses.lengths) > paused)
+        found = issue(self.hass, "alert_not_ready")
+        return found and [line.removeprefix("- ") for line in found.translation_placeholders["problems"].splitlines()]
+
+
+@pytest.fixture
+def heartbeats(hass: HomeAssistant, server: FakeStandby, pauses: Pauses):
+    heartbeats = Heartbeats(hass, server, pauses)
+    with patch("custom_components.lifeboat.link.monotonic", lambda: heartbeats.now):
+        yield heartbeats
+
+
+async def test_a_problem_with_the_alerts_is_reported_once_it_has_lasted(hass: HomeAssistant, heartbeats: Heartbeats, link: StandbyLink) -> None:
+    assert await heartbeats.after(30, ROUTER) is None
+    for _ in range(14):
+        assert await heartbeats.after(1 * MINUTES, ROUTER) is None
+    assert await heartbeats.after(1 * MINUTES, ROUTER) == [ROUTER]
+    found = issue(hass, "alert_not_ready")
+    assert (found.severity, found.is_fixable) == (ir.IssueSeverity.WARNING, False)
+    # One that has only just come up is not listed yet.
+    assert await heartbeats.after(1 * MINUTES, ROUTER, PHONE) == [ROUTER]
+    for _ in range(14):
+        await heartbeats.after(1 * MINUTES, ROUTER, PHONE)
+    assert await heartbeats.after(1 * MINUTES, ROUTER, PHONE) == [ROUTER, PHONE]
+    assert await heartbeats.after(30, PHONE) == [PHONE]
+    # It goes at once.
+    assert await heartbeats.after(30) is None
+
+
+async def test_a_problem_with_the_alerts_that_comes_and_goes_is_not_reported(heartbeats: Heartbeats, link: StandbyLink) -> None:
+    for _ in range(5):
+        assert await heartbeats.after(10 * MINUTES, ROUTER) is None
+        assert await heartbeats.after(4 * MINUTES, PHONE) is None
+        assert await heartbeats.after(30) is None
+
+
+async def test_an_older_standby_says_nothing_about_its_alerts(heartbeats: Heartbeats, link: StandbyLink) -> None:
+    for _ in range(5):
+        heartbeats.now += 5 * MINUTES
+        assert await heartbeats.answered({}) is None
+
+
+async def test_a_standby_that_cannot_tell_for_a_while_neither_raises_nor_hides_a_problem(heartbeats: Heartbeats, link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+    await heartbeats.after(30, ROUTER)
+    await heartbeats.after(10 * MINUTES, ROUTER)
+    # As while it is starting.
+    heartbeats.now += 6 * MINUTES
+    assert await heartbeats.answered({}) is None
+    assert await heartbeats.after(1 * MINUTES, ROUTER) == [ROUTER]
+    await reconnect(server, pauses)
+    heartbeats.now += 2 * MINUTES
+    assert await heartbeats.answered({}) == [ROUTER]
+    assert await heartbeats.after(30, ROUTER) == [ROUTER]
+    # One that has not said anything for long, as after going back to an older version, is not taken at its last word.
+    heartbeats.now += 15 * MINUTES
+    assert await heartbeats.answered({}) is None
+
+
+async def test_after_a_long_silence_a_problem_with_the_alerts_counts_anew(heartbeats: Heartbeats, link: StandbyLink) -> None:
+    await heartbeats.after(30, PHONE)
+    assert await heartbeats.after(3600, PHONE) is None
+    assert await heartbeats.after(14 * MINUTES, PHONE) is None
+    assert await heartbeats.after(1 * MINUTES, PHONE) == [PHONE]
+
+
+@pytest.mark.parametrize("problems", ["text", {"a": 1}, 7, None])
+async def test_problems_with_the_alerts_in_an_unknown_form_are_ignored(heartbeats: Heartbeats, link: StandbyLink, server: FakeStandby, problems: Any) -> None:
+    for _ in range(4):
+        heartbeats.now += 10 * MINUTES
+        assert await heartbeats.answered({"alert_problems": problems}) is None
+    await heartbeats.after(30, ROUTER, 7, None)
+    await heartbeats.after(14 * MINUTES, ROUTER, 7, None)
+    assert await heartbeats.after(1 * MINUTES, ROUTER, 7, None) == [ROUTER]
+    assert server.connections == 1
+
+
+async def test_unloading_clears_the_issue_about_the_alerts(hass: HomeAssistant, heartbeats: Heartbeats, link: StandbyLink, primary_entry: MockConfigEntry) -> None:
+    await heartbeats.after(30, ROUTER)
+    await heartbeats.after(14 * MINUTES, ROUTER)
+    assert await heartbeats.after(1 * MINUTES, ROUTER) == [ROUTER]
+    assert await hass.config_entries.async_unload(primary_entry.entry_id)
+    assert issue(hass, "alert_not_ready") is None
+
+
+async def test_an_incompatible_standby_still_reports_problems_with_its_alerts(hass: HomeAssistant, heartbeats: Heartbeats, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies["lifeboat/hello"] = {"protocol": 2}
+    await set_up(hass, primary_entry)
+    await until(lambda: pauses.lengths)
+    await heartbeats.after(30, ROUTER)
+    await heartbeats.after(14 * MINUTES, ROUTER)
+    assert await heartbeats.after(1 * MINUTES, ROUTER) == [ROUTER]

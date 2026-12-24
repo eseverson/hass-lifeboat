@@ -81,6 +81,7 @@ async def ws_hello(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_heartbeat(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Note that the primary is up, and say what is wrong with the alerts: it is the primary that the user looks at."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
     # Accepting it would arm a detector that has nothing to probe and no name to report.
@@ -88,7 +89,8 @@ async def ws_heartbeat(hass: HomeAssistant, connection: websocket_api.ActiveConn
         connection.send_error(msg["id"], "not_paired", "Send lifeboat/hello first")
         return
     await watcher.async_heartbeat()
-    connection.send_result(msg["id"], {})
+    problems = watcher.alert_problems
+    connection.send_result(msg["id"], {} if problems is None else {"alert_problems": problems})
 
 
 @websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/goodbye"}))
