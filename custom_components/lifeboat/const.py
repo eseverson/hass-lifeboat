@@ -45,6 +45,8 @@ UNREACHABLE_AFTER: Final = 600
 
 # When the primary compares the labeled devices with what the standby has, in seconds. The first is how long the registries have to be quiet.
 CHANGE_DELAY: Final = 10
+# If they never are, it waits no longer than this: a label has to count within a minute.
+CHANGE_LIMIT: Final = 45
 RUN_INTERVAL: Final = 86400
 # After a failed pairing, and after a run that had to leave something undone.
 RETRY_AFTER: Final = 600

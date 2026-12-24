@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable, Collection, Coroutine
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import timedelta
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final
 
 import probatio as vol
@@ -23,7 +24,7 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
-from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, TEST_ALERT_TIMEOUT
+from .const import CHANGE_DELAY, CHANGE_LIMIT, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, TEST_ALERT_TIMEOUT
 from .entries import async_does_harm
 from .entry_sharing import EntrySharing
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
@@ -157,6 +158,8 @@ class Keeper(MatterSharing, EntrySharing):
         # The issues shown, with the device each one is about.
         self._issues: dict[str, str | None] = {}
         self._cancel_change: CALLBACK_TYPE | None = None
+        # When the first change came that no run has been requested for, on the monotonic clock.
+        self._changed: float | None = None
         self._cancel_follow_up: CALLBACK_TYPE | None = None
         self._listeners: list[Callable[[bool], None]] = []
         self._stopped = False
@@ -267,16 +270,19 @@ class Keeper(MatterSharing, EntrySharing):
 
     @callback
     def _async_changed(self, _event: Any) -> None:
-        """Wait for the last of a series of changes."""
+        """Wait for the last of a series of changes, but not forever."""
         if self._stopped:
             return
         if self._cancel_change is not None:
             self._cancel_change()
-        self._cancel_change = async_call_later(self.hass, CHANGE_DELAY, self._async_settled)
+        now = monotonic()
+        if self._changed is None:
+            self._changed = now
+        self._cancel_change = async_call_later(self.hass, max(0, min(CHANGE_DELAY, self._changed + CHANGE_LIMIT - now)), self._async_settled)
 
     @callback
     def _async_settled(self, _now: Any) -> None:
-        self._cancel_change = None
+        self._cancel_change = self._changed = None
         self.async_request()
 
     @callback

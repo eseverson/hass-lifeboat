@@ -1659,6 +1659,24 @@ async def test_it_runs_on_connect_after_changes_and_daily(house: Household) -> N
     await until(lambda: len(house.sent("hello")) == runs + 2)
 
 
+async def test_a_label_counts_within_a_minute_even_if_the_registries_never_rest(house: Household, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1000.0
+    monkeypatch.setattr("custom_components.lifeboat.keeper.monotonic", lambda: now, raising=False)
+    lock, lamp = house.add(), house.add("lamp", labeled=False)
+    await house.start()
+    await house.later(11)
+    for labeled in (False, True):
+        house.label(lock, labeled)
+        runs = len(house.sent("hello"))
+        # An integration that keeps renaming its device.
+        for second in range(0, 48, 8):
+            assert len(house.sent("hello")) == runs
+            house.home.devices.async_update_device(lamp, name=f"{labeled} {second}")
+            now += 8
+            await house.later(8)
+        await until(lambda expected=labeled: (lock in house.keeper.adopted) is expected)
+
+
 async def test_remove_orphaned_pairing(house: Household) -> None:
     lock = house.add()
     await house.start()
