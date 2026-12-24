@@ -27,7 +27,8 @@ from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISS
 from .entries import async_does_harm
 from .entry_sharing import EntrySharing
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
-from .matter_sharing import MatterSharing
+from .matter import async_fabric_id
+from .matter_sharing import REASON_OWN_SERVER, REASON_REPLACED, MatterSharing
 from .naming import async_describe, async_name
 from .plan import (
     ENTRY_KINDS,
@@ -161,9 +162,13 @@ class Keeper(MatterSharing, EntrySharing):
         await self._async_save()
 
     @property
-    def standby_replaced(self) -> bool:
-        """Whether the standby is another Matter controller than the one in the records. Not if Matter is not running there."""
-        return self.link.info is not None and self.link.info.matter_fabric not in (None, self._fabric)
+    def matter_mismatch(self) -> str | None:
+        """Why the records of Matter devices do not apply to this standby, or None if they do, also if Matter is not running there."""
+        if self.link.info is None or (fabric := self.link.info.matter_fabric) is None:
+            return None
+        if fabric == async_fabric_id(self.hass):
+            return REASON_OWN_SERVER
+        return None if fabric == self._fabric else REASON_REPLACED
 
     @property
     def is_refused(self) -> bool:
@@ -365,8 +370,8 @@ class Keeper(MatterSharing, EntrySharing):
         if not self.link.connected:
             return
         records = self.adopted
-        if self.standby_replaced:
-            # The node IDs can belong to other devices on a replaced standby.
+        if self.matter_mismatch:
+            # The node IDs can belong to other devices there.
             records = {device_id: held for device_id, held in records.items() if held.kind is not Kind.MATTER}
         described = async_describe(self.hass, targets, records)
         # What nobody wants to be taken back stays on the standby's page as it is, whatever keeps it from being a target.

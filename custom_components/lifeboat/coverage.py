@@ -19,7 +19,6 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN, LOSS_REPORTED_AFTER, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR
 from .keeper import Keeper, PrimaryConfigEntry
 from .link import StandbyError, StandbyLink, StandbyUnavailable
-from .matter_sharing import REASON_REPLACED
 from .naming import async_name, entity_key
 from .plan import ENTRY_KINDS, Adopted, Kind, Target
 
@@ -256,13 +255,13 @@ class Coverage:
         held = self.keeper.adopted.get(target.device_id)
         return held if held is not None and held.kind is target.kind and not held.releasing else None
 
-    def _is_replaced(self, target: Target) -> bool:
-        """Whether the record is about another standby than this one."""
-        return target.kind is Kind.MATTER and self.keeper.standby_replaced
+    def _mismatch(self, target: Target) -> str | None:
+        """Why the record is not about this standby, if so."""
+        return self.keeper.matter_mismatch if target.kind is Kind.MATTER else None
 
     def _is_testable(self, target: Target) -> bool:
         """Whether the standby can be asked about a device. On a new one, the node ID can be another device's."""
-        return self._held(target) is not None and not self._is_replaced(target)
+        return self._held(target) is not None and self._mismatch(target) is None
 
     def _missing(self, target: Target) -> list[str]:
         """The entities that the standby is to show and has not created."""
@@ -285,8 +284,8 @@ class Coverage:
             if held is not None and held.kind is not target.kind:
                 return REASON_OTHER_KIND
             return self.keeper.problems.get(target.device_id, REASON_WAITING)
-        if self._is_replaced(target):
-            return REASON_REPLACED
+        if (mismatch := self._mismatch(target)) is not None:
+            return mismatch
         if result is None:
             return _absent(missing) if (missing := self._missing(target)) else REASON_UNTESTED
         if result.reason is not None:

@@ -29,6 +29,7 @@ from .household import Household
 
 STORE = "lifeboat.primary"
 NAME = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
+OWN_FABRIC = "00000000000000AA"
 MINUTES = 60
 DAY = 86400
 
@@ -954,6 +955,66 @@ async def test_confirming_after_the_old_standby_returned_removes_nothing(house: 
     assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "not_replaced")
     await house.keeper.reconcile()
     assert house.client.made("remove_matter_fabric") == []
+
+
+OWN_SERVER = "The standby uses this server's Matter server: give it its own"
+
+
+async def test_a_standby_on_this_servers_matter_server_is_left_alone(house: Household) -> None:
+    # The device knows this server by the name that the standby gives too, since both have the one Matter server.
+    lock, light = house.add(labels={1: "Google", 3: "Lifeboat"}), house.add("light")
+    house.hello(matter_fabric=OWN_FABRIC)
+    house.nodes[15] = (house.node(lock).device, 3)
+    await house.start()
+    assert (house.keeper.adopted, house.keeper.problems) == ({}, {lock: OWN_SERVER, light: OWN_SERVER})
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert [command for command in house.server.types() if "matter" in command] == []
+    assert house.client.calls == []
+
+    # It gets its own.
+    house.nodes.clear()
+    house.hello(matter_fabric="0000000000000ABC")
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {light: house.record(light, "7", 2)}
+
+
+@pytest.mark.parametrize("fabric", ["0000000000000ABC", "00000000000000AA"], ids=["the standby moved", "this server moved"])
+async def test_no_device_is_taken_back_from_this_servers_matter_server(house: Household, hass_storage: dict[str, Any], fabric: str) -> None:
+    lock = house.add()
+    house.labels(lock)[2] = "Lifeboat"
+    record = {"kind": "matter", "standby_ref": ["15"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": True}
+    hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": {"matter_fabric": fabric, "adopted": {lock: record}, "replaced": {}, "last_slot": []}}
+    house.hello(matter_fabric=OWN_FABRIC)
+    house.nodes[15] = (house.node(lock).device, 3)
+    await house.start()
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.sent("release_matter") == []
+    assert house.labels(lock) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+    assert house.keeper.problems == {lock: OWN_SERVER}
+    # Confirming would not help, and the record is still needed.
+    assert house.issue("standby_replaced") is None
+    assert not await house.keeper.async_confirm_replaced()
+    assert hass_storage[STORE]["data"]["adopted"] == {lock: record}
+    # Nor are the standby's names and page changed by what another server's node IDs say.
+    assert held(house) == []
+
+
+async def test_nothing_is_released_while_it_is_unknown_whose_matter_server_the_standby_uses(hass: HomeAssistant, house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.server.replies["lifeboat/release_matter"] = "matter_failed"
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted[lock].releasing
+    house.home.entry("matter").mock_state(hass, ConfigEntryState.SETUP_RETRY)
+    await house.keeper.reconcile()
+    assert len(house.sent("release_matter")) == 1
+    assert house.keeper.problems == {lock: "Matter is not running"}
+    house.home.entry("matter").mock_state(hass, ConfigEntryState.LOADED)
+    await house.later(11 * MINUTES)
+    await until(lambda: len(house.sent("release_matter")) > 1)
 
 
 async def test_the_replaced_issue_goes_away_with_the_last_old_pairing(house: Household) -> None:

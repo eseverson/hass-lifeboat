@@ -15,7 +15,7 @@ from homeassistant.helpers.event import async_call_later
 
 from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
-from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
+from .matter import MatterFailed, MatterNotReady, async_fabric_id, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
 from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, find_pairing, may_remove, slots, why_kept
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,6 +29,7 @@ REASON_NO_NAME: Final = "The standby's Matter server has not said its name yet"
 REASON_LAST_SLOT: Final = "Only the last pairing slot is free: confirm in Repairs that the standby may take it"
 REASON_NO_SLOT: Final = "No pairing slot is free: remove a controller you no longer use from the device"
 REASON_REPLACED: Final = "The standby was replaced: confirm it in Repairs"
+REASON_OWN_SERVER: Final = "The standby uses this server's Matter server: give it its own"
 REASON_UNCLEAR: Final = "The standby paired with the device, but it is not clear which pairing is the standby's"
 REASON_NOT_OURS: Final = "The recorded pairing is gone or no longer carries the standby's name, so nothing was removed"
 REASON_NOT_REMOVED: Final = "The device kept the standby's pairing"
@@ -124,6 +125,10 @@ class MatterSharing(ABC):
             # Not a replaced standby: its Matter server may still be starting.
             self._follow_up()
             return REASON_NO_MATTER
+        if info.matter_fabric == async_fabric_id(self.hass):
+            # Taking a device back from there would unpair this server.
+            self._clear_issue(REPLACED_ISSUE)
+            return REASON_OWN_SERVER
         if info.matter_fabric != self._fabric:
             if held:
                 # The recorded node IDs can belong to other devices there.
@@ -238,6 +243,9 @@ class MatterSharing(ABC):
         return None if "fabric_index" not in reply and index in before.labels else index
 
     async def _release_matter(self, device_id: str) -> None:
+        if async_fabric_id(self.hass) is None:
+            # The standby could be using this server's Matter server.
+            raise MatterNotReady("Matter is not running")
         held = self.adopted[device_id]
         await self._async_record(device_id, replace(held, releasing=True))
         try:
@@ -308,7 +316,7 @@ class MatterSharing(ABC):
     async def async_confirm_replaced(self) -> bool:
         """Remove the pairings of the previous standby and share everything with the new one. False if there is no new one."""
         async with self._lock:
-            if self.link.info is None or self.link.info.matter_fabric in (None, self._fabric):
+            if self.link.info is None or self.link.info.matter_fabric in (None, self._fabric, async_fabric_id(self.hass)):
                 return False
             self._replaced |= {device_id: held for device_id, held in self.adopted.items() if held.kind is Kind.MATTER}
             self.adopted = {device_id: held for device_id, held in self.adopted.items() if held.kind is not Kind.MATTER}

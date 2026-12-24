@@ -1110,6 +1110,17 @@ async def test_a_replaced_standby_covers_no_matter_device(house: Household) -> N
     assert house.issue(f"coverage_lost_{lock}") is None
 
 
+async def test_a_standby_on_this_servers_matter_server_covers_no_matter_device(house: Household) -> None:
+    await start_covered(house)
+    house.hello(matter_fabric="00000000000000AA")
+    await house.reconnect()
+    await house.keeper.reconcile()
+    # Nothing in Repairs would settle that.
+    assert verdict(house) == (False, "The standby uses this server's Matter server: give it its own")
+    assert house.issue("standby_replaced") is None
+    assert len(asked(house)) == 1
+
+
 async def test_what_a_replaced_standby_confirmed_does_not_come_back(house: Household) -> None:
     await start_covered(house)
     fabric = house.server.replies["lifeboat/hello"]["matter_fabric"]
