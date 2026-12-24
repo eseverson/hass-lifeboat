@@ -2,8 +2,9 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from homeassistant.components.esphome.encryption_key_storage import async_get_encryption_key_storage
@@ -41,6 +42,23 @@ def no_flow_left_open(hass: HomeAssistant):
     """Whatever happens, the user of the standby is not left with a flow to finish."""
     yield
     assert hass.config_entries.flow.async_progress(include_uninitialized=True) == []
+
+
+@pytest.fixture
+def hang() -> Iterator[Callable[..., Awaitable[None]]]:
+    """Never ends. The time for a setup is up as soon as this begins: a short limit would end it earlier than that on a busy machine."""
+    limits: list[asyncio.Timeout] = []
+
+    def timeout(delay: float) -> asyncio.Timeout:
+        limits.append(asyncio.timeout(delay))
+        return limits[-1]
+
+    async def hang(*_: Any) -> None:
+        limits[-1].reschedule(0)
+        await asyncio.Event().wait()
+
+    with patch("custom_components.lifeboat.entries.asyncio", Mock(wraps=asyncio, timeout=timeout)):
+        yield hang
 
 
 def created(hass_storage: dict[str, Any]) -> list[str]:
@@ -175,16 +193,16 @@ async def test_the_primarys_key_stays_on_the_device(hass: HomeAssistant, primary
 
 
 @pytest.mark.parametrize("restored", [NOISE_PSK, NEW_PSK], ids=["its key", "an old key"])
-async def test_the_primarys_key_stays_after_a_cut_off(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hass_storage: dict[str, Any], restored: str) -> None:
+async def test_the_primarys_key_stays_after_a_cut_off(hass: HomeAssistant, primary, esphome: ESPHomeNetwork, hang, hass_storage: dict[str, Any], restored: str) -> None:
     """Such a standby can also have the key without the entry. It must not take that for a key of its own, whenever its set-up ends."""
     desk = esphome.add()
     await store_key(hass, restored)
 
-    async def hang(hass: HomeAssistant, domain: str, config: dict[str, Any]) -> bool:
-        return await (asyncio.Event().wait() if domain == "esphome" else async_setup_component(hass, domain, config))
+    async def hang_for_esphome(hass: HomeAssistant, domain: str, config: dict[str, Any]) -> bool:
+        return await (hang() if domain == "esphome" else async_setup_component(hass, domain, config))
 
     # The first entry of an integration waits for what that needs.
-    with patch("custom_components.lifeboat.entries.SETUP_TIMEOUT", 0.1), patch("homeassistant.config_entries.async_setup_component", hang):
+    with patch("homeassistant.config_entries.async_setup_component", hang_for_esphome):
         assert await refused(primary, DESK) == "The standby could not set up the device: it took too long"
     [entry_id] = created(hass_storage)
 
@@ -391,25 +409,23 @@ async def test_an_error_in_the_flow_is_a_reason(hass: HomeAssistant, primary, es
     assert "ValueError" in caplog.text
 
 
-async def test_a_device_that_hangs_is_a_reason(primary, wled: WLEDNetwork) -> None:
-    wled.connecting = asyncio.Event().wait
-    with patch("custom_components.lifeboat.entries.SETUP_TIMEOUT", 0.05):
-        assert await refused(primary, SHELF) == "The standby could not set up the device: it took too long"
+async def test_a_device_that_hangs_is_a_reason(primary, wled: WLEDNetwork, hang) -> None:
+    wled.connecting = hang
+    assert await refused(primary, SHELF) == "The standby could not set up the device: it took too long"
 
 
-async def test_an_entry_whose_setup_took_too_long_is_still_lifeboats(hass: HomeAssistant, primary, wled: WLEDNetwork, hass_storage: dict[str, Any], caplog: pytest.LogCaptureFixture) -> None:
+async def test_an_entry_whose_setup_took_too_long_is_still_lifeboats(hass: HomeAssistant, primary, wled: WLEDNetwork, hang, hass_storage: dict[str, Any], caplog: pytest.LogCaptureFixture) -> None:
     calls = 0
 
     async def hang_during_setup() -> None:
         nonlocal calls
         calls += 1
         if calls == 2:
-            await asyncio.Event().wait()
+            await hang()
 
     wled.devices["shelf.test"] = "aabbccddeeff"
     wled.connecting = hang_during_setup
-    with patch("custom_components.lifeboat.entries.SETUP_TIMEOUT", 0.05):
-        assert await refused(primary, SHELF) == "The standby could not set up the device: it took too long"
+    assert await refused(primary, SHELF) == "The standby could not set up the device: it took too long"
     [entry] = hass.config_entries.async_entries("wled")
     assert entry.state is not ConfigEntryState.LOADED
     assert created(hass_storage) == [entry.entry_id]
@@ -468,13 +484,10 @@ async def test_another_device_at_a_new_address_is_a_reason(hass: HomeAssistant, 
     assert created(hass_storage) == ours
 
 
-async def test_another_device_does_not_stay_after_a_cut_off(hass: HomeAssistant, primary, wled: WLEDNetwork, hass_storage: dict[str, Any]) -> None:
-    async def hang(*_: Any) -> None:
-        await asyncio.Event().wait()
-
+async def test_another_device_does_not_stay_after_a_cut_off(hass: HomeAssistant, primary, wled: WLEDNetwork, hang, hass_storage: dict[str, Any]) -> None:
     wled.devices["shelf.test"] = "010203040506"
     # The first entry of an integration waits for what that needs.
-    with patch("custom_components.lifeboat.entries.SETUP_TIMEOUT", 0.05), patch("homeassistant.config_entries.async_setup_component", hang):
+    with patch("homeassistant.config_entries.async_setup_component", hang):
         assert await refused(primary, SHELF) == "The standby could not set up the device: it took too long"
     assert hass.config_entries.async_entries("wled") == []
     assert STORE not in hass_storage or created(hass_storage) == []
