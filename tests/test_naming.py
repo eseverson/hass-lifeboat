@@ -67,8 +67,8 @@ def lock_item(node: int = 7, **entity: Any) -> dict[str, Any]:
     return {"kind": "matter", "standby_ref": [str(node)], "name": "Front door", "area": "Entry Hall", "entities": [fields]}
 
 
-async def describe(primary, *items: dict[str, Any]) -> list[str]:
-    reply = await primary("lifeboat/describe", devices=list(items))
+async def describe(primary, *items: dict[str, Any], **fields: Any) -> list[str]:
+    reply = await primary("lifeboat/describe", devices=list(items), **fields)
     assert reply["success"], reply
     return reply["result"]["missing"]
 
@@ -162,6 +162,49 @@ async def test_the_description_replaces_what_is_shown(standby: MockConfigEntry, 
     assert await describe(primary) == []
     assert standby.runtime_data.shown == []
     assert copy.entry("lock.front_door").name == "Bolt"
+
+
+async def test_held_devices_stay_on_the_page_after_the_described_ones(standby: MockConfigEntry, primary, copy: Copy, home: Home, matter: FakeMatterHelpers) -> None:
+    copy.matter("lock.front_door", 7)
+    copy.matter("lock.back_door", 26)
+    home.entity("switch.kettle", "mqtt", home.device("mqtt", "plug"))
+    lock, back = lock_item(), lock_item(26, entity_id="lock.back_door")
+    plug = {"kind": "mqtt", "standby_ref": ["kettle"], "entities": [{"key": "kettle", "entity_id": "switch.kettle", "show": True}]}
+    assert await describe(primary, lock, plug, back) == []
+    held = [{"kind": "matter", "standby_ref": ["26"]}, {"kind": "matter", "standby_ref": ["7"]}]
+    # In their old order, and nothing is changed on them.
+    copy.entities.async_update_entity("lock.front_door", name="Mine")
+    assert await describe(primary, plug, held=held) == []
+    assert standby.runtime_data.shown == ["switch.kettle", "lock.front_door", "lock.back_door"]
+    assert copy.entry("lock.front_door").name == "Mine"
+
+    # Matter need not be running here for that.
+    matter.client.server_info = None
+    assert await describe(primary, held=[*held, {"kind": "mqtt", "standby_ref": ["other", "kettle"]}]) == []
+    assert standby.runtime_data.shown == ["switch.kettle", "lock.front_door", "lock.back_door"]
+    assert await describe(primary, held=held[:1]) == []
+    assert standby.runtime_data.shown == ["lock.back_door"]
+    # What is off the page does not come back without a description.
+    assert await describe(primary, held=held) == []
+    assert standby.runtime_data.shown == ["lock.back_door"]
+
+
+async def test_a_held_device_is_shown_once_and_a_bad_one_is_skipped(standby: MockConfigEntry, primary, copy: Copy) -> None:
+    copy.matter("lock.front_door", 7)
+    copy.matter("lock.back_door", 8)
+    back = lock_item(8, entity_id="lock.back_door")
+    assert await describe(primary, lock_item(), back) == []
+    held = [None, {"kind": "matter"}, {"kind": "added_later", "standby_ref": ["7"]}, {"kind": "matter", "standby_ref": ["8"], "added_later": 1}]
+    assert await describe(primary, back, held=held) == []
+    assert standby.runtime_data.shown == ["lock.back_door"]
+
+
+async def test_a_held_node_of_an_earlier_fabric_is_not_kept(standby: MockConfigEntry, primary, copy: Copy, matter: FakeMatterHelpers) -> None:
+    copy.matter("lock.front_door", 7)
+    assert await describe(primary, lock_item()) == []
+    matter.client.server_info.compressed_fabric_id = 0xBB
+    assert await describe(primary, held=[{"kind": "matter", "standby_ref": ["7"]}]) == []
+    assert standby.runtime_data.shown == []
 
 
 async def test_mqtt_entities_are_found_by_unique_id(standby: MockConfigEntry, primary, copy: Copy, home: Home) -> None:

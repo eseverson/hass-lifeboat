@@ -1411,6 +1411,11 @@ def described(house: Household) -> list[list[dict[str, Any]]]:
     return [message["devices"] for message in house.sent("describe")]
 
 
+def held(house: Household) -> list[dict[str, Any]]:
+    """What the standby was last told to keep on its page without a description."""
+    return house.sent("describe")[-1]["held"]
+
+
 async def asked(house: Household, count: int) -> None:
     """Wait for the standby to have been told that often, and for the keeper to have read its reply, which is what schedules the next try."""
     await until(lambda: len(described(house)) == count)
@@ -1589,6 +1594,39 @@ async def test_an_unlabeled_device_is_no_longer_described(house: Household) -> N
     await house.keeper.reconcile()
     assert lock in house.keeper.adopted
     assert [item["name"] for item in described(house)[-1]] == ["The light"]
+    assert held(house) == []
+
+
+async def test_a_release_that_was_decided_but_cannot_begin_leaves_the_page_too(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    # The standby's Matter server is restarting.
+    house.hello(matter_fabric=None)
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert not house.keeper.adopted[lock].releasing
+    assert (described(house)[-1], held(house)) == ([], [])
+
+
+async def test_a_device_whose_release_is_held_back_stays_on_the_page(house: Household, mqtt: MockConfigEntry) -> None:
+    lock, light, plug = house.add(), house.add("light"), mqtt_plug(house)
+    await house.start()
+    assert held(house) == []
+    # Nobody took a label off: the light was disabled, and the label of the others is another one now.
+    house.home.devices.async_update_device(light, disabled_by=dr.DeviceEntryDisabler.USER)
+    await house.keeper.reconcile()
+    assert [item["name"] for item in described(house)[-1]] == ["Kettle", "The lock"]
+    assert held(house) == [{"kind": "matter", "standby_ref": house.keeper.adopted[light].standby_ref}]
+    recreate_label(house)
+    await house.keeper.reconcile()
+    assert described(house)[-1] == []
+    assert sorted(held(house), key=str) == sorted(({"kind": house.keeper.adopted[device_id].kind, "standby_ref": house.keeper.adopted[device_id].standby_ref} for device_id in (lock, light, plug)), key=str)
+
+    # Once the user agrees, it goes.
+    house.home.devices.async_update_device(light, disabled_by=None)
+    await house.keeper.reconcile()
+    await house.confirm("label_changed")
+    assert (described(house)[-1], held(house)) == ([], [])
 
 
 async def test_each_child_of_a_bridge_is_described(house: Household) -> None:
@@ -1610,6 +1648,7 @@ async def test_node_ids_of_a_replaced_standby_are_not_described(house: Household
     await house.start()
     await replace_standby(house)
     await until(lambda: [item["kind"] for item in described(house)[-1]] == ["mqtt"])
+    assert held(house) == []
 
 
 async def test_an_mqtt_device_is_adopted_by_its_unique_ids(house: Household, mqtt: MockConfigEntry, hass_storage: dict[str, Any]) -> None:

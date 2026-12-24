@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections.abc import Collection
 from typing import Any, Final
 
 import probatio as vol
@@ -56,6 +57,7 @@ _ENTITY: Final = vol.Schema(
     },
     extra=vol.ALLOW_EXTRA,
 )
+_HELD: Final = vol.Schema({vol.Required("kind"): str, vol.Required("standby_ref"): [str]}, extra=vol.ALLOW_EXTRA)
 
 
 def entity_key(platform: str, unique_id: str) -> str:
@@ -137,6 +139,30 @@ def async_apply(hass: HomeAssistant, items: list[Any]) -> tuple[list[str], list[
                 _LOGGER.exception("Could not apply a device the primary described")
     _rename(hass, renames)
     return [entities.entities.get_entry(registry_id).entity_id for registry_id in shown], missing
+
+
+@callback
+def async_still_shown(hass: HomeAssistant, held: list[Any], shown: list[str]) -> list[str]:
+    """Those of the shown entities that belong to a device the primary did not describe but has not taken back either."""
+    refs: dict[str, set[str]] = {}
+    for item in held:
+        try:
+            found = _HELD(item)
+        except vol.Invalid:
+            if _unreported(hass, "held", repr(item)):
+                _LOGGER.warning("The primary holds on to a device in a form that this version does not know")
+            continue
+        refs.setdefault(found["kind"], set()).update(found["standby_ref"])
+    entities, fabric = er.async_get(hass), async_fabric_id(hass)
+    return [entity_id for entity_id in shown if (entry := entities.async_get(entity_id)) and _belongs(entry, refs.get(entry.platform, set()), fabric)]
+
+
+def _belongs(entry: er.RegistryEntry, refs: Collection[str], fabric: str | None) -> bool:
+    """Whether an entity of this instance is of a device that the primary refers to like this. Without a fabric, Matter is not running and only the node counts."""
+    if entry.platform != Kind.MATTER:
+        return entry.unique_id in refs
+    match = _MATTER_UNIQUE_ID.fullmatch(entry.unique_id)
+    return match is not None and str(int(match[2], 16)) in refs and fabric in (None, match[1].upper())
 
 
 def _unreported(hass: HomeAssistant, what: str, which: str) -> bool:

@@ -59,7 +59,7 @@ class Keeper(MatterSharing):
         # The entities the standby has not created yet, by device ID.
         self.missing: dict[str, list[str]] = {}
         # What the standby last accepted, how often it has been asked again for what was missing, and what cancels the next time.
-        self._described: list[dict[str, Any]] | None = None
+        self._described: dict[str, list[dict[str, Any]]] | None = None
         self._asked_again = 0
         self._cancel_describe: CALLBACK_TYPE | None = None
         # The standby's Matter controller, which the node IDs in the records belong to.
@@ -69,6 +69,8 @@ class Keeper(MatterSharing):
         # The label whose absence releases a device, and one that is to take its place if the user agrees.
         self._label: Label | None = None
         self._offered: Label | None = None
+        # The devices to be released, begun or not. The standby is to stop showing them.
+        self._leaving: list[str] = []
         # The devices whose last free slot the user lets the standby take.
         self._last_slot: set[str] = set()
         self._store = keeper_store(hass)
@@ -191,6 +193,7 @@ class Keeper(MatterSharing):
         targets = find_targets(self.hass, label.label_id)
         self._forget_others({target.device_id for target in targets if target.kind is not Kind.UNSUPPORTED})
         changes = self._check_releases(label, diff(targets, self.adopted))
+        self._leaving = changes.release
         await self._async_save()
         await self._share_matter(changes)
         await self._share_mqtt(targets, changes.release)
@@ -257,8 +260,13 @@ class Keeper(MatterSharing):
             # The node IDs can belong to other devices on a replaced standby.
             records = {device_id: held for device_id, held in records.items() if held.kind is not Kind.MATTER}
         described = async_describe(self.hass, targets, records)
-        items = [item for group in described.values() for item in group]
-        if items != self._described:
+        # What nobody wants to be taken back stays on the standby's page as it is, whatever keeps it from being a target.
+        kept = [held for device_id, held in records.items() if device_id not in described and device_id not in self._leaving]
+        message = {
+            "devices": [item for group in described.values() for item in group],
+            "held": [{"kind": held.kind.value, "standby_ref": held.standby_ref} for held in kept],
+        }
+        if message != self._described:
             self._asked_again = 0
         elif not again:
             return
@@ -267,7 +275,7 @@ class Keeper(MatterSharing):
             self._cancel_describe = None
         self._described = None
         try:
-            reply = await self.link.call("lifeboat/describe", devices=items)
+            reply = await self.link.call("lifeboat/describe", **message)
         except StandbyUnavailable as err:
             # Connecting again sends it again.
             _LOGGER.debug("Could not describe the devices to the standby: %s", err)
@@ -280,7 +288,7 @@ class Keeper(MatterSharing):
                 self._follow_up()
                 return
             reply = {}
-        self._described = items
+        self._described = message
         absent = set(reply.get("missing", ()))
         self.missing = {device_id: found for device_id, group in described.items() if (found := [entity["entity_id"] for item in group for entity in item["entities"] if entity["entity_id"] in absent])}
         if self.missing and not self._stopped:
