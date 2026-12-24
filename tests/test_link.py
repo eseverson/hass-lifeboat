@@ -256,21 +256,49 @@ async def test_a_failed_heartbeat_reconnects(hass: HomeAssistant, link: StandbyL
     assert server.connections == 2
 
 
-async def test_a_rejected_token_starts_reauth_and_stops_trying(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+async def test_a_rejected_token_starts_reauth_and_waits_an_hour(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
     server.token = "another"
     link = await set_up(hass, primary_entry)
-    await until(lambda: reauth_flows(hass))
+    await until(lambda: reauth_flows(hass) and pauses.lengths)
     await later(hass, 60)
     await asyncio.sleep(0.05)
     assert server.connections == 1
-    assert pauses.lengths == []
+    assert pauses.lengths == [3600]
     assert not link.connected
+
+    # Still rejected an hour later: one more attempt, and no second flow beside the open one.
+    await pauses.end()
+    await until(lambda: len(pauses.lengths) == 2)
+    assert server.connections == 2
+    assert pauses.lengths == [3600, 3600]
+    assert len(reauth_flows(hass)) == 1
 
     server.token = TOKEN
     result = await hass.config_entries.flow.async_configure(reauth_flows(hass)[0]["flow_id"], {"token": TOKEN})
     assert result["reason"] == "reauth_successful"
     await hass.async_block_till_done()
     await until(lambda: primary_entry.runtime_data.connected)
+
+
+async def test_reauth_is_asked_again_after_an_abandoned_reconfigure(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    server.token = "another"
+    # An open reconfigure form keeps Home Assistant from starting a reauth flow.
+    form = await primary_entry.start_reconfigure_flow(hass)
+    await set_up(hass, primary_entry)
+    await until(lambda: pauses.lengths)
+    assert not reauth_flows(hass)
+    hass.config_entries.flow.async_abort(form["flow_id"])
+    await pauses.end()
+    await until(lambda: reauth_flows(hass))
+
+
+async def test_a_token_that_becomes_valid_again_reconnects(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    server.token = "another"
+    link = await set_up(hass, primary_entry)
+    await until(lambda: pauses.lengths)
+    server.token = TOKEN
+    await pauses.end()
+    await until(lambda: link.connected and "heartbeat" in server.types())
 
 
 async def test_a_protocol_mismatch_keeps_only_heartbeats(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:

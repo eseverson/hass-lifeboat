@@ -20,6 +20,7 @@ from homeassistant.helpers.event import async_call_later
 from yarl import URL
 
 from .const import (
+    AUTH_RETRY,
     CALL_TIMEOUT,
     CLOSE_TIMEOUT,
     CONF_ADDRESS,
@@ -249,9 +250,10 @@ class StandbyLink:
             try:
                 await self._session()
             except InvalidAuth:
-                # More attempts would only trip the standby's failed-login warnings. Reauth reloads the entry.
+                # Every attempt trips the standby's failed-login warning, hence the long wait; a finished reauth reloads the entry and cuts it short. Asking again each time covers a flow that could not start, and does nothing while one is open.
                 self.entry.async_start_reauth(self.hass)
-                return
+                await sleep(AUTH_RETRY)
+                continue
             except (StandbyUnavailable, StandbyError) as err:
                 _LOGGER.debug("No connection to the standby: %s", err)
             # Losing the standby must never end the link.

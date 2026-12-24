@@ -35,6 +35,8 @@ GOODBYE_TIMEOUT: Final = 5
 CLOSE_TIMEOUT: Final = 1
 RECONNECT_FIRST: Final = 5
 RECONNECT_MAX: Final = 60
+# After a rejected token.
+AUTH_RETRY: Final = 3600
 UNREACHABLE_AFTER: Final = 600
 
 # In seconds.
