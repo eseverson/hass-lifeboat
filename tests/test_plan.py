@@ -1,0 +1,301 @@
+"""Tests for deciding what to do with each labeled device."""
+
+from typing import Any
+
+import pytest
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
+from homeassistant.loader import async_get_integration
+from pytest_homeassistant.common import MockConfigEntry
+
+from custom_components.lifeboat.plan import Adopted, Changes, Kind, SlotDecision, Target, diff, find_targets, slots
+
+PROXY = "Bluetooth proxy: a second connection could take Bluetooth away from this server"
+HELPER = "Helper: label the underlying device instead"
+NOTHING = "No entity that can be controlled"
+NODE = "deviceid_00000000000000AA-0000000000000001"
+
+
+class Home:
+    """A primary's registries, filled by hand."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self.devices = dr.async_get(hass)
+        self.entities = er.async_get(hass)
+        self.label = lr.async_get(hass).async_create("critical").label_id
+        self._entries: dict[str, MockConfigEntry] = {}
+
+    def entry(self, domain: str) -> MockConfigEntry:
+        if domain not in self._entries:
+            self._entries[domain] = MockConfigEntry(domain=domain)
+            self._entries[domain].add_to_hass(self.hass)
+        return self._entries[domain]
+
+    def device(self, domain: str, name: str, *, labeled: bool = False, identifier: str | None = None, **changes: Any) -> str:
+        device = self.devices.async_get_or_create(config_entry_id=self.entry(domain).entry_id, identifiers={(domain, identifier or name)})
+        return self._change_device(device.id, labeled, changes)
+
+    def child(self, domain: str, parent: str, name: str, *, labeled: bool = False, identifier: str | None = None) -> str:
+        device = self.devices.async_get_or_create_child(config_entry_id=self.entry(domain).entry_id, identifiers={(domain, identifier or name)}, parent_device_id=parent)
+        if labeled:
+            self.devices.async_update_child_device(device.id, labels={self.label})
+        return device.id
+
+    def _change_device(self, device_id: str, labeled: bool, changes: dict[str, Any]) -> str:
+        if labeled:
+            changes["labels"] = {self.label}
+        if changes:
+            self.devices.async_update_device(device_id, **changes)
+        return device_id
+
+    def entity(self, entity_id: str, platform: str, device_id: str | None = None, *, labeled: bool = False, **kwargs: Any) -> str:
+        domain, object_id = entity_id.split(".")
+        entry = self.entities.async_get_or_create(domain, platform, object_id, suggested_object_id=object_id, device_id=device_id, config_entry=self.entry(platform), **kwargs)
+        assert entry.entity_id == entity_id
+        if labeled:
+            self.entities.async_update_entity(entity_id, labels={self.label})
+        return entity_id
+
+    def targets(self) -> list[Target]:
+        return find_targets(self.hass, self.label)
+
+
+@pytest.fixture
+def home(hass: HomeAssistant) -> Home:
+    return Home(hass)
+
+
+def test_labeled_device_yields_its_controllable_entities(home: Home) -> None:
+    device = home.device("mqtt", "plug", labeled=True)
+    for domain in ("light", "lock", "switch", "cover", "fan", "climate", "button", "valve"):
+        home.entity(f"{domain}.plug", "mqtt", device)
+    home.entity("sensor.power", "mqtt", device)
+    home.entity("switch.child_lock", "mqtt", device, entity_category=EntityCategory.CONFIG)
+    home.entity("button.identify", "mqtt", device, entity_category=EntityCategory.DIAGNOSTIC)
+
+    expected = ("button.plug", "climate.plug", "cover.plug", "fan.plug", "light.plug", "lock.plug", "switch.plug", "valve.plug")
+    assert home.targets() == [Target(device, Kind.MQTT, expected, None)]
+
+
+def test_labeled_entity_yields_only_itself(home: Home) -> None:
+    device = home.device("mqtt", "plug")
+    home.entity("switch.plug", "mqtt", device)
+    home.entity("sensor.power", "mqtt", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MQTT, ("sensor.power",), None)]
+
+
+def test_both_labels_on_one_device_merge(home: Home) -> None:
+    device = home.device("mqtt", "plug", labeled=True)
+    home.entity("switch.plug", "mqtt", device, labeled=True)
+    home.entity("sensor.power", "mqtt", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MQTT, ("sensor.power", "switch.plug"), None)]
+
+
+def test_hidden_entities_stay_and_disabled_ones_are_left_out(home: Home) -> None:
+    device = home.device("mqtt", "plug", labeled=True)
+    home.entity("switch.hidden", "mqtt", device, hidden_by=er.RegistryEntryHider.USER)
+    home.entity("switch.off", "mqtt", device, disabled_by=er.RegistryEntryDisabler.USER, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MQTT, ("switch.hidden",), None)]
+
+
+def test_disabled_devices_and_entities_alone_are_left_out(home: Home) -> None:
+    device = home.device("mqtt", "plug", labeled=True, disabled_by=dr.DeviceEntryDisabler.USER)
+    home.entity("switch.plug", "mqtt", device, labeled=True)
+    home.entity("switch.off", "mqtt", home.device("mqtt", "other"), disabled_by=er.RegistryEntryDisabler.USER, labeled=True)
+
+    assert home.targets() == []
+
+
+def test_labeled_device_with_nothing_usable_is_reported(home: Home) -> None:
+    device = home.device("mqtt", "meter", labeled=True)
+    home.entity("sensor.power", "mqtt", device)
+
+    assert home.targets() == [Target(device, Kind.UNSUPPORTED, (), NOTHING)]
+
+
+def test_targets_are_sorted_by_device_id(home: Home) -> None:
+    for number in range(5):
+        home.entity(f"switch.plug_{number}", "mqtt", home.device("mqtt", f"plug {number}", labeled=True))
+
+    ids = [target.device_id for target in home.targets()]
+    assert len(ids) == 5
+    assert ids == sorted(ids)
+
+
+@pytest.mark.parametrize(
+    ("platforms", "kind"),
+    [
+        (("esphome", "wled", "mqtt", "matter"), Kind.MATTER),
+        (("esphome", "wled", "mqtt"), Kind.MQTT),
+        (("esphome", "wled"), Kind.WLED),
+        (("esphome",), Kind.ESPHOME),
+    ],
+)
+def test_kind_priority(home: Home, platforms: tuple[str, ...], kind: Kind) -> None:
+    device = home.device(platforms[-1], "lamp", labeled=True)
+    for platform in platforms:
+        home.entity(f"light.{platform}", platform, device)
+
+    assert home.targets() == [Target(device, kind, (f"light.{kind}",), None)]
+
+
+def test_unsupported_integration(home: Home) -> None:
+    device = home.device("tplink", "plug", labeled=True)
+    home.entity("switch.plug", "tplink", device)
+
+    assert home.targets() == [Target(device, Kind.UNSUPPORTED, ("switch.plug",), "tplink devices are not supported")]
+
+
+def test_matter_and_tplink_on_one_device_are_one_matter_target(home: Home) -> None:
+    device = home.device("matter", "plug", labeled=True, identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.matter", "matter", device)
+    home.entity("switch.tplink", "tplink", device)
+
+    assert home.targets() == [Target(device, Kind.MATTER, ("switch.matter",), None)]
+
+
+def test_matter_and_tplink_on_separate_devices_are_two_targets(home: Home) -> None:
+    matter = home.device("matter", "plug", labeled=True, identifier=f"{NODE}-MatterNodeDevice")
+    tplink = home.device("tplink", "same plug", labeled=True)
+    home.entity("switch.matter", "matter", matter)
+    home.entity("switch.tplink", "tplink", tplink)
+
+    assert {(target.device_id, target.kind) for target in home.targets()} == {(matter, Kind.MATTER), (tplink, Kind.UNSUPPORTED)}
+
+
+def test_labeled_entity_of_an_unsupported_platform_stands_for_the_matter_one(home: Home) -> None:
+    device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.matter", "matter", device)
+    home.entity("light.matter", "matter", device)
+    home.entity("switch.tplink", "tplink", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MATTER, ("switch.matter",), None)]
+
+
+def test_labeled_entity_without_a_counterpart_is_unsupported(home: Home) -> None:
+    device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("light.matter", "matter", device)
+    home.entity("switch.tplink", "tplink", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.UNSUPPORTED, ("switch.tplink",), "tplink devices are not supported")]
+
+
+def test_labeled_entity_of_a_lower_kind_keeps_that_kind(home: Home) -> None:
+    device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.matter", "matter", device)
+    home.entity("switch.mqtt", "mqtt", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MQTT, ("switch.mqtt",), None)]
+
+
+def test_a_matter_bridge_is_one_target(home: Home) -> None:
+    bridge = home.device("matter", "bridge", identifier=f"{NODE}-MatterNodeDevice")
+    first = home.device("matter", "first", labeled=True, identifier=f"{NODE}-2", via_device_id=bridge)
+    second = home.device("matter", "second", identifier=f"{NODE}-3", via_device_id=bridge)
+    home.entity("light.first", "matter", first)
+    home.entity("light.second", "matter", second, labeled=True)
+    home.entity("light.third", "matter", home.device("matter", "third", identifier=f"{NODE}-4", via_device_id=bridge))
+    other = home.device("matter", "other node", labeled=True, identifier="deviceid_00000000000000AA-0000000000000002-MatterNodeDevice")
+    home.entity("light.other", "matter", other)
+
+    assert sorted(home.targets(), key=lambda target: target.entity_ids) == [
+        Target(bridge, Kind.MATTER, ("light.first", "light.second"), None),
+        Target(other, Kind.MATTER, ("light.other",), None),
+    ]
+
+
+def test_child_devices_belong_to_their_parent(home: Home) -> None:
+    strip = home.device("matter", "strip", identifier=f"{NODE}-MatterNodeDevice")
+    left = home.child("matter", strip, "left", labeled=True, identifier=f"{NODE}-MatterNodeDevice-1")
+    right = home.child("matter", strip, "right", identifier=f"{NODE}-MatterNodeDevice-2")
+    home.entity("switch.left", "matter", left)
+    home.entity("switch.right", "matter", right)
+    assert home.targets() == [Target(strip, Kind.MATTER, ("switch.left",), None)]
+
+    # A label on the parent covers its children, as it does in service calls.
+    home.devices.async_update_child_device(left, labels=set())
+    home.devices.async_update_device(strip, labels={home.label})
+    assert home.targets() == [Target(strip, Kind.MATTER, ("switch.left", "switch.right"), None)]
+
+
+def bluetooth_proxy(home: Home, source: str) -> None:
+    MockConfigEntry(domain="bluetooth", data={"source_config_entry_id": home.entry(source).entry_id}).add_to_hass(home.hass)
+
+
+def test_esphome_bluetooth_proxy_is_unsupported(home: Home) -> None:
+    device = home.device("esphome", "proxy", labeled=True)
+    home.entity("switch.relay", "esphome", device)
+    bluetooth_proxy(home, "esphome")
+
+    assert home.targets() == [Target(device, Kind.UNSUPPORTED, ("switch.relay",), PROXY)]
+
+
+def test_another_bluetooth_source_does_not_matter(home: Home) -> None:
+    device = home.device("esphome", "plug", labeled=True)
+    home.entity("switch.relay", "esphome", device)
+    bluetooth_proxy(home, "shelly")
+
+    assert home.targets() == [Target(device, Kind.ESPHOME, ("switch.relay",), None)]
+
+
+@pytest.mark.parametrize("platform", ["switch_as_x", "input_boolean", "template", "group"])
+async def test_helper_without_a_device(hass: HomeAssistant, home: Home, platform: str) -> None:
+    await async_get_integration(hass, platform)
+    home.entity("switch.helper", platform, labeled=True)
+
+    assert home.targets() == [Target("switch.helper", Kind.UNSUPPORTED, ("switch.helper",), HELPER)]
+
+
+async def test_helper_on_a_device_is_not_swapped_for_the_device(hass: HomeAssistant, home: Home) -> None:
+    await async_get_integration(hass, "switch_as_x")
+    device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.plug", "matter", device)
+    home.entity("light.plug", "switch_as_x", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.UNSUPPORTED, ("light.plug",), HELPER)]
+
+
+async def test_helper_beside_a_labeled_device_is_dropped(hass: HomeAssistant, home: Home) -> None:
+    await async_get_integration(hass, "switch_as_x")
+    device = home.device("mqtt", "plug", labeled=True)
+    home.entity("switch.plug", "mqtt", device, hidden_by=er.RegistryEntryHider.INTEGRATION)
+    home.entity("light.plug", "switch_as_x", device)
+
+    assert home.targets() == [Target(device, Kind.MQTT, ("switch.plug",), None)]
+
+
+def test_other_entity_without_a_device(home: Home) -> None:
+    home.entity("switch.cloud", "tuya", labeled=True)
+
+    assert home.targets() == [Target("switch.cloud", Kind.UNSUPPORTED, ("switch.cloud",), "tuya devices are not supported")]
+
+
+@pytest.mark.parametrize(
+    ("used", "supported", "decision"),
+    [(4, 5, SlotDecision.LAST), (5, 5, SlotDecision.FULL), (6, 5, SlotDecision.FULL), (3, 7, SlotDecision.OK), (3, 5, SlotDecision.OK)],
+)
+def test_slots(used: int, supported: int, decision: SlotDecision) -> None:
+    assert slots(used, supported) is decision
+
+
+def test_diff() -> None:
+    kept = Target("a", Kind.MQTT, ("switch.a",), None)
+    new = Target("b", Kind.MATTER, ("switch.b",), None)
+    changed = Target("c", Kind.MATTER, ("switch.c",), None)
+    broken = Target("d", Kind.UNSUPPORTED, ("switch.d",), PROXY)
+    unknown = Target("e", Kind.UNSUPPORTED, ("switch.e",), HELPER)
+    adopted = {
+        "z": Adopted(Kind.WLED, ["z"]),
+        "a": Adopted(Kind.MQTT, ["a"]),
+        "c": Adopted(Kind.MQTT, ["c"]),
+        "d": Adopted(Kind.ESPHOME, ["d"]),
+    }
+
+    assert diff([kept, new, changed, broken, unknown], adopted) == Changes(adopt=[new, changed], release=["c", "d", "z"])
