@@ -74,6 +74,14 @@ async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
         return
 
 
+def _status(stored: str) -> Status:
+    """The status saved before a restart. One that this version does not have, as "waiting" from an early one, must not end the watch over a primary that was heard from."""
+    try:
+        return Status(stored)
+    except ValueError:
+        return Status.UP
+
+
 def _duration(seconds: float) -> str:
     """Spell out how long an outage lasted."""
     hours, minutes = divmod(max(1, round(seconds / 60)), 60)
@@ -129,7 +137,7 @@ class Watcher:
             self.shown = data.get("shown", [])
             self.created = data.get("created", [])
             self._down_since = data["down_since"]
-            self._detector = OutageDetector(monotonic(), Status(data["status"]), self._down_since)
+            self._detector = OutageDetector(monotonic(), _status(data["status"]), self._down_since)
             pending = data.get("pending")
         self._notified = self._listened_to()
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=EVALUATE_INTERVAL)))

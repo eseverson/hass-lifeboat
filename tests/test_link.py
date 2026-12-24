@@ -57,7 +57,7 @@ async def test_hello_then_a_heartbeat_every_30_s(link: StandbyLink, server: Fake
     del hello["id"]
     assert hello == {"type": "lifeboat/hello", "protocol": 1, "primary_name": "noir", "primary_host": "primary.test", "primary_port": 8123, "router_host": "router.test"}
     assert link.connected
-    assert link.info == HelloInfo(protocol=1, ha_version="2026.12.3", integrations=["matter"], matter_fabric="0000000000000ABC", matter_label="Lifeboat")
+    assert link.info == HelloInfo(protocol=1, matter_fabric="0000000000000ABC", matter_label="Lifeboat")
     for count in (2, 3):
         await pauses.end()
         await until(lambda: server.types().count("heartbeat") == count)
@@ -71,7 +71,7 @@ async def test_optional_fields_of_hello_have_defaults(hass: HomeAssistant, prima
     hass.config_entries.async_update_entry(primary_entry, data={**primary_entry.data, "router_host": ""})
     link = await set_up(hass, primary_entry)
     await until(lambda: link.connected)
-    assert link.info == HelloInfo(protocol=1, ha_version="", integrations=[], matter_fabric=None, matter_label=None)
+    assert link.info == HelloInfo(protocol=1, matter_fabric=None, matter_label=None)
     assert "router_host" not in server.received[0]
 
 

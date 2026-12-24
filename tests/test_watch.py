@@ -179,7 +179,7 @@ async def test_a_stored_up_is_not_shown_as_connected(hass: HomeAssistant, standb
 async def test_an_answering_port_is_no_heartbeat_after_a_restart(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
     await restart(hass, standby, world)
     await world.advance(hass, 600)
-    assert hass_storage["lifeboat.standby"]["data"]["status"] == "waiting"
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "up"
     assert hass.states.get(SENSOR).state == "unknown"
     # The standby has now found out for itself that something is wrong, and says so.
     await world.advance(hass, 300)
@@ -207,7 +207,7 @@ async def test_connected_only_while_heartbeats_arrive(hass: HomeAssistant, paire
     await world.advance(hass, 179)
     assert hass.states.get(SENSOR).state == "on"
     await world.advance(hass, 1)
-    assert hass_storage["lifeboat.standby"]["data"]["status"] == "waiting"
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "up"
     state = hass.states.get(SENSOR)
     assert state.state == "unknown" and "since" not in state.attributes
     await paired("lifeboat/heartbeat")
@@ -498,6 +498,20 @@ async def test_data_stored_without_shown_entities_loads(hass: HomeAssistant, wor
     assert await hass.config_entries.async_setup(entry.entry_id)
     assert entry.runtime_data.shown == []
     assert entry.runtime_data.primary.name == "noir"
+
+
+@pytest.mark.parametrize("status", ["waiting", "added_later"])
+async def test_a_stored_status_that_does_not_exist_any_more_keeps_the_watch_going(hass: HomeAssistant, world: World, phone, hass_storage: dict[str, Any], status: str) -> None:
+    primary = {"name": "noir", "host": "primary.test", "port": 8123, "router_host": None}
+    data = {"status": status, "down_since": None, "since": 1.0, "primary": primary, "pending": None}
+    hass_storage["lifeboat.standby"] = {"version": 1, "minor_version": 1, "key": "lifeboat.standby", "data": data}
+    entry = MockConfigEntry(domain="lifeboat", data={"role": "standby"}, options={"notify_actions": ["notify.phone"]})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await go_down(hass, world, 599)
+    assert not phone
+    await world.advance(hass, 1)
+    assert titles(phone) == ["noir is down"]
 
 
 async def test_listeners_hear_only_of_real_changes(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:

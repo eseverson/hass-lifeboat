@@ -38,7 +38,7 @@ def test_alerts_once() -> None:
 def test_open_port_is_not_an_outage() -> None:
     detector = paired()
     assert detector.evaluate(180, OPEN) is None
-    assert detector.status is Status.WAITING
+    assert detector.status is Status.UP
 
 
 def test_link_broken_at_900s_with_open_port() -> None:
@@ -119,14 +119,6 @@ def test_restored_down_since_never_affects_timing() -> None:
     assert down.down_since is None
 
 
-def test_restored_waiting_starts_over() -> None:
-    detector = OutageDetector(1000, Status.WAITING)
-    assert detector.evaluate(1599, CLOSED) is None
-    assert detector.status is Status.WAITING
-    assert detector.evaluate(1600, CLOSED) is Event.WENT_DOWN
-    assert detector.down_since == 1000
-
-
 def test_restored_link_broken_does_not_alert_again() -> None:
     detector = OutageDetector(1000, Status.LINK_BROKEN)
     assert detector.evaluate(9999, OPEN) is None
@@ -140,7 +132,7 @@ def test_router_returning_restarts_the_link_count() -> None:
     for now in (30, 500, 1000):
         assert detector.evaluate(now, NO_ROUTER) is None
     assert detector.evaluate(1015, OPEN) is None
-    assert detector.status is Status.WAITING
+    assert detector.status is Status.UP
     assert detector.evaluate(1914, OPEN) is None
     assert detector.evaluate(1915, OPEN) is Event.LINK_BROKE
 

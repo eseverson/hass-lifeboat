@@ -95,7 +95,6 @@ REASON_PART_MISSING: Final = "A part of it that had the label is missing. If tha
 # Why the standby keeps a device that is no target any more.
 KEPT_NOT_RUNNING: Final = "Still shared with the standby: its integration is not running on this server"
 KEPT_DISABLED: Final = "Still shared with the standby: it is disabled on this server"
-KEPT_PART_MISSING: Final = "Still shared with the standby: a part of it that had the label is missing. If that will not come back, give the device itself the label for a minute"
 KEPT_LABEL_CHANGED: Final = "Still shared with the standby: confirm the new label in Repairs"
 KEPT_NO_LABEL: Final = "Still shared with the standby: the label is missing, see Repairs"
 
@@ -215,7 +214,7 @@ def why_kept(hass: HomeAssistant, kind: Kind, device_id: str, carriers: Iterable
         return None
     if entry.disabled:
         return KEPT_DISABLED
-    return KEPT_PART_MISSING if find_missing(hass, carriers) else None
+    return REASON_PART_MISSING if find_missing(hass, carriers) else None
 
 
 def find_counted(hass: HomeAssistant, label: str, targets: list[Target], kept: Mapping[str, str], carriers: Mapping[str, list[str]], *, is_other_label: bool) -> list[Target]:
@@ -248,11 +247,6 @@ def _find_disabled(hass: HomeAssistant, label: str, targets: set[str]) -> list[T
         whole = _paired_device_id(hass, device) if device else part
         found.add(part if whole in targets else whole)
     return [Target(device_id, Kind.UNSUPPORTED, (), REASON_DISABLED) for device_id in found]
-
-
-def can_tell(hass: HomeAssistant, kind: Kind, device_id: str) -> bool:
-    """Whether a missing label, or a device that is gone, means what it seems to."""
-    return why_kept(hass, kind, device_id) is None
 
 
 def _is_control(entry: er.RegistryEntry) -> bool:

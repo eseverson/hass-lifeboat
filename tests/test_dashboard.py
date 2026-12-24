@@ -113,9 +113,8 @@ async def test_primary_is_green_while_heartbeats_arrive(hass: HomeAssistant, sta
     assert (card["type"], card["entity"], card["color"]) == ("tile", SENSOR, "green")
 
 
-@pytest.mark.parametrize("status", [Status.UNKNOWN, Status.WAITING])
-async def test_primary_is_a_plain_tile_without_a_recent_heartbeat(hass: HomeAssistant, standby: MockConfigEntry, status: Status) -> None:
-    card = primary_card(build(hass, [], "noir", status=status))
+async def test_primary_is_a_plain_tile_without_a_recent_heartbeat(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    card = primary_card(build(hass, [], "noir", status=Status.UNKNOWN))
     assert card["type"] == "tile" and "color" not in card
 
 

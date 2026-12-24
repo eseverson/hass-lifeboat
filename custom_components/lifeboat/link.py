@@ -5,7 +5,7 @@ import logging
 from asyncio import sleep
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from datetime import datetime
 from itertools import count
 from typing import Any, Self
@@ -64,8 +64,6 @@ class HelloInfo:
     """What the standby said about itself."""
 
     protocol: int = 0
-    ha_version: str = ""
-    integrations: list[str] = field(default_factory=list)
     matter_fabric: str | None = None
     matter_label: str | None = None
 

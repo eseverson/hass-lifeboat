@@ -8,7 +8,7 @@ from homeassistant.components import websocket_api
 from homeassistant.components.lock import CONF_DEFAULT_CODE
 from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import STATE_UNAVAILABLE, __version__
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CoreState, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
@@ -74,16 +74,7 @@ async def ws_hello(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         return
     await watcher.async_hello(Primary(msg["primary_name"], msg["primary_host"], msg["primary_port"], msg["router_host"]))
     fabric, label = await async_fabric(hass)
-    connection.send_result(
-        msg["id"],
-        {
-            "protocol": PROTOCOL,
-            "ha_version": __version__,
-            "integrations": sorted({entry.domain for entry in hass.config_entries.async_entries() if entry.state is ConfigEntryState.LOADED}),
-            "matter_fabric": fabric,
-            "matter_label": label,
-        },
-    )
+    connection.send_result(msg["id"], {"protocol": PROTOCOL, "matter_fabric": fabric, "matter_label": label})
 
 
 @websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/heartbeat"}))

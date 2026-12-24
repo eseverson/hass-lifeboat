@@ -16,7 +16,7 @@ from homeassistant.helpers.event import async_call_later
 from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, REASON_UPDATE, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
-from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, can_tell, find_pairing, may_remove, slots
+from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, find_pairing, may_remove, slots, why_kept
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ class MatterSharing(ABC):
     def _names(self, device_ids: list[str]) -> str: ...
 
     @abstractmethod
-    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, device_id: str | None = None) -> None: ...
+    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None: ...
 
     @abstractmethod
     def _clear_issue(self, issue_id: str) -> None: ...
@@ -280,7 +280,7 @@ class MatterSharing(ABC):
             _LOGGER.warning("%s: a pairing of the standby may remain on the device, because it was never clear which one it is", self._name(device_id))
             return
         # Without Matter running, the device may only be out of sight.
-        if dr.async_get(self.hass).async_get(device_id) is None and can_tell(self.hass, Kind.MATTER, device_id):
+        if dr.async_get(self.hass).async_get(device_id) is None and why_kept(self.hass, Kind.MATTER, device_id) is None:
             return
         pairings = await self._read_pairings(device_id)
         held = records[device_id]

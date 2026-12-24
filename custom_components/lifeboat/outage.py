@@ -14,7 +14,6 @@ class Status(StrEnum):
 
     UNKNOWN = "unknown"  # Never paired, so it never alerts.
     UP = "up"
-    WAITING = "waiting"  # Heartbeats are overdue, but the primary still answers.
     DOWN = "down"
     LINK_BROKEN = "link_broken"  # The primary answers but has not sent heartbeats for a long time.
 
@@ -100,7 +99,6 @@ class OutageDetector:
         if now - max(self._last_heartbeat, self._router_back) >= LINK_BROKEN_AFTER:
             self.status = Status.LINK_BROKEN
             return Event.LINK_BROKE
-        self.status = Status.WAITING
         return None
 
     def _evaluate_down(self, now: float, probe: Probe) -> Event | None:

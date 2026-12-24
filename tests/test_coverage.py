@@ -707,7 +707,7 @@ async def test_a_labeled_part_of_a_bridge_that_drops_out_is_lost(house: Househol
     house.home.devices.async_remove_device(part)
     await house.keeper.reconcile()
     assert (state(house).state, state(house).attributes["total"]) == ("0", 1)
-    reason = "Still shared with the standby: a part of it that had the label is missing. If that will not come back, give the device itself the label for a minute"
+    reason = "A part of it that had the label is missing. If that will not come back, give the device itself the label for a minute"
     assert verdict(house, "The bridge") == (False, reason)
     await clock.advance(15 * MINUTES + 1)
     assert house.issue(f"coverage_lost_{bridge}").translation_placeholders == {"device": "The bridge", "reason": reason}

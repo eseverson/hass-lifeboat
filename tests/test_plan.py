@@ -10,7 +10,7 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import async_get_integration
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.plan import Adopted, Changes, Kind, Pairings, SlotDecision, Target, can_tell, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots
+from custom_components.lifeboat.plan import Adopted, Changes, Kind, Pairings, SlotDecision, Target, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots, why_kept
 
 from .home import Home
 
@@ -286,17 +286,17 @@ def test_a_missing_label_means_something_only_while_the_device_can_be_seen(home:
     plug = home.device("mqtt", "plug")
     home.entity("switch.plug", "mqtt")
     entry = home.entry("mqtt")
-    assert not can_tell(home.hass, Kind.MQTT, plug)
-    assert not can_tell(home.hass, Kind.MQTT, "gone")
+    assert why_kept(home.hass, Kind.MQTT, plug)
+    assert why_kept(home.hass, Kind.MQTT, "gone")
     entry.mock_state(home.hass, ConfigEntryState.LOADED)
-    assert can_tell(home.hass, Kind.MQTT, plug)
-    assert can_tell(home.hass, Kind.MQTT, "switch.plug")
-    assert can_tell(home.hass, Kind.MQTT, "gone")
-    assert not can_tell(home.hass, Kind.MATTER, plug)
+    assert why_kept(home.hass, Kind.MQTT, plug) is None
+    assert why_kept(home.hass, Kind.MQTT, "switch.plug") is None
+    assert why_kept(home.hass, Kind.MQTT, "gone") is None
+    assert why_kept(home.hass, Kind.MATTER, plug)
     home.devices.async_update_device(plug, disabled_by=dr.DeviceEntryDisabler.USER)
     home.entities.async_update_entity("switch.plug", disabled_by=er.RegistryEntryDisabler.USER)
-    assert not can_tell(home.hass, Kind.MQTT, plug)
-    assert not can_tell(home.hass, Kind.MQTT, "switch.plug")
+    assert why_kept(home.hass, Kind.MQTT, plug)
+    assert why_kept(home.hass, Kind.MQTT, "switch.plug")
     entry.mock_state(home.hass, ConfigEntryState.NOT_LOADED)
 
 

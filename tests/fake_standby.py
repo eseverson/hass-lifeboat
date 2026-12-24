@@ -19,7 +19,7 @@ class FakeStandby:
         self.received: list[dict[str, Any]] = []
         self.connections = 0
         # Replies by command type: a result dict, an error code, None for no reply at all, a future with one of these for later, or a function that takes the message and returns one of all these.
-        self.replies: dict[str, dict[str, Any] | str | Awaitable[Any] | Callable[[dict[str, Any]], Any] | None] = {"lifeboat/hello": {"protocol": 1, "ha_version": "2026.12.3", "integrations": ["matter"], "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "added_later": 1}}
+        self.replies: dict[str, dict[str, Any] | str | Awaitable[Any] | Callable[[dict[str, Any]], Any] | None] = {"lifeboat/hello": {"protocol": 1, "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "added_later": 1}}
         self.silent_auth = False
         self._sockets: list[web.WebSocketResponse] = []
         self._late: set[asyncio.Task[None]] = set()

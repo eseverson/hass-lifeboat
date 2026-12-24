@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.components import frontend
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import EVENT_CALL_SERVICE, EVENT_STATE_CHANGED, __version__
+from homeassistant.const import EVENT_CALL_SERVICE, EVENT_STATE_CHANGED
 from homeassistant.core import CoreState, Event, HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -46,12 +46,7 @@ async def test_commands_need_an_administrator(hass: HomeAssistant, standby: Mock
 async def test_hello(hass: HomeAssistant, primary) -> None:
     reply = await primary(HELLO)
     assert reply["success"]
-    result = reply["result"]
-    assert result["protocol"] == 1
-    assert result["ha_version"] == __version__
-    assert "lifeboat" in result["integrations"]
-    assert result["matter_fabric"] is None
-    assert result["matter_label"] is None
+    assert reply["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None}
 
 
 @pytest.mark.parametrize(
@@ -72,7 +67,6 @@ async def test_hello_names_the_matter_controller(hass: HomeAssistant, primary, l
         result = (await primary(HELLO))["result"]
     matter.mock_state(hass, ConfigEntryState.NOT_LOADED)
     assert (result["matter_fabric"], result["matter_label"]) == ("0000000000000ABC", expected)
-    assert "matter" in result["integrations"]
 
 
 async def test_unknown_fields_are_ignored(primary) -> None:
