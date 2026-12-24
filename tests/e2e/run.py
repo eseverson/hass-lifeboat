@@ -2,15 +2,16 @@
 
 Runs on a developer machine and drives everything on a throwaway Docker host over SSH (default `cachy`, which needs passwordless sudo):
 
-    uv run --no-project --with aiohttp --with aiomqtt tests/e2e/run.py [--fast]
+    uv run --no-project --with aiohttp --with aiomqtt tests/e2e/run.py [--fast] [--esphome]
 
 The containers come from compose.yml. This script reaches them through SSH port forwards, and the standby's notifications come back through a reverse forward to a stub here. Everything it creates on the host is removed at the end, also after a failure or Ctrl-C; images stay.
 
---fast installs the integration with shortened timing constants. --screenshots DIR also operates the standby's page in a phone-sized Chromium (add `--with playwright`). --logs DIR keeps the container logs.
+--fast installs the integration with shortened timing constants. --esphome adds two ESPHome devices on ESPHome's host platform, one of which must not be shared. --screenshots DIR also operates the standby's page in a phone-sized Chromium (add `--with playwright`). --logs DIR keeps the container logs.
 """
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import io
 import json
@@ -42,6 +43,45 @@ WORK = PREFIX
 
 PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT = 8123, 8124, 5580, 5581, 1883
 LIGHT_PORT, NOTIFY_PORT = 5540, 8199
+ESPHOME_PORTS = {"switch": 6053, "serial": 6054}
+
+ESPHOME_DEVICE = """\
+esphome:
+  name: e2e-{kind}
+  friendly_name: E2E {kind}
+
+host:
+  mac_address: "02:00:00:00:e2:{number:02d}"
+
+logger:
+  level: DEBUG
+
+api:
+  port: {port}
+  encryption:
+    key: "{key}"
+
+switch:
+  - platform: template
+    name: Relay
+    optimistic: true
+    on_turn_on:
+      - logger.log: "relay is now ON"
+    on_turn_off:
+      - logger.log: "relay is now OFF"
+"""
+# Any port would do: it only has to be there for the device to offer it.
+SERIAL_PROXY = """
+uart:
+  id: port
+  port: /dev/null
+  baud_rate: 115200
+
+serial_proxy:
+  - uart_id: port
+    name: port one
+    port_type: ttl
+"""
 
 # What --fast replaces in the installed const.py, in seconds. The grace periods still have to outlast a restart of Home Assistant.
 FAST = {
@@ -96,8 +136,11 @@ notify:
 LIGHT = {"entity_id": "light.porch_lamp", "name": "Porch lamp", "area": "Porch"}
 LOCK = {"entity_id": "lock.side_entrance", "name": "Side door", "area": "Hallway"}
 BUTTON = {"entity_id": "button.feed_the_cat", "name": "Cat feeder", "area": "Kitchen"}
+RELAY = {"entity_id": "switch.garage_relay", "name": "Garage relay", "area": "Garage"}
+SERIAL = {"entity_id": "switch.cellar_serial", "name": "Cellar serial", "area": "Cellar"}
 # By name, how the coverage sensor on the primary has to say each was tested.
-EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored"}
+EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored", RELAY["name"]: "live"}
+REFUSED = {SERIAL["name"]: "Serial adapter: a second connection could take it away from this server"}
 
 MQTT_DEVICES = {
     "lock": {
@@ -184,12 +227,12 @@ true""",
             shielded=True,
         ).split()
 
-    def preflight(self) -> None:
+    def preflight(self, more_ports: tuple[int, ...] = ()) -> None:
         """Fail before anything is created if the host is not free."""
         if left := self.leftovers():
             raise Abort(f"{self.name} already has {', '.join(left)}: another run is going on, or one was killed. Remove them, or start with --clean.")
         listening = self.run("ss -Htuln")
-        wanted = (PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT, LIGHT_PORT, NOTIFY_PORT)
+        wanted = (PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT, LIGHT_PORT, NOTIFY_PORT, *more_ports)
         taken = sorted({port for port in wanted for line in listening.splitlines() if line.split()[4].endswith(f":{port}")})
         if taken:
             raise Abort(f"Ports {', '.join(map(str, taken))} are already in use on {self.name}")
@@ -437,12 +480,12 @@ class HomeAssistant:
         await self.ws("config/device_registry/update", device_id=device_id, labels=labels)
 
 
-async def name_on_primary(primary: HomeAssistant, platform: str, domain: str, wanted: dict) -> str:
-    """Give the one device of that platform and domain a name, an area and an entity ID of the user's own."""
+async def name_on_primary(primary: HomeAssistant, platform: str, domain: str, wanted: dict, current: str = "") -> str:
+    """Give a device of that platform and domain a name, an area and an entity ID of the user's own. current tells several apart."""
 
     async def find():
         entities, _, _ = await primary.registries()
-        return next((entry for entry in entities if entry["platform"] == platform and entry["entity_id"].startswith(f"{domain}.")), None)
+        return next((entry for entry in entities if entry["platform"] == platform and entry["entity_id"].startswith(f"{domain}.{current}")), None)
 
     entry = await until(find, 90)
     require(entry, f"primary has the {platform} {domain}")
@@ -470,9 +513,10 @@ async def fabrics(primary: HomeAssistant, device_id: str) -> list[str]:
     return sorted(fabric["fabric_label"] or "" for fabric in diagnostics["active_fabrics"])
 
 
-async def coverage(primary: HomeAssistant, devices: list[dict], limit: float, when: str) -> None:
-    """Require the sensor on the primary to count exactly these devices, all covered, each by its own kind of evidence."""
+async def coverage(primary: HomeAssistant, devices: list[dict], limit: float, when: str, refused: tuple[dict, ...] = ()) -> None:
+    """Require the sensor on the primary to count exactly these devices: the first covered, each by its own kind of evidence, the refused not covered, with the reason."""
     wanted = {device["name"]: EVIDENCE[device["name"]] for device in devices}
+    reasons = {device["name"]: REFUSED[device["name"]] for device in refused}
     last = None
 
     async def probe():
@@ -480,9 +524,11 @@ async def coverage(primary: HomeAssistant, devices: list[dict], limit: float, wh
         last = await primary.state("sensor.lifeboat_coverage")
         attributes = last["attributes"]
         found = {device["name"]: device["evidence"] for device in attributes["devices"] if device["covered"]}
-        return (last["state"], attributes["total"], found) == (str(len(wanted)), len(wanted), wanted)
+        others = {device["name"]: device["reason"] for device in attributes["devices"] if not device["covered"]}
+        return (last["state"], attributes["total"], found, others) == (str(len(wanted)), len(wanted) + len(reasons), wanted, reasons)
 
-    require(await until(probe, max(limit, 1), 3), f"coverage {when}: {len(wanted)} of {len(wanted)}, {wanted}", last)
+    what = f"coverage {when}: {len(wanted)} of {len(wanted) + len(reasons)}, {wanted}" + (f", refused {reasons}" if reasons else "")
+    require(await until(probe, max(limit, 1), 3), what, last)
 
 
 async def lose_the_light(host: Host, primary: HomeAssistant, standby: HomeAssistant, light_id: str) -> None:
@@ -525,14 +571,113 @@ async def lose_the_light(host: Host, primary: HomeAssistant, standby: HomeAssist
     check(await until(cleared, 30), "and the repair issue is gone")
 
 
+# ESPHome.
+
+
+async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssistant, notifications: Notifications, key: str, page) -> None:
+    """A device the standby connects to with an entry of its own, and one it must leave alone."""
+
+    async def entries(instance: HomeAssistant) -> list[dict]:
+        return await instance.ws("config_entries/get", domain="esphome")
+
+    async def running(kind: str):
+        return "setup() finished successfully" in await host.logs(f"esphome-{kind}")
+
+    async def device_says(state: str) -> int:
+        return (await host.logs("esphome-switch")).count(f"relay is now {state}")
+
+    async def operate(instance: HomeAssistant, wanted: str) -> None:
+        before = await device_says(wanted.upper())
+        await instance.call(f"switch.turn_{wanted}", RELAY["entity_id"])
+
+        async def reached():
+            return await device_says(wanted.upper()) > before
+
+        check(await until(reached, 30), f"{instance.label} turns the relay {wanted}, says the device's log")
+
+    log("--- ESPHome: adding the devices to the primary")
+    ids = {}
+    for kind, port in ESPHOME_PORTS.items():
+        require(await until(lambda kind=kind: running(kind), 900, 5), f"the ESPHome {kind} device is compiled and running")
+        await primary.flow("esphome", {"host": "127.0.0.1", "port": port}, {"noise_psk": key})
+    for kind, wanted in (("switch", RELAY), ("serial", SERIAL)):
+        ids[kind] = await name_on_primary(primary, "esphome", "switch", wanted, current=f"e2e_{kind}")
+    (mine,) = [entry for entry in await entries(primary) if entry["title"] == "E2E switch"]
+    check(await entries(standby) == [], "the standby has no ESPHome entry yet", await entries(standby))
+
+    log("--- ESPHome: labeling both")
+    await primary.add_label(ids["switch"], ["critical"])
+    await primary.add_label(ids["serial"], ["critical"])
+    require(await mirrored(standby, "esphome", "switch", RELAY, 180), "the relay reached the standby")
+    await coverage(primary, [LOCK, BUTTON, RELAY], 180, "with the ESPHome devices labeled", refused=(SERIAL,))
+    found = await entries(standby)
+    check([(entry["title"], entry["state"]) for entry in found] == [("E2E switch", "loaded")], "the standby has its own entry for the relay, and none for the serial adapter", found)
+
+    async def shown():
+        return RELAY["entity_id"] in await standby.page()
+
+    check(await until(shown, 60), "the standby's page lists the relay")
+    if page:
+        await page.shot("esphome")
+
+    for instance, other, wanted in ((standby, primary, "on"), (primary, standby, "off")):
+        await operate(instance, wanted)
+        check(await other.state_is(RELAY["entity_id"], wanted), f"{other.label} sees the relay {wanted}")
+
+    log("--- ESPHome: killing the primary")
+    count = len(notifications.received)
+    await host.arun(f"docker kill {PREFIX}-ha-primary")
+
+    async def told(title: str):
+        return title in notifications.titles(count)
+
+    check(await until(lambda: told("Home is down"), 400), "the 'down' alert arrives", notifications.titles(count))
+    await operate(standby, "on")
+    await operate(standby, "off")
+    await host.arun(f"docker start {PREFIX}-ha-primary")
+    check(await until(lambda: told("Home is back"), 400), "and the 'back' message", notifications.titles(count))
+    check(await primary.state_is(RELAY["entity_id"], "off", 180), "primary has the relay again")
+
+    log("--- ESPHome: taking the labels off")
+    await primary.add_label(ids["switch"], [])
+    await primary.add_label(ids["serial"], [])
+
+    async def released():
+        entities, _, _ = await standby.registries()
+        return await entries(standby) == [] and not any(entry["platform"] == "esphome" for entry in entities)
+
+    check(await until(released, 300, 5), "the standby's entry and entities are gone", await entries(standby))
+    await coverage(primary, [LOCK, BUTTON], 180, "after unlabeling the ESPHome devices")
+    # A new connection, which the device only accepts with the key it had.
+    async with primary.session.post(f"{primary.url}/api/config/config_entries/entry/{mine['entry_id']}/reload", headers=primary._headers) as response:
+        check(response.status == 200, "the primary reloads its own entry", response.status)
+
+    async def connected():
+        state = await primary.state(RELAY["entity_id"])
+        return state and state["state"] in ("on", "off")
+
+    check(await until(connected, 90), "and connects with the same key")
+    await operate(primary, "on")
+    await operate(primary, "off")
+
+    for service in ("ha-primary", "ha-standby", "esphome-switch", "esphome-serial"):
+        check(key not in await host.logs(service), f"the key is not in the log of {service}")
+
+
 # The rig.
 
 
-def stage(directory: Path, host: Host, fast: bool) -> None:
+def stage(directory: Path, host: Host, fast: bool, key: str | None) -> None:
     """Everything the host needs: compose file, configurations and the integration."""
     shutil.copy(Path(__file__).with_name("compose.yml"), directory)
     interface = re.search(r" dev (\S+)", host.run("ip route show default"))[1]
-    (directory / ".env").write_text(f"MATTER_IFACE={interface}\n")
+    (directory / ".env").write_text(f"MATTER_IFACE={interface}\n" + ("COMPOSE_PROFILES=esphome\n" if key else ""))
+    if key:
+        for number, (kind, port) in enumerate(ESPHOME_PORTS.items(), 1):
+            device = directory / "esphome" / kind
+            device.mkdir(parents=True)
+            text = ESPHOME_DEVICE.format(kind=kind, number=number, port=port, key=key)
+            (device / "device.yaml").write_text(text + (SERIAL_PROXY if kind == "serial" else ""))
     (directory / "mosquitto.conf").write_text(f"listener {MQTT_PORT} 127.0.0.1\nallow_anonymous true\n")
     (directory / "mosquitto.conf").chmod(0o644)
     for folder, name, port in (("primary", "Home", PRIMARY_PORT), ("standby", "Lifeboat", STANDBY_PORT)):
@@ -551,7 +696,7 @@ def stage(directory: Path, host: Host, fast: bool) -> None:
             (installed / "const.py").write_text(constants)
 
 
-async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices: Devices, notifications: Notifications, session: aiohttp.ClientSession) -> None:
+async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices: Devices, notifications: Notifications, session: aiohttp.ClientSession, key: str | None) -> None:
     timing = FAST if args.fast else {}
     down_after = timing.get("DOWN_AFTER", 180)
     primary = HomeAssistant(session, "primary", tunnel.url(PRIMARY_PORT))
@@ -766,6 +911,9 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     if page:
         await page.shot("after-unlabel")
 
+    if key:
+        await esphome_devices(host, primary, standby, notifications, key, page)
+
     log("--- Nothing left to complain about")
     for instance, service in ((primary, "ha-primary"), (standby, "ha-standby")):
         issues = [issue["issue_id"] for issue in (await instance.ws("repairs/list_issues"))["issues"] if issue["domain"] == "lifeboat"]
@@ -906,10 +1054,11 @@ class Page:
         check(await standby.state_is(LIGHT["entity_id"], "off", 15), "and off again")
 
 
-async def collect_logs(host: Host, notifications: Notifications, directory: Path) -> None:
+async def collect_logs(host: Host, notifications: Notifications, directory: Path, esphome: bool) -> None:
     log("Collecting the container logs")
     directory.mkdir(parents=True, exist_ok=True)
-    for service in ("ha-primary", "ha-standby", "matter-primary", "matter-standby", "light", "mosquitto"):
+    more = tuple(f"esphome-{kind}" for kind in ESPHOME_PORTS) if esphome else ()
+    for service in ("ha-primary", "ha-standby", "matter-primary", "matter-standby", "light", "mosquitto", *more):
         with contextlib.suppress(Exception):
             (directory / f"{service}.log").write_text(await host.logs(service))
     (directory / "notifications.json").write_text(json.dumps(notifications.received, indent=2))
@@ -927,12 +1076,14 @@ async def run(args: argparse.Namespace) -> None:
     host = Host(args.host)
     if args.clean:
         host.clean()
-    host.preflight()
+    host.preflight(tuple(ESPHOME_PORTS.values()) if args.esphome else ())
+    # Made for this run alone, like the passwords.
+    key = base64.b64encode(secrets.token_bytes(32)).decode() if args.esphome else None
     notifications = Notifications()
     stub_port = await notifications.start()
     tunnel = None
     with tempfile.TemporaryDirectory() as directory:
-        stage(Path(directory), host, args.fast)
+        stage(Path(directory), host, args.fast, key)
         host.claim()
         # From here on the host has something of this run's, so nothing may get between an interrupt and the cleanup.
         try:
@@ -941,13 +1092,13 @@ async def run(args: argparse.Namespace) -> None:
             devices = Devices(tunnel.ports[MQTT_PORT])
             try:
                 async with aiohttp.ClientSession() as session:
-                    await scenario(args, host, tunnel, devices, notifications, session)
+                    await scenario(args, host, tunnel, devices, notifications, session, key)
             finally:
                 await devices.stop()
         finally:
             try:
                 if args.logs:
-                    await collect_logs(host, notifications, args.logs)
+                    await collect_logs(host, notifications, args.logs, args.esphome)
             finally:
                 try:
                     remove_everything(host)
@@ -960,6 +1111,7 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="cachy", help="SSH name of the Docker host")
     parser.add_argument("--fast", action="store_true", help="shortened timing constants")
+    parser.add_argument("--esphome", action="store_true", help="also two ESPHome devices on the host platform")
     parser.add_argument("--clean", action="store_true", help="first remove what a killed run left behind")
     parser.add_argument("--screenshots", type=Path, metavar="DIR")
     parser.add_argument("--logs", type=Path, metavar="DIR")

@@ -7,6 +7,14 @@ x-home-assistant: &home-assistant
   # Docker's 10 s would kill Home Assistant before it has stopped.
   stop_grace_period: 4m
 
+# Compiled from its YAML and then run as a program on this host; only with --esphome.
+x-esphome: &esphome
+  image: ghcr.io/esphome/esphome:2026.12.2
+  network_mode: host
+  profiles: [esphome]
+  entrypoint: ["sh", "-c", "esphome compile device.yaml && exec .esphome/build/*/.pioenvs/*/program"]
+  working_dir: /config
+
 x-matter: &matter
   image: ghcr.io/matter-js/matterjs-server:1.6.2
   network_mode: host
@@ -54,6 +62,19 @@ services:
     command: sh -c "test -d node_modules/@matter/examples || npm install --no-audit --no-fund @matter/examples@0.15.6 && exec npx matter-device --storage-path=/app/store"
     volumes:
       - light:/app
+
+  esphome-switch:
+    <<: *esphome
+    container_name: lifeboat-e2e-esphome-switch
+    volumes:
+      - ./esphome/switch:/config
+
+  # Has a serial proxy, which only one connection can use.
+  esphome-serial:
+    <<: *esphome
+    container_name: lifeboat-e2e-esphome-serial
+    volumes:
+      - ./esphome/serial:/config
 
 volumes:
   matter-primary:
