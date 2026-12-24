@@ -607,6 +607,28 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     if page:
         await page.operate(devices, primary)
 
+    log("--- Restarting the standby while the primary says nothing")
+    # A paused Home Assistant still has its port open, so this holds back the heartbeats for as long as it takes to look.
+    await host.arun(f"docker pause {PREFIX}-ha-primary")
+    try:
+        await host.arun(f"docker restart {PREFIX}-ha-standby", timeout=600)
+        require(await until(lambda: standby.state("binary_sensor.lifeboat_primary"), 300), "the restarted standby has its sensor")
+        check(await standby.state_is("binary_sensor.lifeboat_primary", "unknown", 5), "it does not call the primary connected before hearing from it")
+        check('"color": "green"' not in await standby.page(), "and the page has no green tile")
+        if page:
+            await page.shot("restarted")
+            check(await page.tile("Home").filter(has_text="Unknown").count() == 1, "the tile reads Unknown")
+    finally:
+        await host.arun(f"docker unpause {PREFIX}-ha-primary")
+    check(await standby.state_is("binary_sensor.lifeboat_primary", "on", 120), "the next heartbeat makes it connected")
+
+    async def green():
+        return '"color": "green"' in await standby.page()
+
+    check(await until(green, 30), "and the tile green")
+    if page:
+        await page.shows("hui-tile-card", "Connected", "the open page follows")
+
     check(notifications.received == [], "nothing was notified during setup", notifications.titles())
 
     log("--- Killing the primary")
@@ -759,9 +781,10 @@ class Page:
         widths = [round((await tile.bounding_box())["width"]) for tile in await self.page.locator("hui-tile-card:visible").all()]
         check(widths and min(widths) > 340, "every tile takes the width of the phone", widths)
 
-    async def check_question(self, question: str) -> None:
+    async def check_question(self, question: str, area: str) -> None:
         check(await self.page.get_by_text(question, exact=True).is_visible(), f"the dialog asks '{question}'")
         check(await self.page.get_by_text("Are you sure").count() == 0, "and does not also ask 'Are you sure'")
+        check(await self.page.locator("dialog-box").get_by_text(area, exact=True).is_visible(), f"and says where: {area}")
 
     def tile(self, name: str):
         return self.page.locator("hui-tile-card:visible").filter(has_text=name).first
@@ -786,7 +809,7 @@ class Page:
         asked = await self.tap(LOCK["name"])
         check(asked, "tapping the locked lock asks for confirmation")
         if asked:
-            await self.check_question(f"Unlock {LOCK['name']}?")
+            await self.check_question(f"Unlock {LOCK['name']}?", LOCK["area"])
             await self.capture("confirm-unlock", full_page=False)
             await self.answer("Cancel")
             # Had Cancel unlocked, the next tap would not ask and there would be no button to confirm with.
@@ -804,7 +827,7 @@ class Page:
         asked = await self.tap(BUTTON["name"])
         check(asked, "tapping the button asks for confirmation")
         if asked:
-            await self.check_question(f"Press {BUTTON['name']}?")
+            await self.check_question(f"Press {BUTTON['name']}?", BUTTON["area"])
             await self.capture("confirm-button", full_page=False)
             await self.answer("Cancel")
             await self.tap(BUTTON["name"])
