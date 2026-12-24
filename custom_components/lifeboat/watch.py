@@ -19,7 +19,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
-from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DASHBOARD_PATH, DOMAIN, EVALUATE_INTERVAL, NOTIFY_RETRY, NOTIFY_TIMEOUT, ROUTER_PORT
+from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DASHBOARD_PATH, DOMAIN, DOWN_AFTER, EVALUATE_INTERVAL, NOTIFY_RETRY, NOTIFY_TIMEOUT, ROUTER_PORT
 from .outage import Event, OutageDetector, Probe, Status
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,8 +94,8 @@ class Watcher:
         # Wall-clock copy of the detector's down_since, which is on the monotonic clock.
         self._down_since: float | None = None
         self._detector = OutageDetector(monotonic())
-        # A status restored from storage says nothing about now, until there is a heartbeat or the detector concludes something itself.
-        self._stale = False
+        # When the primary was last heard from, on the monotonic clock. None since this start or its latest goodbye.
+        self._heard: float | None = None
         self._store = standby_store(hass)
         self._saved: dict[str, Any] | None = None
         # The alert still being sent: its payload and the actions that have not accepted it.
@@ -112,8 +112,10 @@ class Watcher:
 
     @property
     def visible_status(self) -> Status:
-        """What the user is shown. The exception to staleness is an outage, which goes on until the primary is heard from."""
-        return Status.UNKNOWN if self._stale and self.status is not Status.DOWN else self.status
+        """What the user is shown. UP takes a recent heartbeat: the detector keeps it where it concludes nothing, as without the router or after a goodbye. An outage and a broken link stay until the primary is heard from."""
+        if self.status in (Status.DOWN, Status.LINK_BROKEN):
+            return self.status
+        return Status.UP if self._heard is not None and monotonic() - self._heard < DOWN_AFTER else Status.UNKNOWN
 
     async def async_start(self) -> None:
         """Resume from storage and start the evaluation loop."""
@@ -125,7 +127,6 @@ class Watcher:
             self.shown = data.get("shown", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), Status(data["status"]), self._down_since)
-            self._stale = True
             pending = data.get("pending")
         self._notified = self._listened_to()
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=EVALUATE_INTERVAL)))
@@ -150,12 +151,14 @@ class Watcher:
         await self._async_save()
 
     async def async_heartbeat(self) -> None:
-        self._stale = False
-        await self._async_apply(self._detector.heartbeat(monotonic()))
+        self._heard = monotonic()
+        await self._async_apply(self._detector.heartbeat(self._heard))
 
     @callback
     def async_goodbye(self) -> None:
         self._detector.goodbye(monotonic())
+        self._heard = None
+        self._notify()
 
     async def _async_tick(self, _now: datetime | None) -> None:
         if (primary := self.primary) is None:
@@ -181,7 +184,6 @@ class Watcher:
                 self.since = now
         # Alert before any await, so a change that arrives meanwhile cannot be announced first and then overtaken by this one.
         if event is not None:
-            self._stale = False
             self._announce(event, outage_started, now)
         self._notify()
         await self._async_save()

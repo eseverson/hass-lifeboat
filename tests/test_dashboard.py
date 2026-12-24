@@ -164,61 +164,124 @@ async def test_the_primary_name_is_only_text(hass: HomeAssistant, standby: MockC
     assert alert(hass, card) == f"{' '.join(name.split())} is down."
 
 
-async def test_open_page_follows_the_primary(hass: HomeAssistant, standby: MockConfigEntry, primary, world: World, freezer) -> None:
+class OpenPage:
+    """The page as a browser left open would come to show it."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self.events = async_capture_events(hass, "lovelace_updated")
+        self.seen = 0
+
+    async def card(self) -> dict[str, Any]:
+        """The primary's card, once the page is up to date."""
+        await settle(self.hass)
+        return primary_card(await self.hass.data[LOVELACE_DATA].dashboards["lifeboat"].async_load(False))
+
+    async def reloaded(self) -> dict[str, Any]:
+        """The card, having made sure that the browser was told of one change since the last time."""
+        await settle(self.hass)
+        assert updates(self.events) == self.seen + 1
+        self.seen += 1
+        return await self.card()
+
+
+def green(card: dict[str, Any]) -> bool:
+    return card["type"] == "tile" and card.get("color") == "green"
+
+
+def gray(card: dict[str, Any]) -> bool:
+    return card["type"] == "tile" and "color" not in card
+
+
+@pytest.fixture
+def clock(world: World, freezer):
+    """Stop the clock at the world's time before the standby is set up, so that its timers count from there."""
     freezer.move_to(dt_util.utc_from_timestamp(world.wall))
+
+
+@pytest.fixture
+async def page(hass: HomeAssistant, clock, standby: MockConfigEntry, primary) -> OpenPage:
+    """An open page of a standby that has just heard from its primary, at 16:05 local time."""
     async_mock_service(hass, "notify", "phone")
-    events = async_capture_events(hass, "lovelace_updated")
-    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
-
-    async def card() -> dict[str, Any]:
-        await settle(hass)
-        return primary_card(await dashboard.async_load(False))
-
+    page = OpenPage(hass)
     await primary(HELLO)
-    assert (await card())["type"] == "tile"
     await primary("lifeboat/heartbeat")
-    assert (await card())["color"] == "green"
+    assert green(await page.card())
+    page.seen = updates(page.events)
+    return page
 
+
+async def go_down(hass: HomeAssistant, world: World) -> None:
     world.open_hosts.discard("primary.test")
-    seen = updates(events)
     await world.advance(hass, 180)
-    assert alert(hass, await card()) == "noir is down since 16:05."
-    assert updates(events) == seen + 1
 
-    # A restarted standby keeps the start of the outage.
+
+async def restart(hass: HomeAssistant, standby: MockConfigEntry, world: World) -> None:
     world.mono = 5.0
     assert await hass.config_entries.async_reload(standby.entry_id)
     await hass.async_block_till_done()
-    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
-    assert alert(hass, await card()) == "noir is down since 16:05."
 
-    # The day is added when it is no longer today.
-    seen = updates(events)
+
+async def test_open_page_turns_green_with_the_first_heartbeat(hass: HomeAssistant, standby: MockConfigEntry, primary) -> None:
+    page = OpenPage(hass)
+    await primary(HELLO)
+    assert gray(await page.card())
+    await primary("lifeboat/heartbeat")
+    assert green(await page.card())
+
+
+async def test_open_page_turns_to_the_down_alert_and_back(hass: HomeAssistant, page: OpenPage, primary, world: World) -> None:
+    await go_down(hass, world)
+    assert alert(hass, await page.reloaded()) == "noir is down since 16:05."
+    await primary("lifeboat/heartbeat")
+    assert green(await page.reloaded())
+
+
+async def test_down_alert_keeps_its_start_across_a_restart(hass: HomeAssistant, standby: MockConfigEntry, page: OpenPage, world: World) -> None:
+    await go_down(hass, world)
+    await restart(hass, standby, world)
+    assert alert(hass, await page.card()) == "noir is down since 16:05."
+
+
+async def test_open_page_adds_the_day_at_midnight(hass: HomeAssistant, page: OpenPage, world: World, freezer) -> None:
+    await go_down(hass, world)
+    await page.reloaded()
     freezer.move_to(dt_util.utc_from_timestamp(at("2026-12-24 00:00:01")))
     async_fire_time_changed(hass, dt_util.utcnow())
-    assert alert(hass, await card()) == "noir is down since 16:05 on December 23."
-    assert updates(events) == seen + 1
+    assert alert(hass, await page.reloaded()) == "noir is down since 16:05 on December 23."
 
+
+async def test_open_page_drops_the_green_when_heartbeats_stop(hass: HomeAssistant, page: OpenPage, world: World) -> None:
+    await world.advance(hass, 180)
+    assert gray(await page.reloaded())
+
+
+async def test_open_page_drops_the_green_without_the_router(hass: HomeAssistant, page: OpenPage, world: World) -> None:
+    world.open_hosts.clear()
+    await world.advance(hass, 180)
+    assert gray(await page.reloaded())
+
+
+async def test_open_page_drops_the_green_at_a_goodbye(hass: HomeAssistant, page: OpenPage, primary) -> None:
+    await primary("lifeboat/goodbye")
+    assert gray(await page.reloaded())
     await primary("lifeboat/heartbeat")
-    assert (await card())["color"] == "green"
+    assert green(await page.reloaded())
 
-    # A restarted standby does not call it connected until it hears from it again.
-    world.open_hosts.add("primary.test")
-    world.mono = 5.0
-    assert await hass.config_entries.async_reload(standby.entry_id)
-    await hass.async_block_till_done()
-    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
-    assert "color" not in await card()
-    seen = updates(events)
+
+async def test_restarted_standby_is_not_green_before_a_heartbeat(hass: HomeAssistant, standby: MockConfigEntry, page: OpenPage, primary, world: World) -> None:
+    await restart(hass, standby, world)
+    assert gray(await page.card())
+    page.seen = updates(page.events)
     await primary("lifeboat/heartbeat")
-    assert (await card())["color"] == "green"
-    assert updates(events) == seen + 1
+    assert green(await page.reloaded())
 
-    # Overdue, but the port answers.
-    await world.advance(hass, 200)
-    assert "color" not in await card()
-    await world.advance(hass, 700)
-    assert alert(hass, await card(), "warning").startswith("noir still answers")
+
+async def test_open_page_turns_to_the_warning_which_survives_a_restart(hass: HomeAssistant, standby: MockConfigEntry, page: OpenPage, world: World) -> None:
+    await world.advance(hass, 900)
+    assert alert(hass, await page.card(), "warning").startswith("noir still answers")
+    await restart(hass, standby, world)
+    assert alert(hass, await page.card(), "warning").startswith("noir still answers")
 
 
 async def test_a_question_says_where_the_device_is(hass: HomeAssistant, standby: MockConfigEntry) -> None:

@@ -12,6 +12,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
+from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.watch import tcp_open
 
 from .conftest import HELLO, World
@@ -91,7 +92,7 @@ async def test_no_router_means_no_alert(hass: HomeAssistant, paired, world: Worl
     world.open_hosts.clear()
     await world.advance(hass, 1000)
     assert not phone
-    assert hass.states.get(SENSOR).state == "on"
+    assert hass.states.get(SENSOR).state == "unknown"
 
 
 async def test_without_a_router_host(hass: HomeAssistant, primary, world: World, phone) -> None:
@@ -193,11 +194,46 @@ async def test_a_primary_that_died_while_the_standby_was_off_is_shown_down(hass:
     assert hass.states.get(SENSOR).state == "off"
 
 
-async def test_a_stored_broken_link_is_not_shown_as_connected(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
+async def test_a_stored_broken_link_is_still_reported(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
     await world.advance(hass, 900)
-    assert hass.states.get(SENSOR).state == "on"
     await restart(hass, standby, world)
+    # The detector raises no second event, so what was stored has to be shown.
+    assert hass.states.get(SENSOR).state == "on"
+    assert standby.runtime_data.visible_status is Status.LINK_BROKEN
+    assert titles(phone) == ["Lifeboat lost contact with noir"]
+
+
+async def test_connected_only_while_heartbeats_arrive(hass: HomeAssistant, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    await world.advance(hass, 179)
+    assert hass.states.get(SENSOR).state == "on"
+    await world.advance(hass, 1)
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "waiting"
+    state = hass.states.get(SENSOR)
+    assert state.state == "unknown" and "since" not in state.attributes
+    await paired("lifeboat/heartbeat")
+    assert hass.states.get(SENSOR).state == "on"
+    assert not phone
+
+
+async def test_a_dead_primary_is_not_connected_while_the_router_does_not_answer(hass: HomeAssistant, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    world.open_hosts.clear()
+    await world.advance(hass, 180)
+    # The detector concludes nothing without the router, and what is stored stays.
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "up"
     assert hass.states.get(SENSOR).state == "unknown"
+    assert not phone
+
+
+async def test_a_goodbye_ends_connected_until_the_next_heartbeat(hass: HomeAssistant, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    await paired("lifeboat/goodbye")
+    state = hass.states.get(SENSOR)
+    assert state.state == "unknown" and "since" not in state.attributes
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "up"
+    await world.advance(hass, 30)
+    assert hass.states.get(SENSOR).state == "unknown"
+    await paired("lifeboat/heartbeat")
+    assert hass.states.get(SENSOR).state == "on"
+    assert not phone
 
 
 async def test_state_is_saved_only_on_change(hass: HomeAssistant, paired, world: World, hass_storage: dict[str, Any]) -> None:

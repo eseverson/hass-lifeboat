@@ -18,7 +18,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry, asy
 
 
 class PrimarySensor(BinarySensorEntity):
-    """On while the standby believes the primary is up."""
+    """On while heartbeats arrive, or the link is broken and the primary still answers. Off while it is down, and otherwise unknown."""
 
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
     _attr_has_entity_name = True
