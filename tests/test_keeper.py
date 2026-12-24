@@ -1426,8 +1426,6 @@ def mqtt(hass: HomeAssistant, home: Home):
     entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
 
 
-
-
 def mqtt_plug(house: Household, *, labeled: bool = True) -> str:
     device_id = house.home.device("mqtt", "plug", labeled=labeled, name_by_user="Kettle")
     house.home.entity("switch.plug", "mqtt", device_id)
@@ -1448,6 +1446,8 @@ async def test_the_standby_is_told_the_names_and_areas(house: Household) -> None
         {
             "kind": "matter",
             "standby_ref": ["7"],
+            # What tells the device from another that has its node ID on a restored standby.
+            **house.identity(lock),
             "name": "The lock",
             "area": "Hall",
             "entities": [
@@ -1665,3 +1665,36 @@ async def test_a_device_whose_kind_changes_stays_as_recorded(house: Household, m
     assert house.sent("release_matter") == []
     assert house.keeper.adopted == {lock: record}
 
+
+@pytest.mark.parametrize("removed", [False, True], ids=["disabled", "removed"])
+async def test_taking_mqtt_off_the_primary_releases_nothing(hass: HomeAssistant, house: Household, mqtt: MockConfigEntry, removed: bool) -> None:
+    mqtt_plug(house)
+    house.home.entity("switch.pump", "mqtt", labeled=True)
+    await house.start()
+    before = dict(house.keeper.adopted)
+    assert len(before) == 2
+    mqtt.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    if removed:
+        # What removing it does, without setting up the real integration.
+        del hass.config_entries._entries[mqtt.entry_id]  # noqa: SLF001
+        house.home.devices.async_clear_config_entry(mqtt.entry_id)
+        house.home.entities.async_clear_config_entry(mqtt.entry_id)
+    else:
+        object.__setattr__(mqtt, "disabled_by", ConfigEntryDisabler.USER)
+        dr.async_config_entry_disabled_by_changed(house.home.devices, mqtt)
+        er.async_config_entry_disabled_by_changed(house.home.entities, mqtt)
+    # Including the run that the change itself causes.
+    await house.later(11)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == before
+
+
+async def test_a_recreated_label_releases_mqtt_only_after_a_confirmation(house: Household, mqtt: MockConfigEntry) -> None:
+    plug = mqtt_plug(house)
+    await house.start()
+    recreate_label(house)
+    await house.keeper.reconcile()
+    assert house.issue("label_changed").translation_placeholders == {"label": "critical", "devices": "Kettle"}
+    assert list(house.keeper.adopted) == [plug]
+    await house.confirm("label_changed")
+    assert house.keeper.adopted == {}

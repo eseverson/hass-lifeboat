@@ -11,7 +11,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util.hass_dict import HassKey
 
-from .matter import async_fabric_id
+from .matter import async_fabric_id, async_is_other_device
 from .plan import Adopted, Kind, Target, paired_entities
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,6 +37,11 @@ _DEVICE: Final = vol.Schema(
         vol.Optional("name", default=None): _optional(str),
         vol.Optional("area", default=None): _optional(str),
         vol.Required("entities"): list,
+        # What tells a Matter device from others, as lifeboat/release_matter takes it.
+        vol.Optional("vendor_id", default=None): _optional(int),
+        vol.Optional("product_id", default=None): _optional(int),
+        vol.Optional("serial_number", default=None): _optional(str),
+        vol.Optional("unique_id", default=None): _optional(str),
     },
     extra=vol.ALLOW_EXTRA,
 )
@@ -94,6 +99,7 @@ def async_describe(hass: HomeAssistant, targets: list[Target], adopted: dict[str
                 {
                     "kind": held.kind.value,
                     "standby_ref": held.standby_ref,
+                    **(held.identity or {}),
                     "name": (device.name_by_user or device.name) if device else None,
                     "area": area_name(dr.async_get_effective_area_id(hass, device)) if device else None,
                     "entities": [describe_entity(entry, target.entity_ids) for entry in members],
@@ -157,6 +163,9 @@ def _apply_item(hass: HomeAssistant, item: dict[str, Any], matter: dict[tuple[st
             _LOGGER.warning("The primary describes devices of the kind %s, which this version does not know", kind)
         return
     node = int(item["standby_ref"][0]) if kind == Kind.MATTER else None
+    # Another device under that node ID must not get these names. Without any Matter entity there is nothing to guard, and Matter may not be running.
+    if node is not None and matter and async_is_other_device(hass, node, item["vendor_id"], item["product_id"], item["serial_number"], item["unique_id"]):
+        matter = {}
     device_ids: dict[str, None] = {}
     for described in item["entities"]:
         try:

@@ -12,7 +12,7 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.naming import entity_key
 
-from .fake_matter import FakeMatterHelpers
+from .fake_matter import FakeDevice, FakeMatterHelpers, FakeNode
 from .home import Home
 
 # The standby's own fabric and the primary's differ, so only the part after the node is shared.
@@ -244,3 +244,17 @@ async def test_a_shown_entity_that_its_integration_disabled_is_enabled(standby: 
     assert copy.entry("lock.front_door").disabled_by is None
     assert copy.entry("lock.hidden_one").disabled_by is off
     assert copy.entry("lock.by_the_user").disabled_by is er.RegistryEntryDisabler.USER
+
+
+async def test_a_node_that_is_another_device_is_left_alone(standby: MockConfigEntry, primary, copy: Copy, matter: FakeMatterHelpers) -> None:
+    device_id = copy.matter("lock.matter_lock", 7)
+    info = matter.client.nodes.setdefault(7, FakeNode(7, FakeDevice({}), own=2)).device.info
+    identity = {"vendor_id": info.vendorID, "product_id": info.productID, "serial_number": info.serialNumber, "unique_id": info.uniqueID}
+    # A restored backup can have given the node ID to another device.
+    assert await describe(primary, {**lock_item(), **identity, "unique_id": "another"}) == ["lock.front_door"]
+    assert copy.entry("lock.matter_lock").name is None
+    assert copy.devices.async_get(device_id).name_by_user is None
+    assert standby.runtime_data.shown == []
+
+    assert await describe(primary, {**lock_item(), **identity}) == []
+    assert copy.entry("lock.front_door").name == "Bolt"

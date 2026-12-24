@@ -190,12 +190,18 @@ async def async_remove_node(hass: HomeAssistant, node_id: int, vendor_id: int | 
     client = _client(hass)
     from matter_server.common.errors import NodeNotExists  # noqa: PLC0415
 
-    info = next((node.device_info for node in client.get_nodes() if node.node_id == node_id), None)
-    if info is not None and _is_device(info, vendor_id, product_id, serial_number, unique_id) is False:
+    if async_is_other_device(hass, node_id, vendor_id, product_id, serial_number, unique_id):
         raise OtherDevice(f"Node {node_id} is another device on the standby")
     async with _calls(MATTER_TIMEOUT):
         with suppress(NodeNotExists):
             await client.remove_node(node_id)
+
+
+@callback
+def async_is_other_device(hass: HomeAssistant, node_id: int, vendor_id: int | None, product_id: int | None, serial_number: str | None, unique_id: str | None) -> bool:
+    """Whether the node is known to be another device than the one described. A node ID can be given out again, for one after a restored backup."""
+    info = next((node.device_info for node in _client(hass).get_nodes() if node.node_id == node_id), None)
+    return info is not None and _is_device(info, vendor_id, product_id, serial_number, unique_id) is False
 
 
 def _is_device(info: BasicInformation, vendor_id: int | None, product_id: int | None, serial_number: str | None, unique_id: str | None) -> bool | None:
