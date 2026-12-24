@@ -3,6 +3,7 @@
   "name": "Lifeboat",
   "after_dependencies": ["matter", "mqtt", "wled", "esphome"],
   "codeowners": [],
+  "config_flow": true,
   "dependencies": ["http", "frontend", "lovelace", "websocket_api"],
   "documentation": "https://github.com/eseverson/hass-lifeboat",
   "integration_type": "service",

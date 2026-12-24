@@ -1,0 +1,46 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Lifeboat",
+        "description": "What is this Home Assistant instance?",
+        "menu_options": {
+          "standby": "Standby: watches the main server and alerts when it is down"
+        }
+      },
+      "standby": {
+        "title": "Standby",
+        "data": {
+          "notify_actions": "Notify actions",
+          "away_hint": "Away hint"
+        },
+        "data_description": {
+          "notify_actions": "Who is told when the main server goes down or comes back.",
+          "away_hint": "Added to the outage alert, for example how to reach this instance away from home."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Standby",
+        "data": {
+          "notify_actions": "Notify actions",
+          "away_hint": "Away hint"
+        },
+        "data_description": {
+          "notify_actions": "Who is told when the main server goes down or comes back.",
+          "away_hint": "Added to the outage alert, for example how to reach this instance away from home."
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "primary": {
+        "name": "Primary"
+      }
+    }
+  }
+}

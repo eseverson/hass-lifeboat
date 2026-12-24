@@ -18,3 +18,15 @@ GRACE_AFTER_GOODBYE: Final = 600
 # After a power cut the standby boots well before the primary does.
 STARTUP_GRACE: Final = 600
 LINK_BROKEN_AFTER: Final = 900
+
+CONF_ROLE: Final = "role"
+ROLE_STANDBY: Final = "standby"
+CONF_NOTIFY_ACTIONS: Final = "notify_actions"
+CONF_AWAY_HINT: Final = "away_hint"
+
+# In seconds.
+EVALUATE_INTERVAL: Final = 15
+NOTIFY_RETRY: Final = 60
+
+# The router is checked on its DNS port.
+ROUTER_PORT: Final = 53

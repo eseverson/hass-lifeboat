@@ -1,0 +1,243 @@
+"""Tests for the standby's loop, alerts and sensor."""
+
+import asyncio
+import logging
+from typing import Any
+
+import pytest
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from pytest_homeassistant.common import MockConfigEntry, async_mock_service
+
+from custom_components.lifeboat.watch import tcp_open
+
+from .conftest import HELLO, World
+
+SENSOR = "binary_sensor.lifeboat_primary"
+LINK = {"url": "/lifeboat", "clickAction": "/lifeboat"}
+
+
+@pytest.fixture
+def phone(hass: HomeAssistant) -> list[ServiceCall]:
+    return async_mock_service(hass, "notify", "phone")
+
+
+@pytest.fixture
+async def paired(primary) -> Any:
+    """A primary that has said hello and sent one heartbeat, at 16:05 local time."""
+    await primary(HELLO)
+    await primary("lifeboat/heartbeat")
+    return primary
+
+
+def titles(calls: list[ServiceCall]) -> list[str]:
+    return [call.data["title"] for call in calls]
+
+
+async def go_down(hass: HomeAssistant, world: World, seconds: float = 180) -> None:
+    world.open_hosts.discard("primary.test")
+    await world.advance(hass, seconds)
+
+
+async def test_sensor_is_unknown_until_the_first_heartbeat(hass: HomeAssistant, primary, world: World, phone) -> None:
+    await primary(HELLO)
+    assert hass.states.get(SENSOR).state == "unknown"
+    await go_down(hass, world, 99999)
+    assert not phone
+
+
+async def test_down_and_back(hass: HomeAssistant, paired, world: World, phone) -> None:
+    state = hass.states.get(SENSOR)
+    assert state.state == "on"
+    assert state.attributes["device_class"] == "connectivity"
+    assert state.attributes["since"].isoformat() == "2026-12-23T14:05:00+00:00"
+
+    await go_down(hass, world, 179)
+    assert not phone
+    await world.advance(hass, 1)
+    await world.advance(hass, 15)
+    assert [call.data for call in phone] == [{"title": "noir is down", "message": "No contact since 16:05. Tap to control the essentials. Turn on Tailscale.", "data": LINK}]
+    state = hass.states.get(SENSOR)
+    assert state.state == "off"
+    assert state.attributes["since"].isoformat() == "2026-12-23T14:05:00+00:00"
+
+    await world.advance(hass, 3705)
+    await paired("lifeboat/heartbeat")
+    assert phone[1].data == {"title": "noir is back", "message": "It was down for 1 hour 5 minutes.", "data": LINK}
+    assert len(phone) == 2
+    state = hass.states.get(SENSOR)
+    assert state.state == "on"
+    assert state.attributes["since"].isoformat() == "2026-12-23T15:10:00+00:00"
+
+
+async def test_message_without_an_away_hint(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
+    hass.config_entries.async_update_entry(standby, options={"notify_actions": ["notify.phone"], "away_hint": ""})
+    await go_down(hass, world)
+    assert phone[0].data["message"] == "No contact since 16:05. Tap to control the essentials."
+
+
+async def test_a_wall_clock_step_is_not_an_outage(hass: HomeAssistant, paired, world: World, phone) -> None:
+    world.open_hosts.discard("primary.test")
+    # A time sync after boot.
+    world.wall += 86400
+    await world.advance(hass, 30)
+    assert not phone
+
+
+async def test_no_router_means_no_alert(hass: HomeAssistant, paired, world: World, phone) -> None:
+    world.open_hosts.clear()
+    await world.advance(hass, 1000)
+    assert not phone
+    assert hass.states.get(SENSOR).state == "on"
+
+
+async def test_without_a_router_host(hass: HomeAssistant, primary, world: World, phone) -> None:
+    await primary({key: value for key, value in HELLO.items() if key != "router_host"})
+    await primary("lifeboat/heartbeat")
+    world.open_hosts.clear()
+    await world.advance(hass, 180)
+    assert titles(phone) == ["noir is down"]
+
+
+async def test_goodbye_allows_600s(hass: HomeAssistant, paired, world: World, phone) -> None:
+    await paired("lifeboat/goodbye")
+    await go_down(hass, world, 599)
+    assert not phone
+    await world.advance(hass, 1)
+    assert titles(phone) == ["noir is down"]
+
+
+async def test_link_broken_and_restored(hass: HomeAssistant, paired, world: World, phone) -> None:
+    await world.advance(hass, 900)
+    assert hass.states.get(SENSOR).state == "on"
+    await paired("lifeboat/heartbeat")
+    assert [(call.data["title"], call.data["message"]) for call in phone] == [
+        ("Lifeboat lost contact with noir", "noir still answers, but Lifeboat has stopped reporting. Outage alerts may not work."),
+        ("Lifeboat is working again", "Contact with noir is restored."),
+    ]
+
+
+async def test_back_without_heartbeats(hass: HomeAssistant, paired, world: World, phone) -> None:
+    await go_down(hass, world)
+    world.open_hosts.add("primary.test")
+    await world.advance(hass, 100)
+    await world.advance(hass, 900)
+    assert titles(phone) == ["noir is down", "Lifeboat lost contact with noir"]
+    assert hass.states.get(SENSOR).state == "on"
+
+
+async def test_reload_while_down(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, hass_storage: dict[str, Any]) -> None:
+    await go_down(hass, world)
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "down"
+    # Stored as wall-clock time: the monotonic clock means nothing after a reboot.
+    assert hass_storage["lifeboat.standby"]["data"]["down_since"] == world.wall - 180
+
+    world.mono = 5.0
+    assert await hass.config_entries.async_reload(standby.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(SENSOR).state == "off"
+    await world.advance(hass, 700)
+    assert titles(phone) == ["noir is down"]
+
+    await paired("lifeboat/heartbeat")
+    assert titles(phone) == ["noir is down", "noir is back"]
+    assert phone[1].data["message"] == "It was down for 15 minutes."
+    assert hass_storage["lifeboat.standby"]["data"]["down_since"] is None
+
+
+async def test_restart_while_up_waits_600s(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
+    assert await hass.config_entries.async_reload(standby.entry_id)
+    await hass.async_block_till_done()
+    await go_down(hass, world, 599)
+    assert not phone
+    await world.advance(hass, 1)
+    assert titles(phone) == ["noir is down"]
+
+
+async def test_state_is_saved_only_on_change(hass: HomeAssistant, paired, world: World, hass_storage: dict[str, Any]) -> None:
+    del hass_storage["lifeboat.standby"]
+    await paired(HELLO)
+    await paired("lifeboat/heartbeat")
+    await world.advance(hass, 30)
+    assert "lifeboat.standby" not in hass_storage
+
+
+async def test_a_failing_action_is_retried_without_stopping_the_others(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, caplog: pytest.LogCaptureFixture) -> None:
+    attempts: list[ServiceCall] = []
+
+    async def flaky(call: ServiceCall) -> None:
+        attempts.append(call)
+        if len(attempts) < 3:
+            raise HomeAssistantError("push service unreachable")
+
+    hass.services.async_register("notify", "flaky", flaky)
+    hass.config_entries.async_update_entry(standby, options={"notify_actions": ["notify.flaky", "notify.phone"], "away_hint": ""})
+    await go_down(hass, world)
+    assert len(attempts) == 1
+    assert titles(phone) == ["noir is down"]
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING and "notify.flaky" in record.getMessage()]
+    assert len(warnings) == 1 and "push service unreachable" in warnings[0]
+
+    for count in (2, 3, 3):
+        await world.advance(hass, 60)
+        assert len(attempts) == count
+    assert titles(phone) == ["noir is down"]
+
+
+async def test_a_pending_down_alert_is_dropped_once_back(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World) -> None:
+    delivered: list[str] = []
+    reachable = False
+
+    async def push(call: ServiceCall) -> None:
+        if not reachable:
+            raise HomeAssistantError("no internet")
+        delivered.append(call.data["title"])
+
+    hass.services.async_register("notify", "phone", push)
+    await go_down(hass, world)
+    await paired("lifeboat/heartbeat")
+    reachable = True
+    await world.advance(hass, 60)
+    await world.advance(hass, 60)
+    assert delivered == ["noir is back"]
+
+
+async def test_unload_stops_the_loop_and_retries(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World) -> None:
+    attempts: list[ServiceCall] = []
+
+    async def broken(call: ServiceCall) -> None:
+        attempts.append(call)
+        raise HomeAssistantError("broken")
+
+    hass.services.async_register("notify", "phone", broken)
+    await go_down(hass, world)
+    assert await hass.config_entries.async_unload(standby.entry_id)
+    await world.advance(hass, 60)
+    await world.advance(hass, 9999)
+    assert len(attempts) == 1
+
+
+async def test_a_probe_still_running_at_unload_is_ignored(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone, monkeypatch: pytest.MonkeyPatch) -> None:
+    release = asyncio.Event()
+
+    async def slow(host: str, port: int) -> bool:
+        await release.wait()
+        return host == "router.test"
+
+    monkeypatch.setattr("custom_components.lifeboat.watch.tcp_open", slow)
+    world.mono += 180
+    tick = hass.async_create_task(standby.runtime_data._async_tick(None))
+    await asyncio.sleep(0)
+    assert await hass.config_entries.async_unload(standby.entry_id)
+    release.set()
+    await tick
+    assert not phone
+
+
+async def test_tcp_open(socket_enabled: None) -> None:
+    server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    assert await tcp_open("127.0.0.1", port)
+    server.close()
+    await server.wait_closed()
+    assert not await tcp_open("127.0.0.1", port)

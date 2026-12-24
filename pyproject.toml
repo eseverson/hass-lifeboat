@@ -6,6 +6,9 @@ requires-python = ">=3.14.2"
 
 [dependency-groups]
 test = [
+    # The harness does not install integration requirements: the manifest depends on frontend, and hello reads the Matter client.
+    "home-assistant-frontend==20261125.7",
+    "matter-python-client==1.6.1",
     # The bluetooth extra pins habluetooth; without it a newer one resolves and every test errors in the harness.
     "pytest-homeassistant[bluetooth]==2026.12.3",
 ]
@@ -21,8 +24,9 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = "-p no:respx"
 pythonpath = ["."]
 testpaths = ["tests"]
-# Third-party deprecations raised while the test harness imports Home Assistant; nothing here can fix them.
+# Third-party warnings from Home Assistant and its dependencies; nothing here can fix them.
 filterwarnings = [
     "ignore:Inheritance class HomeAssistantApplication:DeprecationWarning",
     'ignore:.asyncio.iscoroutinefunction. is deprecated:DeprecationWarning:.*backoff[./]_(async|decorator)',
+    "ignore::aiohttp.web_exceptions.NotAppKeyWarning:.*homeassistant[./]components[./]http",
 ]
