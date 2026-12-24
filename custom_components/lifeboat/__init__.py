@@ -8,13 +8,15 @@ from homeassistant.helpers.typing import ConfigType
 
 from .api import async_register_commands
 from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, ROLE_PRIMARY
+from .coverage import Coverage, coverage_store
 from .dashboard import async_setup_dashboard
 from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_actions, keeper_store
 from .link import StandbyLink
 from .watch import LifeboatConfigEntry, Watcher, standby_store
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-PLATFORMS = [Platform.BINARY_SENSOR]
+STANDBY_PLATFORMS = [Platform.BINARY_SENSOR]
+PRIMARY_PLATFORMS = [Platform.SENSOR]
 NO_ACTIONS_ISSUE = "no_notify_actions"
 
 
@@ -35,16 +37,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | Pr
     async_setup_dashboard(hass, entry)
     _check_notify_actions(hass, entry)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await hass.config_entries.async_forward_entry_setups(entry, STANDBY_PLATFORMS)
     return True
 
 
 async def _async_setup_primary(hass: HomeAssistant, entry: PrimaryConfigEntry) -> bool:
     link = StandbyLink(hass, entry)
-    primary = entry.runtime_data = PrimaryData(link, Keeper(hass, entry, link))
+    keeper = Keeper(hass, entry, link)
+    primary = entry.runtime_data = PrimaryData(link, keeper, Coverage(hass, entry, link, keeper))
     # Not on EVENT_HOMEASSISTANT_STOP: Home Assistant cancels background tasks, the connection's among them, before firing it.
     entry.async_on_unload(hass.async_add_shutdown_job(HassJob(primary.stop, f"{DOMAIN} goodbye")))
+    await primary.coverage.async_start()
     await primary.keeper.async_start()
+    await hass.config_entries.async_forward_entry_setups(entry, PRIMARY_PLATFORMS)
     await link.start()
     return True
 
@@ -65,9 +70,10 @@ async def _async_options_updated(hass: HomeAssistant, entry: LifeboatConfigEntry
 async def async_unload_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> bool:
     """Stop watching, or say goodbye to the standby."""
     if entry.data[CONF_ROLE] == ROLE_PRIMARY:
-        await entry.runtime_data.stop()
-        return True
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        if unloaded := await hass.config_entries.async_unload_platforms(entry, PRIMARY_PLATFORMS):
+            await entry.runtime_data.stop()
+        return unloaded
+    return await hass.config_entries.async_unload_platforms(entry, STANDBY_PLATFORMS)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> None:
@@ -78,6 +84,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | P
     if entry.data[CONF_ROLE] == ROLE_PRIMARY:
         # The role clears its own issues when unloaded.
         await keeper_store(hass).async_remove()
+        await coverage_store(hass).async_remove()
         return
     ir.async_delete_issue(hass, DOMAIN, NO_ACTIONS_ISSUE)
     await standby_store(hass).async_remove()

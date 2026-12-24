@@ -7,6 +7,8 @@ DEFAULT_LABEL: Final = "critical"
 DASHBOARD_PATH: Final = "/lifeboat"
 # The page refers to the sensor by this ID.
 PRIMARY_SENSOR: Final = "binary_sensor.lifeboat_primary"
+# On the primary.
+COVERAGE_SENSOR: Final = "sensor.lifeboat_coverage"
 
 # Both instances speak this; they may be months apart, so it only changes on an incompatible change.
 PROTOCOL: Final = 1
@@ -62,6 +64,17 @@ INDEX_TIMEOUT: Final = 10
 # One call to the Matter server; a battery-powered device can be slow to answer.
 MATTER_TIMEOUT: Final = 60
 RELEASE_TIMEOUT: Final = 75
+# How long a device has to answer the standby's test. A lock that sleeps can take several seconds.
+TEST_TIMEOUT: Final = 20
+
+# When the primary has a device tested, in seconds: daily, after a failure once after RETRY_AFTER, and then like this until it works.
+TEST_FAILED_RETRY: Final = 3600
+# How long a successful test counts.
+TEST_VALID_FOR: Final = 172800
+
+# Why a device is not covered, as either role may have to say it.
+REASON_NO_MATTER: Final = "Matter is not running on the standby"
+REASON_UPDATE: Final = "Update Lifeboat on the standby"
 
 # In seconds.
 EVALUATE_INTERVAL: Final = 15

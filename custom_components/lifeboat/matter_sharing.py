@@ -13,7 +13,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 
-from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
+from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
 from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, can_tell, find_pairing, may_remove, slots
@@ -28,7 +28,6 @@ REASON_NAME: Final = "Give the standby Home Assistant a unique name (Settings > 
 REASON_NO_NAME: Final = "The standby's Matter server has not said its name yet"
 REASON_LAST_SLOT: Final = "Only the last pairing slot is free: confirm in Repairs that the standby may take it"
 REASON_NO_SLOT: Final = "No pairing slot is free: remove a controller you no longer use from the device"
-REASON_NO_MATTER: Final = "Matter is not running on the standby"
 REASON_REPLACED: Final = "The standby was replaced: confirm it in Repairs"
 REASON_UNCLEAR: Final = "The standby paired with the device, but it is not clear which pairing is the standby's"
 REASON_NOT_OURS: Final = "The recorded pairing is gone or no longer carries the standby's name, so nothing was removed"
@@ -38,6 +37,11 @@ REASON_UNEXPECTED: Final = "Unexpected error, see the log"
 
 class Refused(Exception):
     """A device must not be paired as things are. Unlike a failure, trying again would not help."""
+
+
+def _reason(err: Exception) -> str:
+    """What went wrong, for the user. The code of an error from the standby is for the log."""
+    return (isinstance(err, StandbyError) and err.message) or str(err)
 
 
 class MatterSharing(ABC):
@@ -120,7 +124,7 @@ class MatterSharing(ABC):
         try:
             info = await self.link.refresh()
         except (StandbyUnavailable, StandbyError) as err:
-            return str(err)
+            return _reason(err)
         if info.matter_fabric is None:
             # Not a replaced standby: its Matter server may still be starting.
             self._follow_up()
@@ -148,9 +152,9 @@ class MatterSharing(ABC):
             failed = False
         except (MatterFailed, StandbyUnavailable, StandbyError) as err:
             # A release is tried every ten minutes for as long as it takes.
-            if self.problems.get(device_id) != str(err):
+            if self.problems.get(device_id) != _reason(err):
                 _LOGGER.warning("%s: %s", self._name(device_id), err)
-            self.problems[device_id] = str(err)
+            self.problems[device_id] = _reason(err)
         # One device must not keep the others from being shared.
         except Exception:
             self.problems[device_id] = REASON_UNEXPECTED

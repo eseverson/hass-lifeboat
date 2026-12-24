@@ -43,7 +43,7 @@ _ANY_PROTOCOL = ("lifeboat/heartbeat", "lifeboat/goodbye")
 
 
 class StandbyUnavailable(Exception):
-    """The standby cannot be reached, or the connection was lost."""
+    """The standby cannot be reached, or the connection was lost. The user gets to read the text."""
 
 
 class InvalidAuth(StandbyUnavailable):
@@ -116,19 +116,22 @@ class Connection:
     async def call(self, command: str, timeout: float, data: Mapping[str, Any]) -> dict[str, Any]:
         """Send one command and wait for its reply."""
         if self.lost:
-            raise StandbyUnavailable("Not connected")
+            raise StandbyUnavailable("Not connected to the standby")
         number = next(self._ids)
         reply = self._replies[number] = asyncio.get_running_loop().create_future()
         try:
             async with asyncio.timeout(timeout):
                 await self._socket.send_json({**data, "id": number, "type": command})
                 message = await reply
-        except (aiohttp.ClientError, OSError) as err:  # OSError includes TimeoutError.
-            raise StandbyUnavailable(f"{command} failed: {type(err).__name__}") from None
+        except TimeoutError:
+            raise StandbyUnavailable("The standby did not answer in time") from None
+        except (aiohttp.ClientError, OSError) as err:
+            _LOGGER.debug("%s failed: %s", command, type(err).__name__)
+            raise StandbyUnavailable("The connection to the standby was lost") from None
         finally:
             del self._replies[number]
         if message is None:
-            raise StandbyUnavailable(f"Connection lost during {command}")
+            raise StandbyUnavailable("The connection to the standby was lost")
         if not message.get("success"):
             error = message.get("error") or {}
             raise StandbyError(error.get("code", "unknown"), error.get("message", ""))

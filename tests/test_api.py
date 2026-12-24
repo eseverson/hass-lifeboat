@@ -10,17 +10,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import __version__
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_CALL_SERVICE, EVENT_STATE_CHANGED, __version__
+from homeassistant.core import CoreState, Event, HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from matter_server.client import MatterClient
 from matter_server.client.exceptions import NotConnected
-from matter_server.common.errors import NodeCommissionFailed, NodeNotResolving
+from matter_server.common.errors import NodeCommissionFailed, NodeNotExists, NodeNotResolving
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
 from .conftest import HELLO
 from .fake_matter import CODE, FakeDevice, FakeMatterClient, FakeMatterHelpers, FakeNode
 from .fake_standby import until
+from .home import Home
 
 STORE = "lifeboat.standby"
 FIND = {"type": "lifeboat/find_matter", "vendor_id": 1, "product_id": 1}
@@ -28,7 +31,7 @@ FIND = {"type": "lifeboat/find_matter", "vendor_id": 1, "product_id": 1}
 
 @pytest.mark.parametrize(
     "command",
-    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND, {"type": "lifeboat/describe", "devices": []}],
+    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND, {"type": "lifeboat/describe", "devices": []}, {"type": "lifeboat/test", "kind": "mqtt", "standby_ref": []}],
 )
 async def test_commands_need_an_administrator(hass: HomeAssistant, standby: MockConfigEntry, hass_ws_client, hass_read_only_access_token: str, hass_storage: dict[str, Any], command: dict[str, Any]) -> None:
     client = await hass_ws_client(hass, hass_read_only_access_token)
@@ -281,6 +284,144 @@ async def test_find_matter_skips_a_node_without_information(primary, matter: Fak
     device.info = None
     matter.client.nodes = {5: FakeNode(5, device, own=2)}
     assert (await primary("lifeboat/find_matter", **message))["result"] == {"node_id": None, "fabric_index": None}
+
+
+GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
+NO_ANSWER = "The standby got no answer from the device"
+
+
+def async_capture_changes(hass: HomeAssistant) -> list[Event]:
+    """What a test must not cause."""
+    changes: list[Event] = []
+    for event_type in (EVENT_CALL_SERVICE, EVENT_STATE_CHANGED, er.EVENT_ENTITY_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED):
+        hass.bus.async_listen(event_type, changes.append)
+    return changes
+
+
+def matter_test(node: FakeNode, **changes: Any) -> dict[str, Any]:
+    info = node.device.info
+    return {"type": "lifeboat/test", "kind": "matter", "standby_ref": [str(node.node_id)], "vendor_id": info.vendorID, "product_id": info.productID, "serial_number": info.serialNumber, "unique_id": info.uniqueID, **changes}
+
+
+@pytest.fixture
+def lock(matter: FakeMatterHelpers) -> FakeNode:
+    """A device paired with the standby."""
+    node = matter.client.nodes[7] = FakeNode(7, FakeDevice({1: "noir", 2: "Lifeboat"}), own=2)
+    return node
+
+
+@pytest.mark.parametrize("available", [True, False])
+async def test_a_matter_device_is_read_and_nothing_else_happens(hass: HomeAssistant, primary, matter: FakeMatterHelpers, home: Home, lock: FakeNode, available: bool) -> None:
+    home.entity("lock.front_door", "matter", home.device("matter", "lock"))
+    changes = async_capture_changes(hass)
+    # What the Matter server believes about the node is no evidence either way.
+    lock.available = available
+    assert (await primary(matter_test(lock), added_later=1))["result"] == {"ok": True, "evidence": "live"}
+    assert matter.client.calls == [("read_attribute", 7, "0/62/3")]
+    assert changes == []
+
+
+async def test_a_matter_device_is_tested_without_an_identity(primary, lock: FakeNode) -> None:
+    assert (await primary("lifeboat/test", kind="matter", standby_ref=["7"]))["result"] == {"ok": True, "evidence": "live"}
+
+
+@pytest.mark.parametrize("changes", [{"standby_ref": ["8"]}, {"standby_ref": []}, {"standby_ref": ["seven"]}, {"unique_id": "another"}], ids=["unknown", "none", "no node ID", "another device"])
+async def test_a_node_that_is_not_the_device_is_not_read(primary, matter: FakeMatterHelpers, lock: FakeNode, changes: dict[str, Any]) -> None:
+    assert (await primary(matter_test(lock, **changes)))["result"] == {"ok": False, "evidence": "live", "reason": GONE}
+    assert matter.client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [(NodeNotResolving("no route"), NO_ANSWER), (TypeError("Value of type str is invalid"), NO_ANSWER), (asyncio.CancelledError(), NO_ANSWER), (NodeNotExists("Node 7 does not exist"), GONE)],
+    ids=["unreachable", "parsing", "connection lost", "gone from the server"],
+)
+async def test_a_matter_device_that_cannot_be_read(primary, matter: FakeMatterHelpers, lock: FakeNode, error: BaseException, reason: str) -> None:
+    matter.client.errors["read_attribute"] = error
+    assert (await primary(matter_test(lock)))["result"] == {"ok": False, "evidence": "live", "reason": reason}
+
+
+@pytest.mark.parametrize("answer", [{}, {"0/62/3": None}])
+async def test_a_read_without_a_value_is_no_evidence(primary, matter: FakeMatterHelpers, lock: FakeNode, answer: dict[str, Any]) -> None:
+    matter.client.read_attribute = AsyncMock(return_value=answer)
+    assert (await primary(matter_test(lock)))["result"] == {"ok": False, "evidence": "live", "reason": NO_ANSWER}
+
+
+async def test_a_matter_device_has_twenty_seconds_to_answer(hass: HomeAssistant, standby: MockConfigEntry, matter: FakeMatterHelpers, lock: FakeNode, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    answer: asyncio.Future[dict[str, Any]] = hass.loop.create_future()
+
+    async def read(node_id: int, attribute_path: str) -> dict[str, Any]:
+        matter.client.calls.append((node_id, attribute_path))
+        return await answer
+
+    matter.client.read_attribute = read
+    await client.send_json_auto_id(matter_test(lock))
+    await until(lambda: matter.client.calls)
+    # A sleepy lock can take several.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=19))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not answer.done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=21))
+    # Not after a longer limit that really runs out.
+    async with asyncio.timeout(3):
+        assert (await client.receive_json())["result"] == {"ok": False, "evidence": "live", "reason": NO_ANSWER}
+
+
+async def test_testing_a_matter_device_without_matter(primary) -> None:
+    result = (await primary("lifeboat/test", kind="matter", standby_ref=["7"]))["result"]
+    assert result == {"ok": False, "evidence": "live", "reason": "Matter is not running on the standby"}
+
+
+@pytest.fixture
+def plug(hass: HomeAssistant, home: Home) -> dict[str, Any]:
+    """An MQTT device with two entities that have a state, as the command to test it."""
+    device_id = home.device("mqtt", "plug")
+    hass.states.async_set(home.entity("switch.plug", "mqtt", device_id), "on")
+    hass.states.async_set(home.entity("sensor.power", "mqtt", device_id), "unknown")
+    hass.states.async_set(home.entity("switch.other", "mqtt"), "unavailable")
+    return {"type": "lifeboat/test", "kind": "mqtt", "standby_ref": ["plug", "power"]}
+
+
+async def test_an_mqtt_device_is_judged_by_its_entities(hass: HomeAssistant, primary, home: Home, plug: dict[str, Any]) -> None:
+    changes = async_capture_changes(hass)
+    assert (await primary(plug))["result"] == {"ok": True, "evidence": "mirrored"}
+    assert changes == []
+    # Not created there yet, which only matters if it is to be shown, and the primary knows that.
+    assert (await primary(plug, standby_ref=["plug", "energy"]))["result"] == {"ok": True, "evidence": "mirrored"}
+    # Another integration's entity of that name is none of it.
+    hass.states.async_set(home.entity("switch.lamp", "demo"), "on")
+    for refs in ([], ["lamp"]):
+        assert (await primary(plug, standby_ref=refs))["result"] == {"ok": False, "evidence": "mirrored", "reason": "The standby has no entity of this device"}
+    hass.states.async_set("sensor.power", "unavailable")
+    assert (await primary(plug))["result"] == {"ok": False, "evidence": "mirrored", "reason": "Unavailable on the standby: sensor.power"}
+
+
+async def test_a_standby_that_is_starting_does_not_judge_a_device(hass: HomeAssistant, primary, plug: dict[str, Any]) -> None:
+    # What is restored is unavailable until its integration has caught up.
+    hass.states.async_set("switch.plug", "unavailable")
+    hass.set_state(CoreState.starting)
+    assert (await primary(plug))["error"]["code"] == "not_ready"
+    hass.set_state(CoreState.running)
+    assert not (await primary(plug))["result"]["ok"]
+
+
+async def test_a_disabled_entity_only_matters_if_the_page_shows_it(hass: HomeAssistant, standby: MockConfigEntry, primary, matter: FakeMatterHelpers, home: Home, lock: FakeNode, plug: dict[str, Any]) -> None:
+    fabric = f"{matter.client.server_info.compressed_fabric_id:016X}"
+    home.entities.async_get_or_create("lock", "matter", f"{fabric}-{7:016X}-lock", suggested_object_id="front_door", disabled_by=er.RegistryEntryDisabler.USER)
+    home.entities.async_update_entity("sensor.power", disabled_by=er.RegistryEntryDisabler.USER)
+    hass.states.async_remove("sensor.power")
+    for command in (matter_test(lock), plug):
+        assert (await primary(command))["result"]["ok"]
+    # The user would find these on the page and could not use them.
+    await standby.runtime_data.async_set_shown(["lock.front_door", "switch.plug", "sensor.power"])
+    assert (await primary(matter_test(lock)))["result"] == {"ok": False, "evidence": "live", "reason": "Disabled on the standby: lock.front_door"}
+    assert (await primary(plug))["result"] == {"ok": False, "evidence": "mirrored", "reason": "Disabled on the standby: sensor.power"}
+
+
+async def test_a_kind_of_device_from_a_newer_primary_is_not_covered(primary) -> None:
+    assert (await primary("lifeboat/test", kind="added_later", standby_ref=["x"]))["result"] == {"ok": False, "reason": "Update Lifeboat on the standby"}
 
 
 def test_the_fake_client_has_the_real_signatures() -> None:

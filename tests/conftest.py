@@ -19,6 +19,7 @@ from custom_components.lifeboat.const import DOMAIN
 from .fake_matter import CODE, QR_CODE, FakeMatterClient, FakeMatterHelpers
 from .fake_standby import TOKEN, FakeStandby, Pauses
 from .home import Home
+from .household import Household
 
 HELLO = {
     "type": "lifeboat/hello",
@@ -142,3 +143,8 @@ def matter(hass: HomeAssistant, home: Home, monkeypatch: pytest.MonkeyPatch):
     entry.mock_state(hass, ConfigEntryState.LOADED)
     yield helpers
     entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+@pytest.fixture
+def house(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, home: Home, matter: FakeMatterHelpers, pauses: Pauses) -> Household:
+    return Household(hass, primary_entry, server, home, matter, pauses)

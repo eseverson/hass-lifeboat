@@ -1,7 +1,7 @@
 """A standby's WebSocket API and a pause the tests control."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiohttp import WSMsgType, web
@@ -18,10 +18,12 @@ class FakeStandby:
         # Every command received, over all connections.
         self.received: list[dict[str, Any]] = []
         self.connections = 0
-        # Replies by command type: a result dict, an error code, None for no reply at all, or a function that takes the message and returns one of these.
-        self.replies: dict[str, dict[str, Any] | str | Callable[[dict[str, Any]], dict[str, Any] | str | None] | None] = {"lifeboat/hello": {"protocol": 1, "ha_version": "2026.12.3", "integrations": ["matter"], "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "added_later": 1}}
+        # Replies by command type: a result dict, an error code, None for no reply at all, a future with one of these for later, or a function that takes the message and returns one of all these.
+        self.replies: dict[str, dict[str, Any] | str | Awaitable[Any] | Callable[[dict[str, Any]], Any] | None] = {"lifeboat/hello": {"protocol": 1, "ha_version": "2026.12.3", "integrations": ["matter"], "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "added_later": 1}}
         self.silent_auth = False
         self._sockets: list[web.WebSocketResponse] = []
+        self._late: set[asyncio.Task[None]] = set()
+        self._closing = False
         app = web.Application()
         app.router.add_get("/api/websocket", self._serve)
         self._server = TestServer(app, host="127.0.0.1")
@@ -37,6 +39,7 @@ class FakeStandby:
         await self._server.start_server()
 
     async def close(self) -> None:
+        self._closing = True
         await self.drop()
         await self._server.close()
 
@@ -48,6 +51,10 @@ class FakeStandby:
     async def _serve(self, request: web.Request) -> web.WebSocketResponse:
         socket = web.WebSocketResponse()
         await socket.prepare(request)
+        if self._closing:
+            # The test ended while the link was connecting. The server would wait for as long as this socket is open.
+            await socket.close()
+            return socket
         self._sockets.append(socket)
         self.connections += 1
         if not self.silent_auth:
@@ -67,13 +74,23 @@ class FakeStandby:
             reply = self.replies.get(message["type"], {})
             if callable(reply):
                 reply = reply(message)
-            if reply is None:
-                continue
-            if isinstance(reply, str):
-                await socket.send_json({"id": message["id"], "type": "result", "success": False, "error": {"code": reply, "message": f"refused: {reply}"}})
+            if isinstance(reply, Awaitable):
+                # Later commands are answered meanwhile, as Home Assistant does.
+                task = asyncio.create_task(self._answer_late(socket, message, reply))
+                self._late.add(task)
+                task.add_done_callback(self._late.discard)
             else:
-                await socket.send_json({"id": message["id"], "type": "result", "success": True, "result": reply})
+                await self._answer(socket, message, reply)
         return socket
+
+    async def _answer_late(self, socket: web.WebSocketResponse, message: dict[str, Any], reply: Awaitable[Any]) -> None:
+        await self._answer(socket, message, await reply)
+
+    async def _answer(self, socket: web.WebSocketResponse, message: dict[str, Any], reply: dict[str, Any] | str | None) -> None:
+        if isinstance(reply, str):
+            await socket.send_json({"id": message["id"], "type": "result", "success": False, "error": {"code": reply, "message": f"refused: {reply}"}})
+        elif reply is not None:
+            await socket.send_json({"id": message["id"], "type": "result", "success": True, "result": reply})
 
 
 class Pauses:

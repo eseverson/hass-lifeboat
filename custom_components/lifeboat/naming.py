@@ -71,6 +71,15 @@ def entity_key(platform: str, unique_id: str) -> str:
 
 
 @callback
+def async_name(hass: HomeAssistant, device_id: str) -> str:
+    """What the user calls a target, which is a device or an entity without one."""
+    if (entry := er.async_get(hass).async_get(device_id)) is not None:
+        return er.async_get_full_entity_name(hass, entry) or device_id
+    device = dr.async_get(hass).async_get(device_id)
+    return (device and (device.name_by_user or device.name)) or device_id
+
+
+@callback
 def async_describe(hass: HomeAssistant, targets: list[Target], adopted: dict[str, Adopted]) -> dict[str, list[dict[str, Any]]]:
     """What the standby holds of the targets, as lifeboat/describe takes it: by target, one item for each of its devices."""
     entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
@@ -155,6 +164,13 @@ def async_still_shown(hass: HomeAssistant, held: list[Any], shown: list[str]) ->
         refs.setdefault(found["kind"], set()).update(found["standby_ref"])
     entities, fabric = er.async_get(hass), async_fabric_id(hass)
     return [entity_id for entity_id in shown if (entry := entities.async_get(entity_id)) and _belongs(entry, refs.get(entry.platform, set()), fabric)]
+
+
+@callback
+def async_entities_of(hass: HomeAssistant, kind: str, refs: Collection[str]) -> list[er.RegistryEntry]:
+    """What this instance has of a device that the primary refers to like this."""
+    fabric = async_fabric_id(hass)
+    return sorted((entry for entry in er.async_get(hass).entities.values() if entry.platform == kind and _belongs(entry, refs, fabric)), key=lambda entry: entry.entity_id)
 
 
 def _belongs(entry: er.RegistryEntry, refs: Collection[str], fabric: str | None) -> bool:

@@ -2,10 +2,10 @@
 
 import asyncio
 import logging
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import asdict, dataclass
 from datetime import timedelta
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import probatio as vol
 from homeassistant.config_entries import ConfigEntry
@@ -26,7 +26,7 @@ from homeassistant.helpers.storage import Store
 from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import MatterSharing
-from .naming import async_describe
+from .naming import async_describe, async_name
 from .plan import (
     KEPT_DISABLED,
     KEPT_LABEL_CHANGED,
@@ -44,6 +44,10 @@ from .plan import (
     paired_entities,
     why_kept,
 )
+
+# It imports this module.
+if TYPE_CHECKING:
+    from .coverage import Coverage
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +72,8 @@ class Keeper(MatterSharing):
         self.hass = hass
         self.entry = entry
         self.link = link
+        # What has the label, shared or not. None until that has been looked at.
+        self.targets: list[Target] | None = None
         # What the standby holds, by device ID. Without a fabric index, it is paired but the pairing could not be told apart.
         self.adopted: dict[str, Adopted] = {}
         # Why a device could not be shared or released, by device ID.
@@ -105,6 +111,7 @@ class Keeper(MatterSharing):
         self._issues: dict[str, str | None] = {}
         self._cancel_change: CALLBACK_TYPE | None = None
         self._cancel_follow_up: CALLBACK_TYPE | None = None
+        self._listeners: list[Callable[[bool], None]] = []
         self._stopped = False
 
     async def async_start(self) -> None:
@@ -139,6 +146,26 @@ class Keeper(MatterSharing):
             self._clear_issue(issue_id)
         # Again, in case that interrupted it.
         await self._async_save()
+
+    @property
+    def standby_replaced(self) -> bool:
+        """Whether the standby is another Matter controller than the one in the records. Not if Matter is not running there."""
+        return self.link.info is not None and self.link.info.matter_fabric not in (None, self._fabric)
+
+    @callback
+    def async_listen(self, listener: Callable[[bool], None]) -> CALLBACK_TYPE:
+        """Call the listener whenever the targets or the records may have changed, with whether the standby has been told everything about them."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    @callback
+    def _notify(self, done: bool) -> None:
+        for listener in list(self._listeners):
+            # Whatever is wrong there must not keep a device from being shared or released.
+            try:
+                listener(done)
+            except Exception:
+                _LOGGER.exception("Error in a callback for the shared devices")
 
     @callback
     def async_request(self, *_: Any) -> None:
@@ -198,6 +225,7 @@ class Keeper(MatterSharing):
                 await self._run()
             except Exception:
                 _LOGGER.exception("Could not bring the standby up to date")
+            self._notify(True)
 
     async def _run(self) -> None:
         configured = self.entry.data[CONF_LABEL]
@@ -207,6 +235,8 @@ class Keeper(MatterSharing):
             self._clear_issue(LABEL_CHANGED_ISSUE)
             self._forget_others(set())
             self._explain_kept({})
+            self.targets = []
+            self._notify(False)
             await self._share_matter(Changes([], [device_id for device_id, held in self.adopted.items() if held.releasing]))
             return
         self._clear_issue(LABEL_ISSUE)
@@ -215,6 +245,9 @@ class Keeper(MatterSharing):
         changes = self._check_releases(label, targets)
         self._leaving = changes.release
         self._note_carriers(label, targets)
+        self.targets = targets
+        # Sharing can take minutes for each device.
+        self._notify(False)
         await self._async_save()
         await self._share_matter(changes)
         await self._share_mqtt(targets, changes.release)
@@ -309,7 +342,7 @@ class Keeper(MatterSharing):
         if not self.link.connected:
             return
         records = self.adopted
-        if self.link.info.matter_fabric not in (None, self._fabric):
+        if self.standby_replaced:
             # The node IDs can belong to other devices on a replaced standby.
             records = {device_id: held for device_id, held in records.items() if held.kind is not Kind.MATTER}
         described = async_describe(self.hass, targets, records)
@@ -362,6 +395,7 @@ class Keeper(MatterSharing):
                     await self._describe(find_targets(self.hass, label.label_id), again=True)
             except Exception:
                 _LOGGER.exception("Could not describe the devices to the standby")
+            self._notify(True)
 
     # What the user decides.
 
@@ -400,10 +434,10 @@ class Keeper(MatterSharing):
         if (data := self._records()) != self._saved:
             await self._store.async_save(data)
             self._saved = data
+            self._notify(False)
 
     def _name(self, device_id: str) -> str:
-        device = dr.async_get(self.hass).async_get(device_id)
-        return (device and (device.name_by_user or device.name)) or device_id
+        return async_name(self.hass, device_id)
 
     def _names(self, device_ids: list[str]) -> str:
         return ", ".join(sorted(self._name(device_id) for device_id in device_ids))
@@ -434,13 +468,17 @@ class PrimaryData:
 
     link: StandbyLink
     keeper: Keeper
+    coverage: Coverage
 
     async def stop(self) -> None:
-        """Stop sharing, then say goodbye."""
+        """Stop testing and sharing, then say goodbye."""
         try:
-            await self.keeper.stop()
+            await self.coverage.stop()
         finally:
-            await self.link.stop()
+            try:
+                await self.keeper.stop()
+            finally:
+                await self.link.stop()
 
 
 type PrimaryConfigEntry = ConfigEntry[PrimaryData]

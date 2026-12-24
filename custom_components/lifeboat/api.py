@@ -5,14 +5,21 @@ from typing import Any
 import probatio as vol
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import __version__
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import STATE_UNAVAILABLE, __version__
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
 
-from .const import DOMAIN, PROTOCOL
-from .matter import MatterFailed, OtherDevice, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
-from .naming import async_apply, async_still_shown
+from .const import DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_UPDATE
+from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
+from .naming import async_apply, async_entities_of, async_still_shown
+from .plan import Kind
 from .watch import Primary, Watcher
+
+# Why a device would not work here in an outage, for the user of the primary.
+REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
+REASON_NO_ANSWER = "The standby got no answer from the device"
+REASON_NO_ENTITY = "The standby has no entity of this device"
 
 
 def _schema(fields: dict[Any, Any]) -> vol.All:
@@ -22,7 +29,7 @@ def _schema(fields: dict[Any, Any]) -> vol.All:
 
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
-    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_describe):
+    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_describe, ws_test):
         websocket_api.async_register_command(hass, command)
 
 
@@ -173,3 +180,70 @@ async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConne
     shown += async_still_shown(hass, msg["held"], [entity_id for entity_id in watcher.shown if entity_id not in shown])
     await watcher.async_set_shown(shown)
     connection.send_result(msg["id"], {"missing": missing})
+
+
+@websocket_api.websocket_command(
+    _schema(
+        {
+            vol.Required("type"): "lifeboat/test",
+            vol.Required("kind"): str,
+            vol.Required("standby_ref"): [str],
+            vol.Optional("vendor_id", default=None): vol.Any(int, None),
+            vol.Optional("product_id", default=None): vol.Any(int, None),
+            vol.Optional("serial_number", default=None): vol.Any(str, None),
+            vol.Optional("unique_id", default=None): vol.Any(str, None),
+        }
+    )
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Say whether a device would work from here in an outage. Only reads: testing must not move or switch anything, nor change what is here."""
+    if (watcher := _watcher(hass, connection, msg)) is None:
+        return
+    if hass.state is not CoreState.running:
+        # Much is still unavailable, which says nothing about an outage later on.
+        connection.send_error(msg["id"], "not_ready", "Home Assistant is still starting on the standby")
+        return
+    entries = async_entities_of(hass, msg["kind"], msg["standby_ref"])
+    match msg["kind"]:
+        case Kind.MATTER:
+            result = {"evidence": "live"}
+            reason = await _test_matter(hass, msg)
+        case Kind.MQTT:
+            # The broker repeats what the device last said. That it still answers is not known.
+            result = {"evidence": "mirrored"}
+            reason = _test_entities(hass, entries)
+        case _:
+            result = {}
+            reason = REASON_UPDATE
+    # The page offers these, and they do nothing.
+    if reason is None and (disabled := [entry.entity_id for entry in entries if entry.disabled and entry.entity_id in watcher.shown]):
+        reason = f"Disabled on the standby: {', '.join(disabled)}"
+    connection.send_result(msg["id"], {"ok": True, **result} if reason is None else {"ok": False, **result, "reason": reason})
+
+
+async def _test_matter(hass: HomeAssistant, msg: dict[str, Any]) -> str | None:
+    """Why a Matter device cannot be used from here, or None if it answered."""
+    if not msg["standby_ref"] or not msg["standby_ref"][0].isdecimal():
+        return REASON_GONE
+    try:
+        await async_check_node(hass, int(msg["standby_ref"][0]), msg["vendor_id"], msg["product_id"], msg["serial_number"], msg["unique_id"])
+    except OtherDevice:
+        return REASON_GONE
+    except MatterNotReady:
+        return REASON_NO_MATTER
+    except MatterFailed:
+        return REASON_NO_ANSWER
+    return None
+
+
+@callback
+def _test_entities(hass: HomeAssistant, entries: list[er.RegistryEntry]) -> str | None:
+    """Why a device cannot be used from here, judged by its entities, or None if it can."""
+    states = [state for entry in entries if (state := hass.states.get(entry.entity_id))]
+    if not states:
+        return REASON_NO_ENTITY
+    if unavailable := [state.entity_id for state in states if state.state == STATE_UNAVAILABLE]:
+        return f"Unavailable on the standby: {', '.join(unavailable)}"
+    return None

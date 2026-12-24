@@ -100,6 +100,11 @@
       "primary": {
         "name": "Primary"
       }
+    },
+    "sensor": {
+      "coverage": {
+        "name": "Coverage"
+      }
     }
   },
   "issues": {
@@ -114,6 +119,10 @@
     "protocol_mismatch": {
       "title": "The standby runs an incompatible version",
       "description": "The two instances run incompatible versions of Lifeboat. Outages are still detected, but nothing else is kept up to date. Update the older one."
+    },
+    "coverage_lost": {
+      "title": "{device} may not work from the standby",
+      "description": "Lifeboat has the standby test every day whether it can control the labeled devices. {device} passed that test before, but is not covered any more: {reason}.\n\nThis message goes away once {device} is covered again, or no longer has the label."
     },
     "label_missing": {
       "title": "The label \"{label}\" does not exist",

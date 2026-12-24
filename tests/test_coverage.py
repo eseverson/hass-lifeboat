@@ -1,0 +1,716 @@
+"""Tests for telling which of the labeled devices would work from the standby."""
+
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_CALL_SERVICE, EVENT_HOMEASSISTANT_STARTED, EVENT_STATE_CHANGED
+from homeassistant.core import CoreState, Event, HomeAssistant, State
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import label_registry as lr
+from homeassistant.helpers.device_registry import DeviceEntryDisabler
+from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.issue_registry import IssueSeverity
+from pytest_homeassistant.common import MockConfigEntry
+
+from custom_components.lifeboat.const import DOMAIN
+from custom_components.lifeboat.link import StandbyLink
+
+from .fake_matter import CODE
+from .fake_standby import until
+from .household import Household
+
+STORE = "lifeboat.coverage"
+SENSOR = "sensor.lifeboat_coverage"
+MINUTES = 60
+HOURS = 3600
+DAY = 86400
+START = datetime(2026, 12, 24, 9, 30, tzinfo=UTC).timestamp()
+
+LIVE = {"ok": True, "evidence": "live"}
+SILENT = {"ok": False, "evidence": "live", "reason": "The standby got no answer from the device"}
+UNTESTED = "Not tested yet"
+OLD = "The last successful test is more than 48 hours old"
+
+
+class Clock:
+    """The primary's wall clock."""
+
+    def __init__(self, house: Household) -> None:
+        self.now = START
+        self.house = house
+
+    async def advance(self, seconds: float) -> None:
+        """Let time pass, on this clock and for the timers. Those count from when they were set, so one call has to reach them."""
+        self.now += seconds
+        await self.house.later(seconds)
+
+
+@pytest.fixture
+def clock(house: Household):
+    clock = Clock(house)
+    with patch("custom_components.lifeboat.coverage.wall_time", lambda: clock.now):
+        yield clock
+
+
+def asked(house: Household) -> list[dict[str, Any]]:
+    return house.sent("test")
+
+
+def state(house: Household) -> State:
+    return house.hass.states.get(SENSOR)
+
+
+def row(house: Household, name: str = "The lock") -> dict[str, Any]:
+    """What the sensor says about a device."""
+    return next(row for row in state(house).attributes["devices"] if row["name"] == name)
+
+
+def verdict(house: Household, name: str = "The lock") -> tuple[bool, str | None]:
+    return row(house, name)["covered"], row(house, name)["reason"]
+
+
+def covered(name: str, evidence: str = "live", tested: float = START) -> dict[str, Any]:
+    return {"name": name, "covered": True, "evidence": evidence, "reason": None, "tested": datetime.fromtimestamp(tested, UTC).isoformat()}
+
+
+def answer(house: Household, reply: Any) -> None:
+    house.server.replies["lifeboat/test"] = reply
+
+
+async def start_covered(house: Household) -> str:
+    """Start with one device that passes its first test."""
+    lock = house.add()
+    await house.start()
+    await until(lambda: verdict(house) == (True, None))
+    return lock
+
+
+def add_plug(house: Household, **kwargs: Any) -> str:
+    device_id = house.home.device("mqtt", "plug", labeled=True, name_by_user="Kettle", **kwargs)
+    house.home.entity("switch.plug", "mqtt", device_id)
+    house.home.entity("sensor.power", "mqtt", device_id)
+    return device_id
+
+
+@pytest.fixture
+def mqtt(hass: HomeAssistant, house: Household):
+    entry = house.home.entry("mqtt")
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    yield entry
+    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+async def test_the_sensor_shows_what_the_tests_found(house: Household, clock: Clock, mqtt: MockConfigEntry) -> None:
+    calls: list[Event] = []
+    house.hass.bus.async_listen(EVENT_CALL_SERVICE, calls.append)
+    lock = house.add()
+    add_plug(house)
+    house.home.entity("light.bulb", "hue", house.home.device("hue", "bulb", labeled=True, name_by_user="Bulb"))
+    await house.start()
+    await until(lambda: state(house).state == "2")
+    assert state(house).attributes["total"] == 3
+    assert state(house).attributes["devices"] == [
+        {"name": "Bulb", "covered": False, "evidence": None, "reason": "hue devices are not supported", "tested": None},
+        covered("Kettle", "mirrored"),
+        covered("The lock"),
+    ]
+    # Nothing but reading happens, and only on the standby.
+    assert sorted(asked(house), key=lambda test: test["kind"]) == [{"kind": "matter", "standby_ref": ["7"], **house.identity(lock)}, {"kind": "mqtt", "standby_ref": ["plug", "power"]}]
+    assert calls == []
+    done = list(house.client.calls)
+    await clock.advance(DAY + 1)
+    await until(lambda: len(asked(house)) == 4)
+    assert not {name for name, *_ in house.client.calls[len(done) :]} - {"read_attribute", "get_matter_fabrics"}
+
+
+async def test_the_sensor_keeps_its_id_whatever_the_language(house: Household) -> None:
+    house.hass.config.language = "de"
+    await house.start()
+    entry = er.async_get(house.hass).async_get(SENSOR)
+    assert entry.unique_id == f"{house.entry.entry_id}_coverage"
+    assert (state(house).state, state(house).attributes["total"], state(house).attributes["devices"]) == ("0", 0, [])
+
+
+async def test_the_sensor_says_nothing_before_the_labels_have_been_looked_at(house: Household) -> None:
+    house.add()
+    with patch("custom_components.lifeboat.keeper.Keeper.async_request"):
+        assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+        await house.hass.async_block_till_done()
+    assert state(house).state == "unknown"
+
+
+async def test_the_sensor_only_changes_with_what_it_shows(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    changes: list[Event] = []
+    house.hass.bus.async_listen(EVENT_STATE_CHANGED, changes.append)
+    reported = state(house).last_reported
+    clock.now += 5
+    await house.keeper.reconcile()
+    house.home.device("hue", "unlabeled")
+    await house.keeper.reconcile()
+    assert (changes, state(house).last_reported) == ([], reported)
+    assert len(asked(house)) == 1
+
+
+async def test_a_device_that_is_not_shared_counts_as_not_covered(house: Household) -> None:
+    house.add("lock", {1: "a", 2: "b", 3: "noir", 4: "c", 5: "d"})
+    house.home.entity("light.strip", "wled", house.home.device("wled", "strip", labeled=True, name_by_user="Strip"))
+    house.home.entity("switch.fan", "demo", labeled=True, original_name="Fan")
+    await house.start()
+    assert (state(house).state, state(house).attributes["total"]) == ("0", 3)
+    assert verdict(house) == (False, "No pairing slot is free: remove a controller you no longer use from the device")
+    assert verdict(house, "Strip") == (False, "Waiting to be paired")
+    # One without a device goes by its own name.
+    assert verdict(house, "Fan") == (False, "demo devices are not supported")
+    assert asked(house) == []
+
+
+async def test_the_sensor_does_not_wait_for_a_pairing(house: Household) -> None:
+    await start_covered(house)
+    house.add("door")
+    pair = house.server.replies["lifeboat/adopt_matter"]
+    paired = asyncio.get_running_loop().create_future()
+    house.server.replies["lifeboat/adopt_matter"] = paired
+    run = asyncio.create_task(house.keeper.reconcile())
+    await until(lambda: len(house.sent("adopt_matter")) == 2)
+    assert (state(house).state, state(house).attributes["total"]) == ("1", 2)
+    assert verdict(house, "The door") == (False, "Waiting to be paired")
+    paired.set_result(pair({"token": CODE}))
+    await run
+    await until(lambda: state(house).state == "2")
+
+
+async def test_the_sensor_does_not_wait_for_a_pairing_when_home_assistant_starts(house: Household) -> None:
+    await start_covered(house)
+    house.add("door")
+    house.server.replies["lifeboat/adopt_matter"] = "matter_failed"
+    await house.keeper.reconcile()
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    # The standby is connected before the first run, and nothing has changed since the last one, so nothing is recorded.
+    house.server.replies["lifeboat/adopt_matter"] = None
+    house.hass.set_state(CoreState.starting)
+    await house.start()
+    assert state(house).state == "unknown"
+    house.hass.set_state(CoreState.running)
+    house.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await until(lambda: len(house.sent("adopt_matter")) == 3)
+    assert (state(house).state, state(house).attributes["total"]) == ("1", 2)
+
+
+async def test_a_label_put_back_during_a_release_covers_nothing_yet(house: Household) -> None:
+    lock = await start_covered(house)
+    release, house.server.replies["lifeboat/release_matter"] = house.server.replies["lifeboat/release_matter"], "matter_failed"
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    # From here on the standby may no longer have it.
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, "refused: matter_failed")
+    assert len(asked(house)) == 1
+    house.server.replies["lifeboat/release_matter"] = release
+    await house.keeper.reconcile()
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 2
+
+
+async def test_a_failed_pairing_is_explained_in_plain_words(house: Household) -> None:
+    house.add()
+    house.server.replies["lifeboat/adopt_matter"] = "matter_failed"
+    await house.start()
+    assert verdict(house) == (False, "refused: matter_failed")
+    house.server.replies["lifeboat/adopt_matter"] = None
+    house.label(house.add("door"), True)
+    run = asyncio.create_task(house.keeper.reconcile())
+    await until(lambda: len(house.sent("adopt_matter")) == 2)
+    await house.later(301)
+    await run
+    assert verdict(house, "The door") == (False, "The standby did not answer in time")
+
+
+async def test_a_device_shared_as_another_kind_is_not_covered(house: Household, mqtt: MockConfigEntry) -> None:
+    plug = add_plug(house)
+    await house.start()
+    await until(lambda: verdict(house, "Kettle") == (True, None))
+    # The same device, now also through Matter: the record still stands for the other way.
+    house.home.entity("light.plug", "matter", plug, labeled=True)
+    await house.keeper.reconcile()
+    assert verdict(house, "Kettle") == (False, "The standby has this device through another integration: take the label off, wait until it is released, and label it again")
+    assert len(asked(house)) == 1
+
+
+async def test_an_entity_the_standby_lacks_is_not_hidden_by_a_test(house: Household, clock: Clock) -> None:
+    lock = house.add()
+    house.home.entity("sensor.battery", "matter", lock)
+    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock", "sensor.battery"]}
+    await house.start()
+    reason = "The standby does not have lock.lock"
+    assert verdict(house) == (False, reason)
+    # It needs a moment to create them, so the first test waits for that, but not forever.
+    await clock.advance(9 * MINUTES)
+    assert asked(house) == []
+    await clock.advance(10 * MINUTES)
+    await until(lambda: len(asked(house)) == 1)
+    await until(lambda: row(house)["tested"] is not None)
+    assert verdict(house) == (False, reason)
+
+    # What the page does not show does not count.
+    house.server.replies["lifeboat/describe"] = {"missing": ["sensor.battery"]}
+    await clock.advance(11 * MINUTES)
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 1
+
+
+async def test_the_first_test_runs_once_nothing_is_missing(house: Household) -> None:
+    house.add()
+    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock"]}
+    await house.start()
+    assert asked(house) == []
+    house.server.replies["lifeboat/describe"] = {"missing": []}
+    await house.later(31)
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 1
+
+
+async def test_a_covered_device_is_tested_daily(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    await clock.advance(DAY - 60)
+    assert len(asked(house)) == 1
+    clock.now = START
+    await clock.advance(DAY + 1)
+    await until(lambda: len(asked(house)) == 2)
+    await until(lambda: state(house).attributes["devices"] == [covered("The lock", tested=START + DAY + 1)])
+
+
+async def test_a_change_is_followed_by_a_test(house: Household) -> None:
+    lock = await start_covered(house)
+    house.home.entity("light.keypad", "matter", lock)
+    await house.keeper.reconcile()
+    await until(lambda: len(asked(house)) == 2)
+    assert verdict(house) == (True, None)
+    await house.keeper.reconcile()
+    await asyncio.sleep(0.05)
+    assert len(asked(house)) == 2
+
+
+async def test_a_change_is_tested_only_after_the_standby_was_told(house: Household) -> None:
+    lock = await start_covered(house)
+    house.home.entity("light.keypad", "matter", lock)
+    await house.keeper.reconcile()
+    await until(lambda: len(asked(house)) == 2)
+    types = [kind for kind in house.server.types() if kind in ("describe", "test")]
+    assert types == ["describe", "test", "describe", "test"]
+
+
+async def test_a_failure_is_tested_again_after_ten_minutes_then_hourly(house: Household, clock: Clock) -> None:
+    lock = house.add()
+    answer(house, SILENT)
+    await house.start()
+    await until(lambda: verdict(house) == (False, SILENT["reason"]))
+    assert row(house)["evidence"] == "live"
+    assert row(house)["tested"] == covered("The lock")["tested"]
+    # Never covered: the sensor shows it, and nothing was lost.
+    assert house.issue(f"coverage_lost_{lock}") is None
+    for count, wait in ((1, 10 * MINUTES), (2, HOURS), (3, HOURS)):
+        await clock.advance(wait - 30)
+        assert len(asked(house)) == count
+        await clock.advance(wait + 1)
+        await until(lambda expected=count + 1: len(asked(house)) == expected)
+        await asyncio.sleep(0.05)
+    answer(house, LIVE)
+    await clock.advance(HOURS + 1)
+    await until(lambda: verdict(house) == (True, None))
+    await clock.advance(HOURS + 1)
+    assert len(asked(house)) == 5
+    # Another failure starts over.
+    answer(house, SILENT)
+    await clock.advance(DAY + 1)
+    await until(lambda: len(asked(house)) == 6)
+    await until(lambda: verdict(house) == (False, SILENT["reason"]))
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: len(asked(house)) == 7)
+
+
+async def test_losing_a_device_raises_an_issue_until_it_is_back(house: Household, clock: Clock) -> None:
+    lock = await start_covered(house)
+    issue_id = f"coverage_lost_{lock}"
+    assert house.issue(issue_id) is None
+    answer(house, SILENT)
+    await clock.advance(DAY + 1)
+    # The success of yesterday does not count against a clear no.
+    await until(lambda: verdict(house) == (False, SILENT["reason"]))
+    issue = house.issue(issue_id)
+    assert (issue.is_fixable, issue.severity, issue.translation_key) == (False, IssueSeverity.WARNING, "coverage_lost")
+    assert issue.translation_placeholders == {"device": "The lock", "reason": SILENT["reason"]}
+
+    # It is still lost after a restart, before anything has been tested.
+    answer(house, None)
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    assert house.issue(issue_id) is None
+    await house.start()
+    assert verdict(house) == (False, SILENT["reason"])
+    assert house.issue(issue_id) is not None
+
+    answer(house, LIVE)
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (True, None))
+    assert house.issue(issue_id) is None
+
+
+async def test_the_issue_goes_away_with_the_label(house: Household, clock: Clock, hass_storage: dict[str, Any]) -> None:
+    lock = await start_covered(house)
+    answer(house, SILENT)
+    await clock.advance(DAY + 1)
+    await until(lambda: house.issue(f"coverage_lost_{lock}"))
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.issue(f"coverage_lost_{lock}") is None
+    assert (state(house).state, state(house).attributes["devices"]) == ("0", [])
+    # Labeled anew, it has never been covered.
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    await until(lambda: verdict(house) == (False, SILENT["reason"]))
+    assert house.issue(f"coverage_lost_{lock}") is None
+
+
+async def test_a_device_that_can_no_longer_be_shared_is_lost(house: Household) -> None:
+    lock = await start_covered(house)
+    house.home.entities.async_update_entity("lock.lock", disabled_by=er.RegistryEntryDisabler.USER)
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, "No entity that can be controlled")
+    assert house.issue(f"coverage_lost_{lock}").translation_placeholders["reason"] == "No entity that can be controlled"
+    # Disabled as a whole, it is no longer among the labeled ones.
+    house.home.devices.async_update_device(lock, disabled_by=DeviceEntryDisabler.USER)
+    await house.keeper.reconcile()
+    assert state(house).attributes["total"] == 0
+    assert house.issue(f"coverage_lost_{lock}") is None
+
+
+async def test_without_the_standby_the_last_success_counts_for_48_hours(house: Household, clock: Clock) -> None:
+    lock = await start_covered(house)
+    await house.server.drop()
+    await until(lambda: not house.entry.runtime_data.link.connected)
+    await clock.advance(DAY + 1)
+    await clock.advance(DAY - 60)
+    assert state(house).attributes["devices"] == [covered("The lock")]
+    assert len(asked(house)) == 1
+    await clock.advance(DAY)
+    assert verdict(house) == (False, OLD)
+    assert row(house)["tested"] == covered("The lock")["tested"]
+    assert house.issue(f"coverage_lost_{lock}").translation_placeholders["reason"] == OLD
+
+    # The test that was due is made up for.
+    clock.now = START + 5 * DAY
+    await house.pauses.end()
+    await until(lambda: state(house).attributes["devices"] == [covered("The lock", tested=clock.now)])
+    assert len(asked(house)) == 2
+    assert house.issue(f"coverage_lost_{lock}") is None
+
+
+async def test_a_success_expires_without_any_other_event(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    answer(house, None)
+    # The timer set by the success itself.
+    await clock.advance(2 * DAY + 1)
+    assert verdict(house) == (False, OLD)
+
+
+@pytest.mark.parametrize("reply", [None, "protocol", "not_standby", "not_ready"])
+async def test_no_answer_is_no_result(house: Household, clock: Clock, reply: str | None) -> None:
+    lock = await start_covered(house)
+    answer(house, reply)
+    await clock.advance(DAY + 1)
+    await until(lambda: len(asked(house)) == 2)
+    # The end of the wait for a reply.
+    await house.later(31)
+    assert state(house).attributes["devices"] == [covered("The lock")]
+    assert house.issue(f"coverage_lost_{lock}") is None
+    # Meanwhile it is not asked all the time.
+    await house.keeper.reconcile()
+    await house.later(9 * MINUTES)
+    assert len(asked(house)) == 2
+    answer(house, LIVE)
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: state(house).attributes["devices"] == [covered("The lock", tested=clock.now)])
+
+
+async def test_a_first_test_without_an_answer_is_repeated(house: Household) -> None:
+    house.add()
+    answer(house, None)
+    await house.start()
+    await until(lambda: len(asked(house)) == 1)
+    await house.later(31)
+    assert verdict(house) == (False, UNTESTED)
+    await house.keeper.reconcile()
+    await asyncio.sleep(0.05)
+    assert len(asked(house)) == 1
+    answer(house, LIVE)
+    await house.later(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (True, None))
+
+
+async def test_a_connection_lost_during_a_test_is_no_result(house: Household) -> None:
+    house.add()
+    answer(house, None)
+    await house.start()
+    await until(lambda: len(asked(house)) == 1)
+    answer(house, LIVE)
+    await house.reconnect()
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 2
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason", "evidence"),
+    [
+        ("unknown_command", "Update Lifeboat on the standby", None),
+        ("invalid_format", "The standby could not test the device", None),
+        ({}, "The standby could not test the device", None),
+        ({"ok": "yes", "evidence": "certain", "reason": 5}, "The standby could not test the device", None),
+        ({"ok": False, "reason": "A reason of a newer version", "evidence": "mirrored", "added_later": 1}, "A reason of a newer version", "mirrored"),
+    ],
+)
+async def test_other_answers(house: Household, reply: Any, reason: str, evidence: str | None) -> None:
+    house.add()
+    answer(house, reply)
+    await house.start()
+    await until(lambda: verdict(house) == (False, reason))
+    assert row(house)["evidence"] == evidence
+
+
+async def test_results_survive_a_restart(house: Household, clock: Clock, hass_storage: dict[str, Any]) -> None:
+    await start_covered(house)
+    clock.now += 20 * HOURS
+    answer(house, None)
+    assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+    await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    assert state(house).attributes["devices"] == [covered("The lock")]
+    assert len(asked(house)) == 1
+    # A day after the last test, not after the restart.
+    await clock.advance(4 * HOURS - 60)
+    assert len(asked(house)) == 1
+    await clock.advance(4 * HOURS + 1)
+    await until(lambda: len(asked(house)) == 2)
+
+
+async def test_a_change_during_the_downtime_is_tested_at_once(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = await start_covered(house)
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    house.home.entity("light.keypad", "matter", lock)
+    await house.start()
+    await until(lambda: len(asked(house)) == 2)
+
+
+async def test_a_result_is_stored_soon_even_without_a_shutdown(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = await start_covered(house)
+    await house.later(11)
+    assert set(hass_storage[STORE]["data"]["results"]) == {lock}
+    assert hass_storage[STORE]["data"]["covered_before"] == [lock]
+
+
+async def test_a_result_that_became_too_old_during_the_downtime(house: Household, clock: Clock) -> None:
+    lock = await start_covered(house)
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    clock.now += 3 * DAY
+    answer(house, None)
+    await house.start()
+    await until(lambda: len(asked(house)) == 2)
+    assert verdict(house) == (False, OLD)
+    assert house.issue(f"coverage_lost_{lock}") is not None
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_a_clock_that_jumped_back_does_not_make_a_success_last_longer(house: Household, clock: Clock, restart: bool) -> None:
+    await start_covered(house)
+    clock.now = START - 10 * DAY
+    answer(house, None)
+    if restart:
+        assert await house.hass.config_entries.async_reload(house.entry.entry_id)
+        await until(lambda: house.entry.runtime_data.link.connected)
+    await house.keeper.reconcile()
+    # The device did answer, whatever the time was.
+    assert verdict(house) == (True, None)
+    clock.now += 2 * DAY - 1
+    await house.keeper.reconcile()
+    assert verdict(house) == (True, None)
+    clock.now += 2
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, OLD)
+
+
+async def test_a_clock_that_jumped_ahead_costs_no_more_than_a_test(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    clock.now += 30 * DAY
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, OLD)
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (True, None))
+
+
+async def test_a_test_put_off_for_a_doubtful_result_is_not_put_off_again(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    clock.now += 30 * DAY
+    with patch("custom_components.lifeboat.coverage.async_call_later", wraps=async_call_later) as call_later:
+        await house.keeper.reconcile()
+        await house.keeper.reconcile()
+    # Every run would otherwise start the wait anew, and frequent ones would never let it end.
+    assert [call.args[1] for call in call_later.call_args_list] == [10 * MINUTES]
+
+
+async def test_one_device_at_a_time(house: Household) -> None:
+    house.add("lock")
+    house.add("door")
+    first = asyncio.get_running_loop().create_future()
+    answer(house, first)
+    await house.start()
+    await until(lambda: len(asked(house)) == 1)
+    await house.keeper.reconcile()
+    await asyncio.sleep(0.05)
+    assert len(asked(house)) == 1
+    first.set_result(LIVE)
+    await until(lambda: state(house).state == "2")
+    assert len(asked(house)) == 2
+
+
+async def test_an_answer_about_a_device_released_meanwhile_is_dropped(house: Household, hass_storage: dict[str, Any]) -> None:
+    lock = house.add()
+    late = asyncio.get_running_loop().create_future()
+    answer(house, late)
+    await house.start()
+    await until(lambda: len(asked(house)) == 1)
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    house.label(lock, True)
+    house.server.replies["lifeboat/adopt_matter"] = "matter_failed"
+    await house.keeper.reconcile()
+    late.set_result(LIVE)
+    await asyncio.sleep(0.05)
+    assert verdict(house) == (False, "refused: matter_failed")
+    await house.entry.runtime_data.stop()
+    assert hass_storage.get(STORE, {"data": {"results": {}}})["data"]["results"] == {}
+
+
+async def test_an_answer_about_an_earlier_state_is_followed_by_another_test(house: Household) -> None:
+    lock = house.add()
+    late = asyncio.get_running_loop().create_future()
+    answer(house, late)
+    await house.start()
+    await until(lambda: len(asked(house)) == 1)
+    house.home.entity("light.keypad", "matter", lock)
+    await house.keeper.reconcile()
+    answer(house, SILENT)
+    late.set_result(LIVE)
+    await until(lambda: verdict(house) == (False, SILENT["reason"]))
+    assert len(asked(house)) == 2
+
+
+async def test_a_pairing_removed_by_hand_ends_the_coverage(house: Household) -> None:
+    lock = await start_covered(house)
+    await house.remove_orphaned(lock)
+    assert verdict(house) == (False, "Waiting to be paired")
+    assert house.issue(f"coverage_lost_{lock}") is not None
+
+
+async def test_a_replaced_standby_covers_no_matter_device(house: Household) -> None:
+    lock = await start_covered(house)
+    house.hello(matter_fabric="0000000000000DEF")
+    house.nodes.clear()
+    await house.reconnect()
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, "The standby was replaced: confirm it in Repairs")
+    # The node ID can be another device's there.
+    assert len(asked(house)) == 1
+
+    await house.confirm("standby_replaced")
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 2
+    assert house.issue(f"coverage_lost_{lock}") is None
+
+
+async def test_a_standby_that_is_still_starting_matter_has_not_lost_its_entities(house: Household) -> None:
+    lock = await start_covered(house)
+    house.hello(matter_fabric=None, matter_label=None)
+    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock"]}
+    await house.reconnect()
+    await until(lambda: house.keeper.missing)
+    assert verdict(house) == (True, None)
+    assert house.issue(f"coverage_lost_{lock}") is None
+
+    # But that is not taken for granted until the next day.
+    answer(house, {"ok": False, "evidence": "live", "reason": "Matter is not running on the standby"})
+    await house.later(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (False, "Matter is not running on the standby"))
+
+
+async def test_a_standby_whose_matter_comes_back_as_another_one_is_not_asked(house: Household) -> None:
+    await start_covered(house)
+    house.hello(matter_fabric=None, matter_label=None)
+    answer(house, SILENT)
+    await house.reconnect()
+    await until(lambda: house.entry.runtime_data.link.info.matter_fabric is None)
+    await house.keeper.reconcile()
+    house.hello(matter_fabric="0000000000000DEF", matter_label="Lifeboat")
+    await house.later(DAY + 1)
+    await until(lambda: verdict(house) == (False, "The standby was replaced: confirm it in Repairs"))
+    assert len(asked(house)) == 1
+
+
+async def test_a_label_that_is_gone_leaves_nothing_to_cover(house: Household) -> None:
+    lock = await start_covered(house)
+    lr.async_get(house.hass).async_delete(house.home.label)
+    await house.keeper.reconcile()
+    assert (state(house).state, state(house).attributes["total"]) == ("0", 0)
+    assert house.issue(f"coverage_lost_{lock}") is None
+
+
+async def test_an_unexpected_error_does_not_stop_the_tests(house: Household, caplog: pytest.LogCaptureFixture) -> None:
+    house.add()
+    real = StandbyLink.call
+
+    async def call(link: StandbyLink, command: str, **kwargs: Any) -> dict[str, Any]:
+        if command == "lifeboat/test":
+            raise RuntimeError("boom")
+        return await real(link, command, **kwargs)
+
+    with patch.object(StandbyLink, "call", call):
+        await house.start()
+        await until(lambda: "Could not test The lock" in caplog.text)
+    assert verdict(house) == (False, UNTESTED)
+    await house.later(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (True, None))
+
+
+async def test_stopping_during_a_test(house: Household) -> None:
+    lock = await start_covered(house)
+    answer(house, None)
+    await house.later(DAY + 1)
+    await until(lambda: len(asked(house)) == 2)
+    async with asyncio.timeout(1):
+        assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    assert state(house).state == "unavailable"
+    assert house.issue(f"coverage_lost_{lock}") is None
+    await house.later(3 * DAY)
+    assert len(asked(house)) == 2
+
+
+async def test_nothing_is_reported_after_stopping(house: Household) -> None:
+    lock = await start_covered(house)
+    await house.entry.runtime_data.stop()
+    # The entry is still loaded, as while Home Assistant shuts down.
+    await house.remove_orphaned(lock)
+    assert house.issue(f"coverage_lost_{lock}") is None
+
+
+async def test_removing_the_entry_forgets_the_results(house: Household, hass_storage: dict[str, Any]) -> None:
+    await start_covered(house)
+    await house.later(11)
+    assert STORE in hass_storage
+    await house.hass.config_entries.async_remove(house.entry.entry_id)
+    assert STORE not in hass_storage
+    assert er.async_get(house.hass).async_get(SENSOR) is None
+    assert not [key for key, issue in ir.async_get(house.hass).issues.items() if issue.active and key[0] == DOMAIN]

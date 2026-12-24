@@ -263,7 +263,7 @@ def test_every_issue_action_and_exception_has_a_string() -> None:
         assert ("description" in issue) != ("fix_flow" in issue), name
     fixable = {name for name, issue in strings["issues"].items() if "fix_flow" in issue}
     assert fixable == {"label_changed", "last_slot", "standby_replaced"}
-    assert set(strings["issues"]) - fixable == {"label_missing", "no_notify_actions", "no_slot", "protocol_mismatch", "standby_unreachable"}
+    assert set(strings["issues"]) - fixable == {"coverage_lost", "label_missing", "no_notify_actions", "no_slot", "protocol_mismatch", "standby_unreachable"}
     assert set(strings["exceptions"]) == {"no_pairing", "not_primary", "pairing_not_removed"}
     actions = yaml.safe_load((component / "services.yaml").read_text())
     assert {name: set(action["fields"]) for name, action in actions.items()} == {name: set(text["fields"]) for name, text in strings["services"].items()}

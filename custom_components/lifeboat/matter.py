@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.hass_dict import HassKey
 
-from .const import COMMISSION_TIMEOUT, INDEX_TIMEOUT, MATTER_TIMEOUT, PAIRING_TIMEOUT
+from .const import COMMISSION_TIMEOUT, INDEX_TIMEOUT, MATTER_TIMEOUT, PAIRING_TIMEOUT, TEST_TIMEOUT
 from .plan import Pairings
 
 # The Matter client library is only installed where Matter is used, so everything from it and from the integration is imported where it is needed.
@@ -36,7 +36,7 @@ class MatterNotReady(MatterFailed):
 
 
 class OtherDevice(MatterFailed):
-    """The node ID belongs to another device here than the one it was sent for."""
+    """The node ID belongs to another device here than the one it was sent for, or to none."""
 
 
 @asynccontextmanager
@@ -52,6 +52,8 @@ async def _calls(limit: float) -> AsyncIterator[None]:
         raise MatterFailed("The connection to the Matter server was lost") from None
     except MatterFailed:
         raise
+    except TimeoutError:
+        raise MatterFailed("The Matter server or the device did not answer in time") from None
     except Exception as err:
         # Any type, because the client also lets through what its parser and its connection raise.
         raise MatterFailed(f"The Matter server or the device answered with an error ({type(err).__name__})") from None
@@ -195,6 +197,23 @@ async def async_remove_node(hass: HomeAssistant, node_id: int, vendor_id: int | 
     async with _calls(MATTER_TIMEOUT):
         with suppress(NodeNotExists):
             await client.remove_node(node_id)
+
+
+async def async_check_node(hass: HomeAssistant, node_id: int, vendor_id: int | None, product_id: int | None, serial_number: str | None, unique_id: str | None) -> None:
+    """Return if a device answers over its pairing with this instance. Raises OtherDevice if the node is not that device or gone."""
+    client = _client(hass)
+    from matter_server.common.errors import NodeNotExists  # noqa: PLC0415
+
+    if all(node.node_id != node_id for node in client.get_nodes()) or async_is_other_device(hass, node_id, vendor_id, product_id, serial_number, unique_id):
+        raise OtherDevice(f"Node {node_id} is not that device on the standby")
+    async with _calls(TEST_TIMEOUT):
+        try:
+            # Neither the client nor the server answers this from what it remembers, unlike get_matter_fabrics or node.available.
+            values = await client.read_attribute(node_id, _COMMISSIONED_FABRICS)
+        except NodeNotExists:
+            raise OtherDevice(f"Node {node_id} does not exist on the standby") from None
+        if values.get(_COMMISSIONED_FABRICS) is None:
+            raise MatterFailed("The device did not send the value")
 
 
 @callback
