@@ -1,9 +1,4 @@
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-    <img src="docs/images/logo-light.svg" height="110" alt="Lifeboat">
-  </picture>
-</h1>
+<h1 align="center"><img src="docs/images/logo.svg" height="110" alt="Lifeboat"></h1>
 
 Lifeboat is a Home Assistant integration that keeps your most important devices under control when your main server goes down.
 
