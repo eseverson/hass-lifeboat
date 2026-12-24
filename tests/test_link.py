@@ -61,7 +61,9 @@ async def test_hello_then_a_heartbeat_every_30_s(link: StandbyLink, server: Fake
     for count in (2, 3):
         await pauses.end()
         await until(lambda: server.types().count("heartbeat") == count)
-    assert pauses.lengths[:3] == [30, 30, 30]
+    # The link pauses once it has the reply, which is later than when the standby has the heartbeat.
+    await until(lambda: len(pauses.lengths) == 3)
+    assert pauses.lengths == [30, 30, 30]
 
 
 async def test_optional_fields_of_hello_have_defaults(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby) -> None:
