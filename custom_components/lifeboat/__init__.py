@@ -1,18 +1,22 @@
 """Lifeboat: keep a standby Home Assistant ready to control critical devices."""
 
+import logging
+
 from homeassistant.const import Platform
 from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.importlib import async_import_module
 from homeassistant.helpers.typing import ConfigType
 
 from .api import async_register_commands
 from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, ROLE_PRIMARY
 from .coverage import Coverage, coverage_store
-from .dashboard import async_setup_dashboard
 from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_actions, keeper_store
 from .link import StandbyLink
 from .watch import LifeboatConfigEntry, Watcher, standby_store
+
+_LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 STANDBY_PLATFORMS = [Platform.BINARY_SENSOR]
@@ -34,11 +38,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | Pr
     watcher = Watcher(hass, entry)
     await watcher.async_start()
     entry.runtime_data = watcher
-    async_setup_dashboard(hass, entry)
+    await _async_add_page(hass, entry)
     _check_notify_actions(hass, entry)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, STANDBY_PLATFORMS)
     return True
+
+
+async def _async_add_page(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
+    """Add the page if possible. It is built on parts of Home Assistant that can change with any update, even so that it cannot be imported, and the alerts have to work without it."""
+    try:
+        dashboard = await async_import_module(hass, f"{__package__}.dashboard")
+        dashboard.async_setup_dashboard(hass, entry)
+    except Exception:
+        _LOGGER.exception("Could not add the page to control the essentials. Outages are announced all the same")
 
 
 async def _async_setup_primary(hass: HomeAssistant, entry: PrimaryConfigEntry) -> bool:

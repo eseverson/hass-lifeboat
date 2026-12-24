@@ -1,9 +1,11 @@
 """Tests for the generated essentials page."""
 
 import logging
+import sys
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from homeassistant.components import frontend
@@ -14,6 +16,7 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.template import Template
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events, async_fire_time_changed, async_mock_service
 
@@ -500,3 +503,34 @@ async def test_taken_path_is_left_alone(hass: HomeAssistant, world, caplog: pyte
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert hass.data[frontend.DATA_PANELS]["lifeboat"].component_name == "iframe"
     assert "lifeboat" not in hass.data[LOVELACE_DATA].dashboards
+
+
+@pytest.mark.parametrize(
+    "broken",
+    ["custom_components.lifeboat.dashboard.LifeboatDashboard", "homeassistant.components.frontend.async_register_built_in_panel", "custom_components.lifeboat.dashboard.async_track_time_change", "missing module"],
+)
+async def test_the_alert_does_not_need_the_page(hass: HomeAssistant, world: World, hass_ws_client, caplog: pytest.LogCaptureFixture, broken: str) -> None:
+    # As after an update of Home Assistant that has changed what the page is built on.
+    phone = async_mock_service(hass, "notify", "phone")
+    entry = MockConfigEntry(domain=DOMAIN, data={"role": "standby"}, options={"notify_actions": ["notify.phone"]})
+    entry.add_to_hass(hass)
+    assert await async_setup_component(hass, "frontend", {})
+    with patch.dict(sys.modules, {"custom_components.lifeboat.dashboard": None}) if broken == "missing module" else patch(broken, side_effect=AttributeError("changed")):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        client = await hass_ws_client(hass)
+        for command in (HELLO, {"type": "lifeboat/heartbeat"}):
+            await client.send_json_auto_id(command)
+            assert (await client.receive_json())["success"]
+        # The primary gets to know why its devices are not covered.
+        plug = er.async_get(hass).async_get_or_create("switch", "mqtt", "plug")
+        hass.states.async_set(plug.entity_id, "on")
+        await client.send_json_auto_id({"type": "lifeboat/test", "kind": "mqtt", "standby_ref": ["plug"]})
+        assert (await client.receive_json())["result"] == {"ok": False, "evidence": "mirrored", "reason": "The standby could not add its page: /lifeboat is already in use there, or its log says what went wrong"}
+    assert [record for record in caplog.records if record.levelno == logging.ERROR and "page" in record.getMessage() and record.exc_info]
+    # Nor is half of it left behind.
+    assert not frontend.async_panel_exists(hass, "lifeboat")
+    assert "lifeboat" not in hass.data[LOVELACE_DATA].dashboards
+    world.open_hosts.discard("primary.test")
+    await world.advance(hass, 200)
+    assert [call.data["title"] for call in phone] == ["noir is down"]
+    assert await hass.config_entries.async_unload(entry.entry_id)

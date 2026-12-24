@@ -169,12 +169,6 @@ class LifeboatDashboard(LovelaceConfig):
 
 
 @callback
-def async_has_dashboard(hass: HomeAssistant) -> bool:
-    """Whether the page is there, and not something else in its place."""
-    return isinstance(hass.data[LOVELACE_DATA].dashboards.get(URL_PATH), LifeboatDashboard)
-
-
-@callback
 def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
     """Add the page to the sidebar, and keep it current until the entry is unloaded."""
     dashboards = hass.data[LOVELACE_DATA].dashboards
@@ -182,10 +176,9 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         _LOGGER.warning("%s is already in use, so the Lifeboat page is not added", DASHBOARD_PATH)
         return
     watcher = entry.runtime_data
-    dashboard = dashboards[URL_PATH] = LifeboatDashboard(hass, watcher)
-    frontend.async_register_built_in_panel(hass, "lovelace", sidebar_title=TITLE, sidebar_icon=ICON, frontend_url_path=URL_PATH, config={"mode": MODE_YAML})
-
+    dashboard = LifeboatDashboard(hass, watcher)
     debouncer = Debouncer(hass, _LOGGER, cooldown=REFRESH_COOLDOWN, immediate=False, function=dashboard.async_refresh)
+    entry.async_on_unload(debouncer.async_shutdown)
 
     @callback
     def changed(_event: Event | None = None) -> None:
@@ -202,13 +195,6 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         old, new = data["old_state"], data["new_state"]
         return old is not None and new is not None and old.name != new.name and data["entity_id"] in watcher.shown
 
-    @callback
-    def remove() -> None:
-        debouncer.async_shutdown()
-        frontend.async_remove_panel(hass, URL_PATH)
-        dashboards.pop(URL_PATH)
-
-    entry.async_on_unload(remove)
     entry.async_on_unload(watcher.async_listen(changed))
     for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED):
         entry.async_on_unload(hass.bus.async_listen(event_type, changed))
@@ -216,3 +202,16 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, changed, event_filter=event_filter))
     # From midnight on, an outage that began before it is given with its day.
     entry.async_on_unload(async_track_time_change(hass, changed, hour=0, minute=0, second=0))
+
+    # Last, so that there is no half of a page if anything fails.
+    frontend.async_register_built_in_panel(hass, "lovelace", sidebar_title=TITLE, sidebar_icon=ICON, frontend_url_path=URL_PATH, config={"mode": MODE_YAML})
+    dashboards[URL_PATH] = dashboard
+    # Something else can take its place.
+    watcher.has_page = lambda: dashboards.get(URL_PATH) is dashboard
+
+    @callback
+    def remove() -> None:
+        frontend.async_remove_panel(hass, URL_PATH)
+        dashboards.pop(URL_PATH)
+
+    entry.async_on_unload(remove)

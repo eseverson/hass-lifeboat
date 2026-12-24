@@ -517,7 +517,7 @@ async def test_without_the_page_nothing_is_covered(hass: HomeAssistant, standby:
     frontend.async_register_built_in_panel(hass, "iframe", "Mine", frontend_url_path="lifeboat")
     assert await hass.config_entries.async_setup(standby.entry_id)
     for command in (matter_test(lock), plug):
-        assert (await primary(command))["result"]["reason"] == "The standby could not add its page: /lifeboat is already in use there"
+        assert (await primary(command))["result"]["reason"] == "The standby could not add its page: /lifeboat is already in use there, or its log says what went wrong"
 
 
 async def test_a_kind_of_device_from_a_newer_primary_is_not_covered(primary) -> None:

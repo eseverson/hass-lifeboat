@@ -134,6 +134,8 @@ class Watcher:
         self.hass = hass
         self.entry = entry
         self.primary: Primary | None = None
+        # Whether the page is there. Replaced by the page, which nothing here depends on.
+        self.has_page: Callable[[], bool] = lambda: False
         # The entities the primary shares, in the order the page lists them.
         self.shown: list[str] = []
         # The config entries that Lifeboat created here. Only these are deleted when the primary takes a device back.

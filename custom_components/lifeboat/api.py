@@ -14,7 +14,6 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
 from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_STARTING, REASON_UPDATE
-from .dashboard import async_has_dashboard
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
@@ -25,7 +24,7 @@ from .watch import AlertNotAccepted, Primary, Watcher
 REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
 REASON_NO_ANSWER = "The standby got no answer from the device"
 REASON_NO_ENTITY = "The standby has no entity of this device"
-REASON_NO_PAGE = f"The standby could not add its page: {DASHBOARD_PATH} is already in use there"
+REASON_NO_PAGE = f"The standby could not add its page: {DASHBOARD_PATH} is already in use there, or its log says what went wrong"
 REASON_NOT_SHOWN = "The standby's page does not show this device"
 REASON_NOT_LOADED = "The device is set up on the standby but not running there: see Settings > Devices & services there"
 
@@ -293,7 +292,7 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
             result = {}
             reason = REASON_UPDATE
     if reason is None:
-        reason = _test_page(hass, msg["entities"], entries, watcher.shown)
+        reason = _test_page(hass, msg["entities"], entries, watcher)
     # The entities are named because a version that does not know the field would leave them out, and the primary must not take that for a yes.
     connection.send_result(msg["id"], {"ok": True, **result, "confirmed": [entity["entity_id"] for entity in msg["entities"]]} if reason is None else {"ok": False, **result, "reason": reason})
 
@@ -359,10 +358,11 @@ def _test_entities(hass: HomeAssistant, entries: list[er.RegistryEntry]) -> str 
 
 
 @callback
-def _test_page(hass: HomeAssistant, wanted: list[dict[str, Any]], entries: list[er.RegistryEntry], shown: list[str]) -> str | None:
+def _test_page(hass: HomeAssistant, wanted: list[dict[str, Any]], entries: list[er.RegistryEntry], watcher: Watcher) -> str | None:
     """Why the user cannot operate these entities of a device from the page, or None if that is possible. A device can answer for a part that does not."""
-    if not async_has_dashboard(hass):
+    if not watcher.has_page():
         return REASON_NO_PAGE
+    shown = watcher.shown
     if wanted:
         here = {(entry.domain, entity_key(entry.platform, entry.unique_id)): entry for entry in entries}
         found = {entity["entity_id"]: here.get((split_entity_id(entity["entity_id"])[0], entity["key"])) for entity in wanted}
