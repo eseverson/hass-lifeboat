@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="28 25.5 456 456" role="img" aria-label="Lifeboat">
+  <path d="M112 214 256 88 400 214" fill="none" stroke="#12263A" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="256" cy="240" r="38" fill="#FFC23D"/>
+  <clipPath id="hull"><path d="M37 306C32 286 49 273 67 280C184 325 328 325 445 280C463 273 480 286 475 306C455 392 378 446 256 446C134 446 57 392 37 306Z"/></clipPath>
+  <g clip-path="url(#hull)">
+    <path d="M0 256H512V470H0Z" fill="#FF5B2E"/>
+    <path d="M0 366C44 344 86 344 128 366C170 388 214 388 256 366C298 344 342 344 384 366C426 388 470 388 512 366V470H0Z" fill="#DB3D14"/>
+  </g>
+</svg>
