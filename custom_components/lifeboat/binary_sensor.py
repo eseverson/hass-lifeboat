@@ -8,7 +8,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import DOMAIN, PRIMARY_SENSOR
 from .outage import Status
 from .watch import LifeboatConfigEntry, Watcher
 
@@ -28,7 +28,7 @@ class PrimarySensor(BinarySensorEntity):
     def __init__(self, watcher: Watcher) -> None:
         self._watcher = watcher
         # The dashboard refers to this ID, so it must not depend on the system language.
-        self.entity_id = "binary_sensor.lifeboat_primary"
+        self.entity_id = PRIMARY_SENSOR
         self._attr_unique_id = f"{watcher.entry.entry_id}_primary"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, watcher.entry.entry_id)}, name="Lifeboat", entry_type=DeviceEntryType.SERVICE)
 

@@ -14,7 +14,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.json import cached_json_fragment, json_fragment
 
-from .const import DASHBOARD_PATH
+from .const import DASHBOARD_PATH, PRIMARY_SENSOR
 from .watch import LifeboatConfigEntry, Watcher
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,7 +22,6 @@ _LOGGER = logging.getLogger(__name__)
 URL_PATH = DASHBOARD_PATH.removeprefix("/")
 TITLE = "Lifeboat"
 ICON = "mdi:lifebuoy"
-SENSOR = "binary_sensor.lifeboat_primary"
 EMPTY = 'Nothing is set up yet. Label a device "critical" on the main server.'
 TOGGLED = {"fan", "light", "switch"}
 PRESSED = {"button", "input_button"}
@@ -68,7 +67,7 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str) -> dict[str,
         groups.setdefault(area.id if area else None, (area.name if area else "Other", []))[1].extend(_cards(entity_id))
     ordered = sorted(groups.items(), key=lambda group: (group[0] is None, group[1][0].casefold()))
 
-    primary = _tile(SENSOR, {"action": "more-info"}, **({"name": primary_name} if primary_name else {}))
+    primary = _tile(PRIMARY_SENSOR, {"action": "more-info"}, **({"name": primary_name} if primary_name else {}))
     sections = [[primary], *([{"type": "heading", "heading": name}, *cards] for _, (name, cards) in ordered)]
     if not groups:
         sections.append([{"type": "markdown", "content": EMPTY}])
@@ -132,7 +131,8 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
 
     @callback
     def appears_or_disappears(data: dict[str, Any]) -> bool:
-        return data["entity_id"] in watcher.shown and (data["old_state"] is None or data["new_state"] is None)
+        # Nearly every state change is neither, so that is ruled out before the list is searched.
+        return (data["old_state"] is None or data["new_state"] is None) and data["entity_id"] in watcher.shown
 
     @callback
     def remove() -> None:

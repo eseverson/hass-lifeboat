@@ -100,6 +100,8 @@ class Watcher:
         self._pending: dict[str, Any] | None = None
         self._deliveries: set[asyncio.Task[None]] = set()
         self._listeners: set[Callable[[], None]] = set()
+        # What the listeners were last told about.
+        self._notified: tuple[Any, ...] | None = None
         self._stopped = False
 
     @property
@@ -117,6 +119,7 @@ class Watcher:
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), Status(data["status"]), self._down_since)
             pending = data.get("pending")
+        self._notified = self._listened_to()
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=EVALUATE_INTERVAL)))
         self.entry.async_on_unload(self._stop)
         if pending:
@@ -173,8 +176,15 @@ class Watcher:
         self._notify()
         await self._async_save()
 
+    def _listened_to(self) -> tuple[Any, ...]:
+        return self.status, self.since, self.primary, tuple(self.shown)
+
     @callback
     def _notify(self) -> None:
+        """Call the listeners, unless nothing they read has changed."""
+        if (current := self._listened_to()) == self._notified:
+            return
+        self._notified = current
         for listener in list(self._listeners):
             listener()
 

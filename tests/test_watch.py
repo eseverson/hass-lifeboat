@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import timedelta
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -419,3 +419,30 @@ async def test_data_stored_without_shown_entities_loads(hass: HomeAssistant, wor
     assert await hass.config_entries.async_setup(entry.entry_id)
     assert entry.runtime_data.shown == []
     assert entry.runtime_data.primary.name == "noir"
+
+
+async def test_listeners_hear_only_of_real_changes(hass: HomeAssistant, standby: MockConfigEntry, paired, world: World, phone) -> None:
+    watcher = standby.runtime_data
+    listener = Mock()
+    watcher.async_listen(listener)
+
+    await paired("lifeboat/heartbeat")
+    await world.advance(hass, 30)
+    await paired(HELLO)
+    await watcher.async_set_shown([])
+    listener.assert_not_called()
+
+    await watcher.async_set_shown(["light.a"])
+    assert listener.call_count == 1
+    await paired(HELLO, primary_name="attic")
+    assert listener.call_count == 2
+    await go_down(hass, world)
+    assert listener.call_count == 3
+    assert hass.states.get(SENSOR).state == "off"
+    await world.advance(hass, 30)
+    assert listener.call_count == 3
+
+    world.open_hosts.add("primary.test")
+    await paired("lifeboat/heartbeat")
+    assert listener.call_count == 4
+    assert hass.states.get(SENSOR).state == "on"

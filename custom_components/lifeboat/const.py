@@ -5,6 +5,8 @@ from typing import Final
 DOMAIN: Final = "lifeboat"
 DEFAULT_LABEL: Final = "critical"
 DASHBOARD_PATH: Final = "/lifeboat"
+# The page refers to the sensor by this ID.
+PRIMARY_SENSOR: Final = "binary_sensor.lifeboat_primary"
 
 # Both instances speak this; they may be months apart, so it only changes on an incompatible change.
 PROTOCOL: Final = 1
