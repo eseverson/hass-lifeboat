@@ -1,7 +1,8 @@
 """Tests for the generated essentials page."""
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
+from html.parser import HTMLParser
 from typing import Any
 
 import pytest
@@ -12,16 +13,21 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.template import Template
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import MockConfigEntry, async_capture_events, async_fire_time_changed
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events, async_fire_time_changed, async_mock_service
 
 from custom_components.lifeboat.const import DOMAIN
 from custom_components.lifeboat.dashboard import LifeboatDashboard, build
+from custom_components.lifeboat.outage import Status
 
-from .conftest import HELLO
+from .conftest import HELLO, World
 
 SENSOR = "binary_sensor.lifeboat_primary"
 EMPTY = 'Nothing is set up yet. Label a device "critical" on the main server.'
+FULL = {"columns": "full"}
+# Without a text of its own the frontend adds "Are you sure you want to run action ..." under the question.
+BLANK = "\u00a0"
 
 
 def add(hass: HomeAssistant, entity_id: str, area: str | None = None) -> str:
@@ -40,6 +46,41 @@ def sections(config: dict[str, Any]) -> list[list[dict[str, Any]]]:
     (view,) = config["views"]
     assert view["type"] == "sections"
     return [section["cards"] for section in view["sections"]]
+
+
+class Markup(HTMLParser):
+    """The elements and the text a browser would make of a piece of HTML."""
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+        self.text = ""
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, dict(attrs)))
+
+    def handle_data(self, data: str) -> None:
+        self.text += data
+
+
+def primary_card(config: dict[str, Any]) -> dict[str, Any]:
+    (card,) = sections(config)[0]
+    return card
+
+
+def alert(hass: HomeAssistant, card: dict[str, Any]) -> str:
+    """What the down alert says, rendered as the markdown card renders it."""
+    assert (card["type"], card["text_only"], card["grid_options"]) == ("markdown", True, FULL)
+    markup = Markup(Template(card["content"], hass).async_render(parse_result=False))
+    assert markup.tags == [("ha-alert", {"alert-type": "error"})]
+    return markup.text
+
+
+def at(local: str) -> float:
+    """A wall-clock time in the standby's zone, as the watcher keeps it."""
+    return datetime.fromisoformat(local).replace(tzinfo=dt_util.get_default_time_zone()).timestamp()
 
 
 def tiles(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -63,7 +104,101 @@ async def test_primary_comes_first(hass: HomeAssistant, standby: MockConfigEntry
     first = sections(build(hass, ["light.hall"], "noir"))[0][0]
     assert (first["type"], first["entity"], first["name"]) == ("tile", SENSOR, "noir")
     assert first["tap_action"] == first["icon_tap_action"] == {"action": "more-info"}
+    assert first["grid_options"] == FULL
     assert "name" not in sections(build(hass, [], ""))[0][0]
+
+
+@pytest.mark.parametrize("status", [Status.UP, Status.WAITING, Status.LINK_BROKEN])
+async def test_primary_is_green_while_up(hass: HomeAssistant, standby: MockConfigEntry, status: Status) -> None:
+    card = primary_card(build(hass, [], "noir", status=status, since=at("2026-12-23 14:32")))
+    assert (card["type"], card["entity"], card["color"]) == ("tile", SENSOR, "green")
+
+
+async def test_primary_is_a_plain_tile_before_anything_is_known(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    card = primary_card(build(hass, [], "noir", status=Status.UNKNOWN))
+    assert card["type"] == "tile" and "color" not in card
+
+
+@pytest.mark.parametrize(
+    ("now", "since"),
+    [
+        ("2026-12-23 23:59", "since 14:32."),
+        ("2026-12-24 00:00", "since 14:32 on December 23."),
+    ],
+)
+async def test_down_alert_says_since_when(hass: HomeAssistant, standby: MockConfigEntry, freezer, now: str, since: str) -> None:
+    freezer.move_to(dt_util.utc_from_timestamp(at(now)))
+    config = build(hass, [add(hass, "light.hall")], "noir", status=Status.DOWN, since=at("2026-12-23 14:32"))
+    assert alert(hass, primary_card(config)) == f"noir is down {since} These controls still work without it."
+    # Across the whole page on a wide screen, not one column of it.
+    assert config["views"][0]["sections"][0]["column_span"] == 4
+    assert [card["entity"] for card in tiles(config)] == ["light.hall"]
+
+
+async def test_down_alert_without_controls_or_a_time_or_a_name(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    assert alert(hass, primary_card(build(hass, [], "", status=Status.DOWN))) == "The main server is down."
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "{{ 6 * 7 }} {% for x in range(3) %}x{% endfor %} {# hidden #}",
+        "{% endraw %}{{ states('light.hall') }}",
+        '</ha-alert><img src=x onerror="alert(1)"><a href="//evil.test">tap</a>',
+        "[tap](https://evil.test) **bold** `code` www.evil.test me@evil.test &lt; \\",
+        "two\n\n# lines",
+        "Küche & Co's",
+    ],
+)
+async def test_the_primary_name_is_only_text(hass: HomeAssistant, standby: MockConfigEntry, name: str) -> None:
+    card = primary_card(build(hass, [], name, status=Status.DOWN))
+    # Neither markdown nor the template engine finds anything of its own in the name.
+    assert not set(card["content"].removeprefix('<ha-alert alert-type="error">').removesuffix("</ha-alert>")) & set("{}<>[]()*_`\\@\n")
+    assert alert(hass, card) == f"{' '.join(name.split())} is down."
+
+
+async def test_open_page_follows_the_primary(hass: HomeAssistant, standby: MockConfigEntry, primary, world: World, freezer) -> None:
+    freezer.move_to(dt_util.utc_from_timestamp(world.wall))
+    async_mock_service(hass, "notify", "phone")
+    events = async_capture_events(hass, "lovelace_updated")
+    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
+
+    async def card() -> dict[str, Any]:
+        await settle(hass)
+        return primary_card(await dashboard.async_load(False))
+
+    await primary(HELLO)
+    assert (await card())["type"] == "tile"
+    await primary("lifeboat/heartbeat")
+    assert (await card())["color"] == "green"
+
+    world.open_hosts.discard("primary.test")
+    seen = updates(events)
+    await world.advance(hass, 180)
+    assert alert(hass, await card()) == "noir is down since 16:05."
+    assert updates(events) == seen + 1
+
+    # A restarted standby keeps the start of the outage.
+    world.mono = 5.0
+    assert await hass.config_entries.async_reload(standby.entry_id)
+    await hass.async_block_till_done()
+    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
+    assert alert(hass, await card()) == "noir is down since 16:05."
+
+    # The day is added when it is no longer today.
+    seen = updates(events)
+    freezer.move_to(dt_util.utc_from_timestamp(at("2026-12-24 00:00:01")))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    assert alert(hass, await card()) == "noir is down since 16:05 on December 23."
+    assert updates(events) == seen + 1
+
+    await primary("lifeboat/heartbeat")
+    assert (await card())["color"] == "green"
+
+
+async def test_every_tile_is_full_width(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    shown = [add(hass, entity_id) for entity_id in ("light.a", "lock.a", "button.a", "cover.a")]
+    assert [card["grid_options"] for card in tiles(build(hass, shown, "noir"))] == [FULL] * 5
 
 
 async def test_one_section_per_area(hass: HomeAssistant, standby: MockConfigEntry) -> None:
@@ -108,25 +243,65 @@ async def test_one_section_per_area(hass: HomeAssistant, standby: MockConfigEntr
 )
 async def test_tap_actions(hass: HomeAssistant, standby: MockConfigEntry, entity_id: str, action: str) -> None:
     (tile,) = tiles(build(hass, [add(hass, entity_id)], "noir"))
-    assert tile == {"type": "tile", "entity": entity_id, "tap_action": {"action": action}, "icon_tap_action": {"action": action}}
+    assert tile == {"type": "tile", "entity": entity_id, "tap_action": {"action": action}, "icon_tap_action": {"action": action}, "grid_options": FULL}
 
 
 @pytest.mark.parametrize("domain", ["button", "input_button"])
 async def test_buttons_ask_first(hass: HomeAssistant, standby: MockConfigEntry, domain: str) -> None:
-    (tile,) = tiles(build(hass, [add(hass, f"{domain}.gate")], "noir"))
-    press = {"action": "perform-action", "perform_action": f"{domain}.press", "target": {"entity_id": f"{domain}.gate"}, "confirmation": True}
+    entity_id = add(hass, f"{domain}.gate")
+    hass.states.async_set(entity_id, "unknown", {"friendly_name": "Cat feeder"})
+    (tile,) = tiles(build(hass, [entity_id], "noir"))
+    question = {"title": "Press Cat feeder?", "text": BLANK, "confirm_text": "Press"}
+    press = {"action": "perform-action", "perform_action": f"{domain}.press", "target": {"entity_id": entity_id}, "confirmation": question}
     assert tile["tap_action"] == tile["icon_tap_action"] == press
+    assert tile["name"] == "Cat feeder"
 
 
 async def test_locks_ask_only_to_unlock(hass: HomeAssistant, standby: MockConfigEntry) -> None:
-    unlock, lock = tiles(build(hass, [add(hass, "lock.door")], "noir"))
+    add(hass, "lock.door")
+    hass.states.async_set("lock.door", "locked", {"friendly_name": "Side door"})
+    unlock, lock = tiles(build(hass, ["lock.door"], "noir"))
+    assert unlock["name"] == lock["name"] == "Side door"
     target = {"entity_id": "lock.door"}
     assert unlock["visibility"] == [{"condition": "state", "entity": "lock.door", "state": "locked"}]
-    assert unlock["tap_action"] == {"action": "perform-action", "perform_action": "lock.unlock", "target": target, "confirmation": True}
+    assert unlock["tap_action"] == {
+        "action": "perform-action",
+        "perform_action": "lock.unlock",
+        "target": target,
+        "confirmation": {"title": "Unlock Side door?", "text": BLANK, "confirm_text": "Unlock"},
+    }
     assert lock["visibility"] == [{"condition": "state", "entity": "lock.door", "state_not": "locked"}]
     assert lock["tap_action"] == {"action": "perform-action", "perform_action": "lock.lock", "target": target}
     for tile in (unlock, lock):
         assert tile["icon_tap_action"] == tile["tap_action"]
+
+
+async def test_a_confirmation_names_the_device_before_it_has_a_state(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    other = MockConfigEntry(domain="test")
+    other.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(config_entry_id=other.entry_id, identifiers={("test", "door")}, name="Side door")
+    entity_id = er.async_get(hass).async_get_or_create("lock", "test", "door", device_id=device.id, has_entity_name=True).entity_id
+    unlock, _ = tiles(build(hass, [entity_id], "noir"))
+    assert (unlock["name"], unlock["tap_action"]["confirmation"]["title"]) == ("Side door", "Unlock Side door?")
+
+
+async def test_open_page_follows_a_new_name(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    add(hass, "lock.door")
+    hass.states.async_set("lock.door", "locked", {"friendly_name": "Side door"})
+    await standby.runtime_data.async_set_shown(["lock.door"])
+    await settle(hass)
+    events = async_capture_events(hass, "lovelace_updated")
+
+    # A name that only the state knows.
+    hass.states.async_set("lock.door", "locked", {"friendly_name": "Back door"})
+    await settle(hass)
+    assert updates(events) == 1
+    page = await hass.data[LOVELACE_DATA].dashboards["lifeboat"].async_load(False)
+    assert tiles(page)[0]["tap_action"]["confirmation"]["title"] == "Unlock Back door?"
+
+    hass.states.async_set("lock.door", "unlocked", {"friendly_name": "Back door"})
+    await settle(hass)
+    assert updates(events) == 1
 
 
 @pytest.mark.parametrize("shown", [[], ["light.gone"]])

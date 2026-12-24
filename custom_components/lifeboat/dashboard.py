@@ -12,9 +12,12 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
+from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.json import cached_json_fragment, json_fragment
+from homeassistant.util import dt as dt_util
 
 from .const import DASHBOARD_PATH, PRIMARY_SENSOR
+from .outage import Status
 from .watch import LifeboatConfigEntry, Watcher
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,33 +28,76 @@ ICON = "mdi:lifebuoy"
 EMPTY = 'Nothing is set up yet. Label a device "critical" on the main server.'
 TOGGLED = {"fan", "light", "switch"}
 PRESSED = {"button", "input_button"}
+FULL_WIDTH = {"columns": "full"}
+# The most columns a sections view has, so that a section spanning them is as wide as the page.
+ALL_COLUMNS = 4
+# Without a text of its own the frontend adds "Are you sure you want to run action ..." under the question.
+NO_TEXT = "\u00a0"
 # Longer than the two seconds after loading in which the frontend ignores an update of a page that cannot be edited.
 REFRESH_COOLDOWN = 3
 
 
 def _tile(entity_id: str, tap: dict[str, Any], **extra: Any) -> dict[str, Any]:
     # The icon has an action of its own, which by default would operate some devices.
-    return {"type": "tile", "entity": entity_id, "tap_action": tap, "icon_tap_action": tap, **extra}
+    return {"type": "tile", "entity": entity_id, "tap_action": tap, "icon_tap_action": tap, "grid_options": FULL_WIDTH, **extra}
 
 
 def _perform(action: str, entity_id: str, **extra: Any) -> dict[str, Any]:
     return {"action": "perform-action", "perform_action": action, "target": {"entity_id": entity_id}, **extra}
 
 
-def _cards(entity_id: str) -> list[dict[str, Any]]:
+def _asked(action: str, entity_id: str, verb: str, name: str) -> dict[str, Any]:
+    return _perform(action, entity_id, confirmation={"title": f"{verb} {name}?", "text": NO_TEXT, "confirm_text": verb})
+
+
+def _cards(entity_id: str, name: str) -> list[dict[str, Any]]:
+    """The cards for one entity. Those that ask first are given the name they ask about, so that tile and question agree."""
     domain = split_entity_id(entity_id)[0]
     if domain == "lock":
         # A confirmation cannot depend on the state, so each direction has a card that shows only when it applies.
         return [
-            _tile(entity_id, _perform("lock.unlock", entity_id, confirmation=True), visibility=[{"condition": "state", "entity": entity_id, "state": "locked"}]),
-            _tile(entity_id, _perform("lock.lock", entity_id), visibility=[{"condition": "state", "entity": entity_id, "state_not": "locked"}]),
+            _tile(entity_id, _asked("lock.unlock", entity_id, "Unlock", name), name=name, visibility=[{"condition": "state", "entity": entity_id, "state": "locked"}]),
+            _tile(entity_id, _perform("lock.lock", entity_id), name=name, visibility=[{"condition": "state", "entity": entity_id, "state_not": "locked"}]),
         ]
     if domain in PRESSED:
-        return [_tile(entity_id, _perform(f"{domain}.press", entity_id, confirmation=True))]
+        return [_tile(entity_id, _asked(f"{domain}.press", entity_id, "Press", name), name=name)]
     return [_tile(entity_id, {"action": "toggle" if domain in TOGGLED else "more-info"})]
 
 
-def build(hass: HomeAssistant, shown: list[str], primary_name: str) -> dict[str, Any]:
+def _name(hass: HomeAssistant, entity_id: str, entry: er.RegistryEntry | None) -> str:
+    if state := hass.states.get(entity_id):
+        return state.name
+    return (entry and er.async_get_full_entity_name(hass, entry)) or entity_id
+
+
+def _literal(text: str) -> str:
+    """Text for a markdown card to show as it is: the card's content is a template, then markdown, then HTML, and a character reference means nothing to any of them."""
+    return "".join(char if char.isalnum() or char == " " else f"&#{ord(char)};" for char in " ".join(text.split()))
+
+
+def _down_alert(primary_name: str, since: float | None, controls: bool) -> dict[str, Any]:
+    text = f"{_literal(primary_name) or 'The main server'} is down"
+    if since is not None:
+        start = dt_util.as_local(dt_util.utc_from_timestamp(since))
+        text += f" since {start:%H:%M}"
+        if start.date() != dt_util.now().date():
+            text += f" on {start:%B} {start.day}"
+    text += "."
+    if controls:
+        text += " These controls still work without it."
+    return {"type": "markdown", "content": f'<ha-alert alert-type="error">{text}</ha-alert>', "text_only": True, "grid_options": FULL_WIDTH}
+
+
+def _primary_section(primary_name: str, status: Status, since: float | None, controls: bool) -> dict[str, Any]:
+    if status is Status.DOWN:
+        return {"type": "grid", "column_span": ALL_COLUMNS, "cards": [_down_alert(primary_name, since, controls)]}
+    extra: dict[str, Any] = {"name": primary_name} if primary_name else {}
+    if status is not Status.UNKNOWN:
+        extra["color"] = "green"
+    return {"type": "grid", "cards": [_tile(PRIMARY_SENSOR, {"action": "more-info"}, **extra)]}
+
+
+def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: Status = Status.UNKNOWN, since: float | None = None) -> dict[str, Any]:
     """Lay out the primary's state, then the shown entities by area."""
     entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
     # Keyed by area ID, with None for the entities that have no area.
@@ -64,14 +110,14 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str) -> dict[str,
         if entry and not area_id and entry.device_id and (device := devices.async_get(entry.device_id)):
             area_id = device.area_id
         area = areas.async_get_area(area_id) if area_id else None
-        groups.setdefault(area.id if area else None, (area.name if area else "Other", []))[1].extend(_cards(entity_id))
+        groups.setdefault(area.id if area else None, (area.name if area else "Other", []))[1].extend(_cards(entity_id, _name(hass, entity_id, entry)))
     ordered = sorted(groups.items(), key=lambda group: (group[0] is None, group[1][0].casefold()))
 
-    primary = _tile(PRIMARY_SENSOR, {"action": "more-info"}, **({"name": primary_name} if primary_name else {}))
-    sections = [[primary], *([{"type": "heading", "heading": name}, *cards] for _, (name, cards) in ordered)]
+    sections = [[{"type": "heading", "heading": name}, *cards] for _, (name, cards) in ordered]
     if not groups:
         sections.append([{"type": "markdown", "content": EMPTY}])
-    return {"title": TITLE, "views": [{"title": TITLE, "type": "sections", "sections": [{"type": "grid", "cards": cards} for cards in sections]}]}
+    primary = _primary_section(primary_name, status, since, bool(groups))
+    return {"title": TITLE, "views": [{"title": TITLE, "type": "sections", "sections": [primary, *({"type": "grid", "cards": cards} for cards in sections)]}]}
 
 
 class LifeboatDashboard(LovelaceConfig):
@@ -109,7 +155,7 @@ class LifeboatDashboard(LovelaceConfig):
 
     def _build(self) -> dict[str, Any]:
         primary = self._watcher.primary
-        return build(self.hass, self._watcher.shown, primary.name if primary else "")
+        return build(self.hass, self._watcher.shown, primary.name if primary else "", status=self._watcher.status, since=self._watcher.since)
 
 
 @callback
@@ -141,6 +187,12 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         return (data["old_state"] is None or data["new_state"] is None) and data["entity_id"] in watcher.shown
 
     @callback
+    def renamed(data: dict[str, Any]) -> bool:
+        # A confirmation carries the name, which some entities have only in their state.
+        old, new = data["old_state"], data["new_state"]
+        return old is not None and new is not None and old.name != new.name and data["entity_id"] in watcher.shown
+
+    @callback
     def remove() -> None:
         debouncer.async_shutdown()
         frontend.async_remove_panel(hass, URL_PATH)
@@ -150,4 +202,7 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
     entry.async_on_unload(watcher.async_listen(changed))
     for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED):
         entry.async_on_unload(hass.bus.async_listen(event_type, changed))
-    entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, changed, event_filter=appears_or_disappears))
+    for event_filter in (appears_or_disappears, renamed):
+        entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, changed, event_filter=event_filter))
+    # From midnight on, an outage that began before it is given with its day.
+    entry.async_on_unload(async_track_time_change(hass, changed, hour=0, minute=0, second=0))
