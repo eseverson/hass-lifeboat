@@ -1088,11 +1088,31 @@ async def test_an_answer_about_an_earlier_state_is_followed_by_another_test(hous
 async def test_a_pairing_removed_by_hand_ends_the_coverage(house: Household) -> None:
     lock = await start_covered(house)
     house.server.replies["lifeboat/adopt_matter"] = "matter_failed"
-    house.nodes.clear()
     await house.remove_orphaned(lock)
     assert verdict(house) == (False, "Waiting to be paired")
     await house.later(15 * MINUTES + 1)
     assert house.issue(f"coverage_lost_{lock}") is not None
+
+
+async def test_two_devices_that_share_an_identity_are_covered_by_their_own_nodes(house: Household) -> None:
+    first, second = house.add("first"), house.add("second", labeled=False)
+    house.share_identity(first, second)
+    await house.start()
+    await until(lambda: verdict(house, "The first") == (True, None))
+    house.label(second, True)
+    await house.keeper.reconcile()
+    await until(lambda: verdict(house, "The second") == (True, None))
+    assert {message["standby_ref"][0] for message in asked(house)} == {"7", "8"}
+    assert house.keeper.adopted == {first: house.record(first, "7", 2), second: house.record(second, "8", 2)}
+    assert house.labels(first) == house.labels(second) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+
+    house.label(second, False)
+    await house.keeper.reconcile()
+    assert [message["node_id"] for message in house.sent("release_matter")] == [8]
+    assert house.labels(first) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+    assert house.labels(second) == {1: "Google", 3: "noir"}
+    assert house.keeper.adopted == {first: house.record(first, "7", 2)}
+    assert (state(house).state, verdict(house, "The first")) == ("1", (True, None))
 
 
 async def test_a_replaced_standby_covers_no_matter_device(house: Household) -> None:

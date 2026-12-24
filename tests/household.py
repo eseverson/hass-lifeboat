@@ -70,6 +70,11 @@ class Household:
         info = self.node(device_id).device.info
         return {"vendor_id": info.vendorID, "product_id": info.productID, "serial_number": info.serialNumber, "unique_id": info.uniqueID}
 
+    def share_identity(self, *device_ids: str) -> None:
+        """Not every maker gives its devices IDs of their own."""
+        for device_id in device_ids:
+            self.node(device_id).device.info = self.node(device_ids[0]).device.info
+
     def label(self, device_id: str, labeled: bool) -> None:
         self.home.devices.async_update_device(device_id, labels={self.home.label} if labeled else set())
 
@@ -141,7 +146,8 @@ class Household:
         return {}
 
     def _find(self, message: dict[str, Any]) -> dict[str, Any]:
-        return self._answer(next((node_id for node_id, (device, _) in self.nodes.items() if device.info.uniqueID == message["unique_id"]), None))
+        found = [node_id for node_id, (device, _) in self.nodes.items() if device.info.uniqueID == message["unique_id"]]
+        return self._answer(found[0] if len(found) == 1 else None)
 
     @property
     def _matter_runs(self) -> bool:

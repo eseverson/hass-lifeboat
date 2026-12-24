@@ -202,6 +202,8 @@ class MatterSharing(ABC):
             raise MatterFailed("The device did not say what it is")
         # The label alone does not tell: it reaches the device some time after the pairing, and another controller can have the same.
         found = await self._call_matter("lifeboat/find_matter", **identity)
+        if self._is_other_node(device_id, found, pairings):
+            found = dict.fromkeys(found)
         # What a device that was reset had before does not count.
         is_there = found.get("node_id") is not None and pairings.labels.keys() != {pairings.own}
         if device_id in self.adopted or is_there:
@@ -214,6 +216,13 @@ class MatterSharing(ABC):
             raise MatterFailed(REASON_UNCLEAR)
         self._show_slots(device_id, SlotDecision.OK)
         await self._async_record(device_id, replace(self.adopted[device_id], fabric_index=index, fabric_label=label))
+
+    def _is_other_node(self, device_id: str, found: dict[str, Any], pairings: Pairings) -> bool:
+        """Whether the node that the standby found is certainly not its pairing with this device. It can be another device's, because not every maker gives its devices IDs of their own, or a pairing that was removed."""
+        records = [held.standby_ref for other, held in self.adopted.items() if other != device_id and held.kind is Kind.MATTER]
+        records += [self._unreadable[other].get("standby_ref") for other in self._unreadable_matter()]
+        index = found.get("fabric_index")
+        return [str(found.get("node_id"))] in records or (index is not None and index not in pairings.labels)
 
     async def _recover(self, device_id: str, label: str, pairings: Pairings, identity: dict[str, Any], found: dict[str, Any]) -> int | None:
         """Take over the pairing made when a reply was lost, before this server lost its records, or without learning its index. Pairing again would take another slot."""

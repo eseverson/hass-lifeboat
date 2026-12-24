@@ -464,6 +464,63 @@ async def test_a_device_that_was_reset_is_paired_again(house: Household) -> None
     assert house.keeper.problems == {}
 
 
+@pytest.mark.parametrize("tells_index", [True, False])
+async def test_a_node_on_record_for_another_device_is_not_taken(house: Household, tells_index: bool) -> None:
+    # Whatever has the same index there does not make it the same device.
+    first, second = house.add("first"), house.add("second", labels={1: "Google", 2: "Apple", 3: "noir"}, labeled=False)
+    house.share_identity(first, second)
+    house.tells_index = tells_index
+    await house.start()
+    house.label(second, True)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {first: house.record(first, "7", 2), second: house.record(second, "8", 4)}
+
+
+async def test_a_node_in_a_record_that_cannot_be_read_is_not_taken(house: Household, hass_storage: dict[str, Any]) -> None:
+    first, second = house.add("first"), house.add("second", labels={1: "Google", 2: "Apple", 3: "noir"})
+    house.share_identity(first, second)
+    house.labels(first)[2] = "Lifeboat"
+    house.nodes[7] = (house.node(first).device, 2)
+    stored = {"kind": "matter", "standby_ref": ["7"], "fabric_index": "two"}
+    hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": {"matter_fabric": "0000000000000ABC", "adopted": {first: stored}, "replaced": {}, "last_slot": []}}
+    await house.start()
+    assert house.keeper.adopted == {second: house.record(second, "8", 4)}
+
+
+async def test_what_an_mqtt_device_is_called_is_no_node(house: Household) -> None:
+    lamp, lock = house.home.device("mqtt", "lamp", labeled=True), house.add(labeled=False)
+    house.home.entity("light.7", "mqtt", lamp)
+    house.labels(lock)[2] = "Lifeboat"
+    house.nodes[7] = (house.node(lock).device, 2)
+    await house.start()
+    assert house.keeper.adopted[lamp].standby_ref == ["7"]
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted[lock] == house.record(lock, "7", 2)
+
+
+@pytest.mark.parametrize("known", ["handled first", "handled second"])
+async def test_a_node_without_a_record_only_goes_to_a_device_that_lists_its_pairing(house: Household, known: str) -> None:
+    """The primary has lost its records, and the standby has one of two devices that share an identity."""
+    devices = sorted([house.add("first"), house.add("second")])
+    house.share_identity(*devices)
+    ours, other = devices if known == "handled first" else reversed(devices)
+    house.labels(ours)[2] = "Lifeboat"
+    house.nodes[7] = (house.node(ours).device, 2)
+    await house.start()
+    assert house.keeper.adopted[other] == house.record(other, "8", 2)
+    if known == "handled second":
+        # The standby cannot tell its two nodes apart by now.
+        assert (ours in house.keeper.adopted, house.keeper.problems) == (False, {ours: NAME_TAKEN})
+        # The user does as the reason says.
+        del house.labels(ours)[2], house.nodes[7]
+        await house.keeper.reconcile()
+        assert house.keeper.adopted[ours].standby_ref == ["9"]
+    else:
+        assert house.keeper.adopted[ours] == house.record(ours, "7", 2)
+    assert house.keeper.problems == {}
+
+
 async def test_no_device_is_opened_to_pairing_while_the_standby_is_gone(house: Household) -> None:
     house.add("lock")
     house.add("light")
@@ -1690,6 +1747,22 @@ async def test_remove_orphaned_pairing(house: Household) -> None:
     with pytest.raises(HomeAssistantError) as error:
         await house.remove_orphaned(lock)
     assert error.value.translation_key == "no_pairing"
+
+
+@pytest.mark.parametrize("tells_index", [True, False])
+async def test_a_device_with_the_label_is_paired_again_after_its_pairing_was_removed(house: Household, tells_index: bool) -> None:
+    lock = house.add()
+    await house.start()
+    await house.remove_orphaned(lock)
+    if not tells_index:
+        # The standby has to ask the device, which no longer talks to it.
+        house.nodes[7] = (house.node(lock).device, None)
+    await house.keeper.reconcile()
+    if tells_index:
+        assert house.keeper.adopted == {lock: house.record(lock, "8", 2)}
+    else:
+        # As with a device that has only just been paired, whose index is not known yet either.
+        assert house.keeper.adopted == {lock: house.record(lock, "7")}
 
 
 @pytest.mark.parametrize("trouble", ["another label", "gone", "our own", "own unknown", "unavailable", "not removed"])
