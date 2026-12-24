@@ -43,7 +43,8 @@ WORK = PREFIX
 
 PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT = 8123, 8124, 5580, 5581, 1883
 LIGHT_PORT, NOTIFY_PORT = 5540, 8199
-ESPHOME_PORTS = {"switch": 6053, "serial": 6054, "open": 6055}
+# Not 6054, where Home Assistant listens for devices that connect by themselves.
+ESPHOME_PORTS = {"switch": 6053, "serial": 6056, "open": 6055}
 
 ESPHOME_DEVICE = """\
 esphome:
