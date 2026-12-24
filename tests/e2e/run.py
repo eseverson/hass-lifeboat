@@ -1,0 +1,791 @@
+"""End-to-end failover test with two Home Assistants, two Matter servers, a broker and a simulated Matter light.
+
+Runs on a developer machine and drives everything on a throwaway Docker host over SSH (default `cachy`, which needs passwordless sudo):
+
+    uv run --no-project --with aiohttp --with aiomqtt tests/e2e/run.py [--fast]
+
+The containers come from compose.yml. This script reaches them through SSH port forwards, and the standby's notifications come back through a reverse forward to a stub here. Everything it creates on the host is removed at the end, also after a failure or Ctrl-C; images stay.
+
+--fast installs the integration with shortened timing constants. --screenshots DIR also operates the standby's page in a phone-sized Chromium (add `--with playwright`). --logs DIR keeps the container logs.
+"""
+
+import argparse
+import asyncio
+import contextlib
+import io
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+import aiohttp
+import aiomqtt
+from aiohttp import web
+
+ROOT = Path(__file__).resolve().parents[2]
+INTEGRATION = ROOT / "custom_components" / "lifeboat"
+PREFIX = "lifeboat-e2e"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Relative to the login directory on the test host.
+WORK = PREFIX
+
+PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT = 8123, 8124, 5580, 5581, 1883
+LIGHT_PORT, NOTIFY_PORT = 5540, 8199
+
+# What --fast replaces in the installed const.py, in seconds. The grace periods still have to outlast a restart of Home Assistant.
+FAST = {
+    "HEARTBEAT_INTERVAL": 5,
+    "DOWN_AFTER": 30,
+    "GRACE_AFTER_GOODBYE": 150,
+    "STARTUP_GRACE": 90,
+    "LINK_BROKEN_AFTER": 240,
+    "EVALUATE_INTERVAL": 5,
+    "RECONNECT_MAX": 10,
+    "CHANGE_DELAY": 5,
+    "RETRY_AFTER": 60,
+    "MISSING_RETRY": 10,
+    "NOTIFY_RETRY": 10,
+}
+
+CONFIGURATION = """\
+default_config:
+
+homeassistant:
+  name: {name}
+
+http:
+  server_host: 127.0.0.1
+  server_port: {port}
+
+logger:
+  default: warning
+  logs:
+    custom_components.lifeboat: debug
+    # Logs each message received, which is how a goodbye can be told to have arrived.
+    homeassistant.components.websocket_api.http.connection: debug
+"""
+
+NOTIFY = """
+notify:
+  - platform: rest
+    name: e2e
+    method: POST_JSON
+    resource: http://127.0.0.1:{port}/notify
+    title_param_name: title
+    data_template:
+      url: "{{{{ data.url }}}}"
+      clickAction: "{{{{ data.clickAction }}}}"
+"""
+
+# What the test calls things on the primary; the standby has to end up with the same.
+LIGHT = {"entity_id": "light.porch_lamp", "name": "Porch lamp", "area": "Porch"}
+LOCK = {"entity_id": "lock.side_entrance", "name": "Side door", "area": "Hallway"}
+BUTTON = {"entity_id": "button.feed_the_cat", "name": "Cat feeder", "area": "Kitchen"}
+
+MQTT_DEVICES = {
+    "lock": {
+        "name": None,
+        "command_topic": "e2e/lock/set",
+        "state_topic": "e2e/lock/state",
+        "payload_lock": "LOCK",
+        "payload_unlock": "UNLOCK",
+        "state_locked": "LOCKED",
+        "state_unlocked": "UNLOCKED",
+    },
+    "button": {"name": None, "command_topic": "e2e/button/set", "payload_press": "PRESS"},
+}
+
+
+class Abort(Exception):
+    """A step failed that everything after it depends on."""
+
+
+failures: list[str] = []
+started = time.monotonic()
+
+
+def log(text: str) -> None:
+    print(f"{datetime.now():%H:%M:%S} +{time.monotonic() - started:6.0f}s  {text}", flush=True)
+
+
+def check(condition: object, what: str, detail: object = "") -> bool:
+    """Note whether something holds, and go on either way."""
+    log(f"{'PASS' if condition else 'FAIL'}  {what}" + ("" if condition or detail == "" else f": {detail}"))
+    if not condition:
+        failures.append(what)
+    return bool(condition)
+
+
+def require(condition: object, what: str, detail: object = "") -> None:
+    if not check(condition, what, detail):
+        raise Abort(what)
+
+
+async def until(probe, limit: float, interval: float = 2):
+    """The first true result of the probe within the limit, else None. An error counts as not yet."""
+    end = time.monotonic() + limit
+    while True:
+        with contextlib.suppress(aiohttp.ClientError, OSError, KeyError, StopIteration, RuntimeError):
+            if result := await probe():
+                return result
+        if time.monotonic() > end:
+            return None
+        await asyncio.sleep(interval)
+
+
+# The test host.
+
+
+class Host:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def run(self, command: str, *, data: bytes | None = None, ok: bool = True, timeout: float = 900, shielded: bool = False) -> str:
+        done = subprocess.run(["ssh", "-o", "BatchMode=yes", self.name, command], input=data, capture_output=True, timeout=timeout, start_new_session=shielded)
+        if ok and done.returncode:
+            raise Abort(f"`{command}` on {self.name} failed: {done.stderr.decode(errors='replace')[-2000:]}")
+        return done.stdout.decode(errors="replace")
+
+    async def arun(self, command: str, **kwargs) -> str:
+        return await asyncio.to_thread(self.run, command, **kwargs)
+
+    def preflight(self) -> None:
+        """Fail before anything is created if the host is not free."""
+        left = self.run(f"docker ps -a --format '{{{{.Names}}}}' | grep '^{PREFIX}' ; docker volume ls -q | grep '^{PREFIX}' ; ls -d {WORK} 2>/dev/null", ok=False).split()
+        if left:
+            raise Abort(f"{self.name} already has {', '.join(left)}: another run is going on, or one was killed. Remove them, or start with --clean.")
+        listening = self.run("ss -Htuln")
+        wanted = (PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT, LIGHT_PORT, NOTIFY_PORT)
+        taken = sorted({port for port in wanted for line in listening.splitlines() if line.split()[4].endswith(f":{port}")})
+        if taken:
+            raise Abort(f"Ports {', '.join(map(str, taken))} are already in use on {self.name}")
+
+    def clean(self) -> None:
+        """Remove everything a run creates. A second Ctrl-C does not reach these commands."""
+        self.run(f"if [ -f {WORK}/compose.yml ]; then cd {WORK} && docker compose down -v -t 20 --remove-orphans; fi", ok=False, shielded=True)
+        # In case the compose file never arrived or compose failed.
+        self.run(f"docker ps -aq --filter name=^{PREFIX} | xargs -r docker rm -f; docker volume ls -q --filter name=^{PREFIX} | xargs -r docker volume rm; sudo rm -rf {WORK}", ok=False, shielded=True)
+
+    def upload(self, directory: Path) -> None:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            archive.add(directory, arcname=".")
+        self.run(f"mkdir -m 700 {WORK} && tar -xz -C {WORK}", data=buffer.getvalue())
+
+    async def logs(self, service: str, since: str | None = None) -> str:
+        option = f"--since {shlex.quote(since)} " if since else ""
+        return await self.arun(f"docker logs {option}{PREFIX}-{service} 2>&1")
+
+    async def now(self) -> str:
+        return (await self.arun("date -u +%Y-%m-%dT%H:%M:%SZ")).strip()
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Tunnel:
+    """Local ports for the loopback services on the host, and the host's way back to the notification stub."""
+
+    def __init__(self, host: Host, stub_port: int) -> None:
+        self.ports = {port: free_port() for port in (PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT)}
+        forwards = [f"-L127.0.0.1:{local}:127.0.0.1:{remote}" for remote, local in self.ports.items()]
+        forwards.append(f"-R127.0.0.1:{NOTIFY_PORT}:127.0.0.1:{stub_port}")
+        options = ["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+        self.process = subprocess.Popen(["ssh", "-N", *options, *forwards, host.name], stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def url(self, port: int) -> str:
+        return f"http://127.0.0.1:{self.ports[port]}"
+
+    def close(self) -> None:
+        self.process.terminate()
+        self.process.wait(10)
+
+
+# The notification stub.
+
+
+class Notifications:
+    def __init__(self) -> None:
+        self.received: list[dict] = []
+
+    async def start(self) -> int:
+        app = web.Application()
+        app.router.add_post("/notify", self._post)
+        self.runner = web.AppRunner(app, access_log=None)
+        await self.runner.setup()
+        port = free_port()
+        await web.TCPSite(self.runner, "127.0.0.1", port).start()
+        return port
+
+    async def _post(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        entry = {"time": time.monotonic(), "at": f"{datetime.now():%H:%M:%S}", "title": body.pop("title", None), "message": body.pop("message", None), "data": body}
+        self.received.append(entry)
+        log(f"NOTIFICATION {entry['title']!r}: {entry['message']!r} {entry['data']}")
+        return web.Response()
+
+    def titles(self, since: int = 0) -> list[str]:
+        return [entry["title"] for entry in self.received[since:]]
+
+
+# The MQTT devices.
+
+
+class Devices:
+    """A lock and a button that exist only in MQTT discovery."""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.commands: list[tuple[str, str]] = []
+        self._ready = asyncio.Event()
+        self.task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        self.task = asyncio.create_task(self._run())
+        await asyncio.wait_for(self._ready.wait(), 60)
+
+    async def stop(self) -> None:
+        if self.task:
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.task
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                async with aiomqtt.Client("127.0.0.1", self.port) as client:
+                    await client.subscribe("e2e/+/set")
+                    for domain, config in MQTT_DEVICES.items():
+                        identifier = f"e2e_{domain}"
+                        payload = {**config, "unique_id": identifier, "device": {"identifiers": [identifier], "name": f"E2E {domain}"}}
+                        await client.publish(f"homeassistant/{domain}/{identifier}/config", json.dumps(payload), qos=1, retain=True)
+                    if not self.commands:
+                        await client.publish("e2e/lock/state", "LOCKED", qos=1, retain=True)
+                    self._ready.set()
+                    async for message in client.messages:
+                        topic, payload = str(message.topic), message.payload.decode()
+                        self.commands.append((topic, payload))
+                        log(f"MQTT command {topic} {payload}")
+                        if topic == "e2e/lock/set":
+                            await client.publish("e2e/lock/state", {"LOCK": "LOCKED", "UNLOCK": "UNLOCKED"}[payload], qos=1, retain=True)
+            except aiomqtt.MqttError:
+                await asyncio.sleep(2)
+
+    def presses(self) -> int:
+        return self.commands.count(("e2e/button/set", "PRESS"))
+
+
+# Home Assistant.
+
+
+class HomeAssistant:
+    def __init__(self, session: aiohttp.ClientSession, label: str, url: str) -> None:
+        self.session, self.label, self.url = session, label, url
+        self.username, self.password = "e2e", secrets.token_urlsafe(24)
+        self.token = ""
+
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.token}"}
+
+    async def onboard(self) -> None:
+        async def reachable():
+            async with self.session.get(f"{self.url}/api/onboarding") as response:
+                return response.status == 200
+
+        require(await until(reachable, 600, 5), f"{self.label}: Home Assistant starts")
+        client_id = f"{self.url}/"
+        user = {"client_id": client_id, "name": "e2e", "username": self.username, "password": self.password, "language": "en"}
+        async with self.session.post(f"{self.url}/api/onboarding/users", json=user) as response:
+            code = (await response.json())["auth_code"]
+        async with self.session.post(f"{self.url}/auth/token", data={"grant_type": "authorization_code", "code": code, "client_id": client_id}) as response:
+            self.token = (await response.json())["access_token"]
+        for step, body in (("core_config", {}), ("analytics", {}), ("integration", {"client_id": client_id, "redirect_uri": client_id})):
+            async with self.session.post(f"{self.url}/api/onboarding/{step}", headers=self._headers, json=body) as response:
+                response.raise_for_status()
+        # Only now: the last onboarding step refuses a long-lived token.
+        self.token = await self.ws("auth/long_lived_access_token", client_name="e2e", lifespan=7)
+        # The http settings in YAML are only on trial, and Home Assistant would restart without them after 5 minutes.
+        await self.ws("http/config/promote")
+
+    async def ws(self, command: str, /, timeout: float = 60, **fields):
+        """One WebSocket command on a connection of its own, so that restarts do not matter."""
+        async with self.session.ws_connect(f"{self.url}/api/websocket", max_msg_size=0) as socket_:
+            await socket_.receive_json()
+            await socket_.send_json({"type": "auth", "access_token": self.token})
+            if (await socket_.receive_json())["type"] != "auth_ok":
+                raise RuntimeError(f"{self.label}: not authenticated")
+            await socket_.send_json({"id": 1, "type": command, **fields})
+            async with asyncio.timeout(timeout):
+                while (message := await socket_.receive_json()).get("id") != 1 or message["type"] != "result":
+                    pass
+        if not message["success"]:
+            raise RuntimeError(f"{self.label}: {command}: {message['error']}")
+        return message["result"]
+
+    async def flow(self, handler: str, *steps: dict) -> dict:
+        """Run a config flow, giving one input to each step."""
+        url = f"{self.url}/api/config/config_entries/flow"
+        async with self.session.post(url, headers=self._headers, json={"handler": handler}) as response:
+            result = await response.json()
+        for data in steps:
+            async with self.session.post(f"{url}/{result['flow_id']}", headers=self._headers, json=data) as response:
+                result = await response.json()
+        require(result.get("type") == "create_entry", f"{self.label}: {handler} is set up", {key: result.get(key) for key in ("type", "step_id", "errors", "reason", "message")})
+        return result
+
+    async def state(self, entity_id: str) -> dict | None:
+        async with self.session.get(f"{self.url}/api/states/{entity_id}", headers=self._headers) as response:
+            return await response.json() if response.status == 200 else None
+
+    async def state_is(self, entity_id: str, wanted: str, limit: float = 30) -> bool:
+        async def probe():
+            return (state := await self.state(entity_id)) and state["state"] == wanted
+
+        return bool(await until(probe, limit, 1))
+
+    async def call(self, action: str, entity_id: str) -> None:
+        domain, service = action.split(".")
+        async with self.session.post(f"{self.url}/api/services/{domain}/{service}", headers=self._headers, json={"entity_id": entity_id}) as response:
+            if response.status != 200:
+                log(f"{self.label}: {action} {entity_id} answered {response.status}: {await response.text()}")
+
+    async def registries(self) -> tuple[list, dict, dict]:
+        entities = await self.ws("config/entity_registry/list")
+        devices = {device["id"]: device for device in await self.ws("config/device_registry/list")}
+        areas = {area["area_id"]: area["name"] for area in await self.ws("config/area_registry/list")}
+        return entities, devices, areas
+
+    async def described(self, platform: str, domain: str) -> dict | None:
+        """How this instance names the one entity of that platform and domain, and its device."""
+        entities, devices, areas = await self.registries()
+        found = [entry for entry in entities if entry["platform"] == platform and entry["entity_id"].startswith(f"{domain}.")]
+        if len(found) != 1:
+            return None
+        entry = found[0]
+        device = devices[entry["device_id"]]
+        return {"entity_id": entry["entity_id"], "name": device["name_by_user"] or device["name"], "area": areas.get(entry["area_id"] or device["area_id"]), "device_id": device["id"]}
+
+    async def page(self) -> str:
+        return json.dumps(await self.ws("lovelace/config", url_path="lifeboat"))
+
+    async def add_label(self, device_id: str, labels: list[str]) -> None:
+        await self.ws("config/device_registry/update", device_id=device_id, labels=labels)
+
+
+async def name_on_primary(primary: HomeAssistant, platform: str, domain: str, wanted: dict) -> str:
+    """Give the one device of that platform and domain a name, an area and an entity ID of the user's own."""
+
+    async def find():
+        entities, _, _ = await primary.registries()
+        return next((entry for entry in entities if entry["platform"] == platform and entry["entity_id"].startswith(f"{domain}.")), None)
+
+    entry = await until(find, 90)
+    require(entry, f"primary has the {platform} {domain}")
+    areas = {area["name"]: area["area_id"] for area in await primary.ws("config/area_registry/list")}
+    area_id = areas.get(wanted["area"]) or (await primary.ws("config/area_registry/create", name=wanted["area"]))["area_id"]
+    await primary.ws("config/device_registry/update", device_id=entry["device_id"], name_by_user=wanted["name"], area_id=area_id)
+    await primary.ws("config/entity_registry/update", entity_id=entry["entity_id"], new_entity_id=wanted["entity_id"])
+    return entry["device_id"]
+
+
+async def mirrored(standby: HomeAssistant, platform: str, domain: str, wanted: dict, limit: float) -> bool:
+    last = None
+
+    async def probe():
+        nonlocal last
+        last = await standby.described(platform, domain)
+        return last and all(last[key] == value for key, value in wanted.items())
+
+    found = await until(probe, limit, 3)
+    return check(found, f"standby has {wanted['entity_id']} with the primary's ID, name and area within {limit:.0f} s", last)
+
+
+async def fabrics(primary: HomeAssistant, device_id: str) -> list[str]:
+    diagnostics = await primary.ws("matter/node_diagnostics", device_id=device_id)
+    return sorted(fabric["fabric_label"] or "" for fabric in diagnostics["active_fabrics"])
+
+
+async def coverage(primary: HomeAssistant, covered: int, total: int, limit: float) -> None:
+    if await primary.state("sensor.lifeboat_coverage") is None:
+        log("SKIP  coverage: this build has no sensor.lifeboat_coverage")
+        return
+    last = None
+
+    async def probe():
+        nonlocal last
+        last = await primary.state("sensor.lifeboat_coverage")
+        return last["state"] == str(covered) and last["attributes"]["total"] == total
+
+    check(await until(probe, max(limit, 1), 5), f"coverage reads {covered} of {total} within 3 minutes of labeling", last)
+
+
+# The rig.
+
+
+def stage(directory: Path, host: Host, fast: bool) -> None:
+    """Everything the host needs: compose file, configurations and the integration."""
+    shutil.copy(Path(__file__).with_name("compose.yml"), directory)
+    interface = re.search(r" dev (\S+)", host.run("ip route show default"))[1]
+    (directory / ".env").write_text(f"MATTER_IFACE={interface}\n")
+    (directory / "mosquitto.conf").write_text(f"listener {MQTT_PORT} 127.0.0.1\nallow_anonymous true\n")
+    (directory / "mosquitto.conf").chmod(0o644)
+    for folder, name, port in (("primary", "Home", PRIMARY_PORT), ("standby", "Lifeboat", STANDBY_PORT)):
+        config = directory / folder
+        installed = config / "custom_components" / "lifeboat"
+        shutil.copytree(INTEGRATION, installed, ignore=shutil.ignore_patterns("__pycache__"))
+        text = CONFIGURATION.format(name=name, port=port)
+        if folder == "standby":
+            text += NOTIFY.format(port=NOTIFY_PORT)
+        (config / "configuration.yaml").write_text(text)
+        if fast:
+            constants = (installed / "const.py").read_text()
+            for constant, value in FAST.items():
+                constants, count = re.subn(rf"^{constant}: Final = \d+", f"{constant}: Final = {value}", constants, flags=re.M)
+                require(count == 1, f"const.py has {constant}")
+            (installed / "const.py").write_text(constants)
+
+
+async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices: Devices, notifications: Notifications, session: aiohttp.ClientSession) -> None:
+    timing = FAST if args.fast else {}
+    down_after = timing.get("DOWN_AFTER", 180)
+    primary = HomeAssistant(session, "primary", tunnel.url(PRIMARY_PORT))
+    standby = HomeAssistant(session, "standby", tunnel.url(STANDBY_PORT))
+    page = None
+    if args.screenshots:
+        page = Page(standby, args.screenshots)
+
+    log("Starting the containers")
+    await host.arun(f"cd {WORK} && docker compose up -d", timeout=1800)
+    await devices.start()
+
+    for port in (MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT):
+
+        async def matter_up(port=port):
+            async with session.ws_connect(f"ws://127.0.0.1:{tunnel.ports[port]}/ws", max_msg_size=0) as socket_:
+                return await socket_.receive_json()
+
+        require(await until(matter_up, 120), f"Matter server on {port} answers")
+    listening = [line.split()[3] for line in (await host.arun("ss -Htln")).splitlines() if line.split()[3].rsplit(":", 1)[1] in (str(MATTER_PRIMARY_PORT), str(MATTER_STANDBY_PORT))]
+    check(listening and all(address.startswith(("127.0.0.1:", "[::1]:")) for address in listening), "Matter servers listen on loopback only", listening)
+
+    for instance, matter_port in ((primary, MATTER_PRIMARY_PORT), (standby, MATTER_STANDBY_PORT)):
+        await instance.onboard()
+        await instance.flow("matter", {"url": f"ws://127.0.0.1:{matter_port}/ws"})
+        await instance.flow("mqtt", {"broker": "127.0.0.1", "port": MQTT_PORT, "other_settings": {"set_client_cert": False, "set_ca_cert": "off"}})
+
+    await standby.flow("lifeboat", {"next_step_id": "standby"}, {"notify_actions": ["notify.e2e"], "away_hint": "Away from home? Turn on the VPN first."})
+    await primary.flow(
+        "lifeboat",
+        {"next_step_id": "primary"},
+        {"url": f"http://127.0.0.1:{STANDBY_PORT}", "token": standby.token, "label": "critical", "address": f"http://127.0.0.1:{PRIMARY_PORT}", "router_host": ""},
+    )
+    require(await standby.state_is("binary_sensor.lifeboat_primary", "on", 90), "standby hears the primary's heartbeat")
+
+    async def light_announced():
+        return re.search(r"manual pairing code: (\d{11})", ANSI.sub("", await host.logs("light")))
+
+    found = await until(light_announced, 600, 5)
+    require(found, "simulated light is running")
+    await primary.ws("matter/commission", timeout=300, code=found[1], network_only=True)
+    light_id = await name_on_primary(primary, "matter", "light", LIGHT)
+    lock_id = await name_on_primary(primary, "mqtt", "lock", LOCK)
+    button_id = await name_on_primary(primary, "mqtt", "button", BUTTON)
+    check(await fabrics(primary, light_id) == ["Home"], "light is paired with the primary alone", await fabrics(primary, light_id))
+    if page:
+        await page.shot("empty")
+
+    log("--- Labeling the light")
+    labeled = time.monotonic()
+    await primary.add_label(light_id, ["critical"])
+    require(await mirrored(standby, "matter", "light", LIGHT, 180), "light reached the standby")
+    log(f"      after {time.monotonic() - labeled:.0f} s")
+    check(await fabrics(primary, light_id) == ["Home", "Lifeboat"], "light carries the standby's pairing", await fabrics(primary, light_id))
+    await coverage(primary, 1, 1, 180 - (time.monotonic() - labeled))
+
+    async def switch_light(wanted: str, watch_primary: bool) -> None:
+        before = len(re.findall(f"OnOff is now {wanted.upper()}", await host.logs("light")))
+        await standby.call(f"light.turn_{wanted}", LIGHT["entity_id"])
+
+        async def reached():
+            return len(re.findall(f"OnOff is now {wanted.upper()}", await host.logs("light"))) > before
+
+        check(await until(reached, 30), f"standby turns the light {wanted}")
+        check(await standby.state_is(LIGHT["entity_id"], wanted), f"standby shows the light {wanted}")
+        if watch_primary:
+            check(await primary.state_is(LIGHT["entity_id"], wanted), f"primary sees the light {wanted}")
+
+    await switch_light("on", watch_primary=True)
+    await switch_light("off", watch_primary=True)
+
+    log("--- Labeling the lock and the button")
+    await primary.add_label(lock_id, ["critical"])
+    await primary.add_label(button_id, ["critical"])
+    await mirrored(standby, "mqtt", "lock", LOCK, 120)
+    await mirrored(standby, "mqtt", "button", BUTTON, 120)
+
+    async def page_lists_all():
+        content = await standby.page()
+        return all(item["entity_id"] in content for item in (LIGHT, LOCK, BUTTON))
+
+    check(await until(page_lists_all, 60), "the standby's page lists the light, the lock and the button")
+    await coverage(primary, 3, 3, 180)
+
+    async def switch_lock(action: str, wanted: str, watch_primary: bool) -> None:
+        await standby.call(f"lock.{action}", LOCK["entity_id"])
+        check(await standby.state_is(LOCK["entity_id"], wanted), f"standby {action}s the MQTT lock")
+        if watch_primary:
+            check(await primary.state_is(LOCK["entity_id"], wanted), f"primary sees the lock {wanted}")
+
+    await switch_lock("unlock", "unlocked", watch_primary=True)
+    await switch_lock("lock", "locked", watch_primary=True)
+    presses = devices.presses()
+    await standby.call("button.press", BUTTON["entity_id"])
+
+    async def pressed():
+        return devices.presses() > presses
+
+    check(await until(pressed, 20), "standby presses the MQTT button")
+    if page:
+        await page.operate(devices, primary)
+
+    check(notifications.received == [], "nothing was notified during setup", notifications.titles())
+
+    log("--- Killing the primary")
+    count = len(notifications.received)
+    await host.arun(f"docker kill {PREFIX}-ha-primary")
+    killed = time.monotonic()
+
+    async def alerted(title: str, since: int):
+        return title in notifications.titles(since)
+
+    check(await until(lambda: alerted("Home is down", count), 300), "one 'down' alert arrives within 5 minutes", notifications.titles(count))
+    log(f"      after {time.monotonic() - killed:.0f} s")
+    check(await standby.state_is("binary_sensor.lifeboat_primary", "off", 10), "standby shows the primary as down")
+    await switch_light("on", watch_primary=False)
+    await switch_light("off", watch_primary=False)
+    await switch_lock("unlock", "unlocked", watch_primary=False)
+    await switch_lock("lock", "locked", watch_primary=False)
+    if page:
+        await page.shot("down")
+        await page.operate_while_down()
+    await asyncio.sleep(max(30, down_after / 2))
+    check(notifications.titles(count) == ["Home is down"], "exactly one alert while down", notifications.titles(count))
+    if received := notifications.received[count:]:
+        check(received[0]["data"] == {"url": "/lifeboat", "clickAction": "/lifeboat"}, "the alert opens /lifeboat", received[0]["data"])
+
+    log("--- Starting the primary again")
+    count = len(notifications.received)
+    await host.arun(f"docker start {PREFIX}-ha-primary")
+    check(await until(lambda: alerted("Home is back", count), 400), "a 'back' message arrives", notifications.titles(count))
+    check(await standby.state_is("binary_sensor.lifeboat_primary", "on", 10), "standby shows the primary as up")
+    await asyncio.sleep(down_after + 30)
+    check(notifications.titles(count) == ["Home is back"], "exactly one 'back' message, and nothing after it", notifications.titles(count))
+    check(await primary.state_is(LIGHT["entity_id"], "off", 120), "primary has the light again")
+
+    log("--- Restarting the primary normally")
+    count = len(notifications.received)
+    since = await host.now()
+    await host.arun(f"docker restart {PREFIX}-ha-primary", timeout=600)
+
+    async def heartbeat_again():
+        text = await host.logs("ha-standby", since)
+        goodbye = text.find("'type': 'lifeboat/goodbye'")
+        return goodbye >= 0 and "'type': 'lifeboat/heartbeat'" in text[goodbye:]
+
+    resumed = await until(heartbeat_again, 600, 5)
+    check("'type': 'lifeboat/goodbye'" in await host.logs("ha-standby", since), "the goodbye arrived at the standby")
+    check(resumed, "heartbeats resume after the goodbye")
+    await asyncio.sleep(down_after + 30)
+    check(notifications.titles(count) == [], "a normal restart sends nothing", notifications.titles(count))
+
+    log("--- Taking the label off the light")
+    await primary.add_label(light_id, [])
+
+    async def released():
+        entities, _, _ = await standby.registries()
+        return await fabrics(primary, light_id) == ["Home"] and not any(entry["platform"] == "matter" and entry["entity_id"] == LIGHT["entity_id"] for entry in entities)
+
+    check(await until(released, 240, 5), "the light's pairing and the standby's entity are removed", await fabrics(primary, light_id))
+
+    async def page_dropped():
+        content = await standby.page()
+        return LIGHT["entity_id"] not in content and LOCK["entity_id"] in content
+
+    check(await until(page_dropped, 60), "the page drops the light and keeps the lock")
+    await coverage(primary, 2, 2, 180)
+    check(await mirrored(standby, "mqtt", "lock", LOCK, 5), "the lock is as before")
+    if page:
+        await page.shot("after-unlabel")
+
+    log("--- Nothing left to complain about")
+    for instance, service in ((primary, "ha-primary"), (standby, "ha-standby")):
+        issues = [issue["issue_id"] for issue in (await instance.ws("repairs/list_issues"))["issues"] if issue["domain"] == "lifeboat"]
+        check(issues == [], f"{instance.label}: no Lifeboat repair issues", issues)
+        # The primary was killed and restarted, but none of that is an error of Lifeboat's.
+        errors = [line for line in ANSI.sub("", await host.logs(service)).splitlines() if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|Traceback|custom_components/lifeboat", line)]
+        check(errors == [], f"{instance.label}: Lifeboat logged no warnings or errors", errors[:10])
+
+
+# The page, in a browser.
+
+
+class Page:
+    """The standby's /lifeboat page on a phone-sized screen."""
+
+    def __init__(self, standby: HomeAssistant, directory: Path) -> None:
+        self.standby, self.directory = standby, directory
+        directory.mkdir(parents=True, exist_ok=True)
+        self.page = None
+
+    async def open(self):
+        if self.page is None:
+            from playwright.async_api import async_playwright  # noqa: PLC0415
+
+            self.playwright = await async_playwright().start()
+            browser = await self.playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM") or None)
+            context = await browser.new_context(viewport={"width": 400, "height": 860}, device_scale_factor=2, is_mobile=True, has_touch=True)
+            self.page = await context.new_page()
+            await self.page.goto(f"{self.standby.url}/lifeboat")
+            await self.page.locator("input[name=username]").fill(self.standby.username)
+            await self.page.locator("input[name=password]").fill(self.standby.password)
+            await self.page.locator("input[name=password]").press("Enter")
+        else:
+            await self.page.goto(f"{self.standby.url}/lifeboat")
+        await self.page.locator("hui-tile-card, hui-markdown-card").first.wait_for(timeout=60000)
+        await asyncio.sleep(3)
+        return self.page
+
+    async def shot(self, name: str) -> None:
+        page = await self.open()
+        await page.screenshot(path=self.directory / f"page-{name}.png", full_page=True)
+        log(f"      screenshot page-{name}.png")
+
+    def tile(self, name: str):
+        return self.page.locator("hui-tile-card:visible").filter(has_text=name).first
+
+    async def tap(self, name: str) -> bool:
+        """Tap a tile and say whether it asked for confirmation."""
+        await self.tile(name).tap()
+        await asyncio.sleep(2)
+        return await self.page.get_by_role("button", name="Cancel").is_visible()
+
+    async def answer(self, name: str) -> None:
+        await self.page.get_by_role("button", name=name).tap()
+        await asyncio.sleep(2)
+
+    async def operate(self, devices: Devices, primary: HomeAssistant) -> None:
+        await self.shot("up")
+        standby = self.standby
+
+        asked = await self.tap(LOCK["name"])
+        check(asked, "tapping the locked lock asks for confirmation")
+        if asked:
+            await self.page.screenshot(path=self.directory / "page-confirm-unlock.png")
+            await self.answer("Cancel")
+            check(await standby.state_is(LOCK["entity_id"], "locked", 3), "canceling leaves it locked")
+            await self.tap(LOCK["name"])
+            await self.answer("OK")
+        check(await standby.state_is(LOCK["entity_id"], "unlocked", 15), "confirming unlocks")
+        await self.page.screenshot(path=self.directory / "page-unlocked.png", full_page=True)
+        check(not await self.tap(LOCK["name"]), "locking does not ask")
+        check(await standby.state_is(LOCK["entity_id"], "locked", 15), "one tap locks")
+
+        presses = devices.presses()
+        asked = await self.tap(BUTTON["name"])
+        check(asked, "tapping the button asks for confirmation")
+        if asked:
+            await self.page.screenshot(path=self.directory / "page-confirm-button.png")
+            await self.answer("Cancel")
+            check(devices.presses() == presses, "canceling does not press")
+            await self.tap(BUTTON["name"])
+            await self.answer("OK")
+
+        async def pressed():
+            return devices.presses() == presses + 1
+
+        check(await until(pressed, 15), "confirming presses once", devices.presses() - presses)
+
+        check(not await self.tap(LIGHT["name"]), "the light does not ask")
+        check(await standby.state_is(LIGHT["entity_id"], "on", 15), "one tap turns the light on")
+        await self.page.screenshot(path=self.directory / "page-light-on.png", full_page=True)
+        await self.tap(LIGHT["name"])
+        check(await standby.state_is(LIGHT["entity_id"], "off", 15), "another tap turns it off")
+
+    async def operate_while_down(self) -> None:
+        standby = self.standby
+        check(not await self.tap(LIGHT["name"]) and await standby.state_is(LIGHT["entity_id"], "on", 15), "with the primary down, a tap turns the light on")
+        await self.tap(LIGHT["name"])
+        check(await standby.state_is(LIGHT["entity_id"], "off", 15), "and off again")
+
+
+async def run(args: argparse.Namespace) -> None:
+    host = Host(args.host)
+    if args.clean:
+        host.clean()
+    host.preflight()
+    notifications = Notifications()
+    stub_port = await notifications.start()
+    tunnel = None
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            stage(Path(directory), host, args.fast)
+            host.upload(Path(directory))
+        tunnel = Tunnel(host, stub_port)
+        devices = Devices(tunnel.ports[MQTT_PORT])
+        try:
+            async with aiohttp.ClientSession() as session:
+                await scenario(args, host, tunnel, devices, notifications, session)
+        finally:
+            await devices.stop()
+    finally:
+        if args.logs:
+            args.logs.mkdir(parents=True, exist_ok=True)
+            for service in ("ha-primary", "ha-standby", "matter-primary", "matter-standby", "light", "mosquitto"):
+                with contextlib.suppress(Exception):
+                    (args.logs / f"{service}.log").write_text(await host.logs(service))
+            (args.logs / "notifications.json").write_text(json.dumps(notifications.received, indent=2))
+        log("Removing everything from the host")
+        host.clean()
+        if tunnel:
+            tunnel.close()
+
+
+async def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--host", default="cachy", help="SSH name of the Docker host")
+    parser.add_argument("--fast", action="store_true", help="shortened timing constants")
+    parser.add_argument("--clean", action="store_true", help="first remove what a killed run left behind")
+    parser.add_argument("--screenshots", type=Path, metavar="DIR")
+    parser.add_argument("--logs", type=Path, metavar="DIR")
+    args = parser.parse_args()
+    task = asyncio.create_task(run(args))
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        asyncio.get_running_loop().add_signal_handler(signum, task.cancel)
+    try:
+        await task
+    except asyncio.CancelledError:
+        failures.append("interrupted")
+    except Abort as err:
+        log(f"ABORT {err}")
+        failures.append(str(err))
+    log(f"{'FAILED: ' + '; '.join(dict.fromkeys(failures)) if failures else 'PASSED'}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

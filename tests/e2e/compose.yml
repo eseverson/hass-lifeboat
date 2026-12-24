@@ -1,0 +1,61 @@
+# The rig run.py starts on the test machine. run.py writes .env (MATTER_IFACE) and the directories mounted here next to its copy of this file.
+name: lifeboat-e2e
+
+x-home-assistant: &home-assistant
+  image: ghcr.io/home-assistant/home-assistant:2026.12.3
+  network_mode: host
+  # Docker's 10 s would kill Home Assistant before it has stopped.
+  stop_grace_period: 4m
+
+x-matter: &matter
+  image: ghcr.io/matter-js/matterjs-server:stable
+  network_mode: host
+
+services:
+  ha-primary:
+    <<: *home-assistant
+    container_name: lifeboat-e2e-ha-primary
+    volumes:
+      - ./primary:/config
+
+  ha-standby:
+    <<: *home-assistant
+    container_name: lifeboat-e2e-ha-standby
+    volumes:
+      - ./standby:/config
+
+  # The WebSocket API has no authentication, so it stays on loopback. The simulated light has a test certificate.
+  matter-primary:
+    <<: *matter
+    container_name: lifeboat-e2e-matter-primary
+    command: --enable-test-net-dcl --storage-path /data --primary-interface ${MATTER_IFACE} --listen-address 127.0.0.1 --listen-address ::1 --port 5580
+    volumes:
+      - matter-primary:/data
+
+  matter-standby:
+    <<: *matter
+    container_name: lifeboat-e2e-matter-standby
+    command: --enable-test-net-dcl --storage-path /data --primary-interface ${MATTER_IFACE} --listen-address 127.0.0.1 --listen-address ::1 --port 5581
+    volumes:
+      - matter-standby:/data
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: lifeboat-e2e-mosquitto
+    network_mode: host
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  light:
+    image: node:26-trixie-slim
+    container_name: lifeboat-e2e-light
+    network_mode: host
+    working_dir: /app
+    command: sh -c "test -d node_modules/@matter/examples || npm install --no-audit --no-fund @matter/examples@0.15.6 && exec npx matter-device --storage-path=/app/store"
+    volumes:
+      - light:/app
+
+volumes:
+  matter-primary:
+  matter-standby:
+  light:
