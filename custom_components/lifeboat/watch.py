@@ -87,6 +87,8 @@ class Watcher:
         self.hass = hass
         self.entry = entry
         self.primary: Primary | None = None
+        # The entities the primary shares, in the order the page lists them.
+        self.shown: list[str] = []
         # Wall-clock time of the last change between reachable and down.
         self.since: float | None = None
         # Wall-clock copy of the detector's down_since, which is on the monotonic clock.
@@ -111,6 +113,7 @@ class Watcher:
             self._saved = data
             self.primary = Primary(**data["primary"]) if data["primary"] else None
             self.since = data["since"]
+            self.shown = data.get("shown", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), Status(data["status"]), self._down_since)
             pending = data.get("pending")
@@ -121,12 +124,18 @@ class Watcher:
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
-        """Call the listener after every change of status."""
+        """Call the listener after every change of status, of the primary or of what is shown."""
         self._listeners.add(listener)
         return lambda: self._listeners.discard(listener)
 
     async def async_hello(self, primary: Primary) -> None:
         self.primary = primary
+        self._notify()
+        await self._async_save()
+
+    async def async_set_shown(self, shown: list[str]) -> None:
+        self.shown = list(shown)
+        self._notify()
         await self._async_save()
 
     async def async_heartbeat(self) -> None:
@@ -161,9 +170,13 @@ class Watcher:
         # Alert before any await, so a change that arrives meanwhile cannot be announced first and then overtaken by this one.
         if event is not None:
             self._announce(event, outage_started, now)
+        self._notify()
+        await self._async_save()
+
+    @callback
+    def _notify(self) -> None:
         for listener in list(self._listeners):
             listener()
-        await self._async_save()
 
     async def _async_save(self) -> None:
         data = {
@@ -171,6 +184,7 @@ class Watcher:
             "down_since": self._down_since,
             "since": self.since,
             "primary": asdict(self.primary) if self.primary else None,
+            "shown": self.shown,
             # Copied, so that a later change to the list still differs from what was saved.
             "pending": {**self._pending, "actions": list(self._pending["actions"])} if self._pending else None,
         }

@@ -8,6 +8,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .api import async_register_commands
 from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, ROLE_PRIMARY
+from .dashboard import async_setup_dashboard
 from .link import PrimaryConfigEntry, StandbyLink
 from .watch import LifeboatConfigEntry, Watcher, standby_store
 
@@ -29,6 +30,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | Pr
     watcher = Watcher(hass, entry)
     await watcher.async_start()
     entry.runtime_data = watcher
+    async_setup_dashboard(hass, entry)
     _check_notify_actions(hass, entry)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
