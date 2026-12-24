@@ -1,5 +1,6 @@
 """Tests for sharing the primary's WLED and ESPHome devices with the standby. The primary has them through Home Assistant's own integrations; the devices and the standby are fake."""
 
+import asyncio
 import logging
 from typing import Any
 
@@ -84,8 +85,18 @@ def shared(house: Household, wled: WLEDNetwork, esphome: ESPHomeNetwork) -> Shar
 
 
 def told(house: Household) -> dict[str, dict[str, Any]]:
-    """What the standby was last told about each device, by kind. It is told again in every run."""
-    return {message["kind"]: message for message in house.sent("adopt_entry")}
+    """What the standby was last told about each device, by kind. It is told again in every run, then with the entry it has."""
+    return {message["kind"]: {name: value for name, value in message.items() if name != "entry_id"} for message in house.sent("adopt_entry")}
+
+
+def turn_into(shared: Shared, **info: Any) -> None:
+    """Have the ESPHome device say something new about itself, as after a firmware update."""
+    runtime = shared.entry("esphome").runtime_data
+    runtime.device_info = type(runtime.device_info)(name=runtime.device_info.name, mac_address=runtime.device_info.mac_address, **info)
+
+
+VOICE = {"voice_assistant_feature_flags": 1}
+REASON_VOICE = "Voice assistant: a second connection could take it away from this server"
 
 
 async def test_devices_are_shared_and_recorded(house: Household, shared: Shared, hass_storage: dict[str, Any]) -> None:
@@ -181,7 +192,81 @@ async def test_a_release_is_finished_without_the_label(house: Household, shared:
     assert house.keeper.adopted == {}
 
 
+async def test_a_device_that_a_second_connection_harms_by_now_is_released(house: Household, shared: Shared) -> None:
+    """The standby has taken over what is new by then. A device gives that back to nobody, so this server has to connect again."""
+    desk = await shared.add_desk()
+    await house.start()
+    shared.esphome.devices[0].info = VOICE
+    turn_into(shared, **VOICE)
+    shared.esphome.sessions.clear()
+    await house.keeper.reconcile()
+    await house.hass.async_block_till_done()
+    assert house.sent("release_entry") == [{"entry_id": "entry-1"}]
+    assert house.keeper.adopted == {}
+    assert shared.esphome.sessions == ["desk.test"]
+    assert house.keeper.targets == [Target(desk, Kind.UNSUPPORTED, ("switch.desk_relay",), REASON_VOICE)]
+    [device] = house.entry.runtime_data.coverage.devices
+    assert (device["covered"], device["reason"]) == (False, REASON_VOICE)
+
+
+@pytest.mark.parametrize("cannot_tell", [False, True])
+async def test_only_the_device_itself_can_cause_such_a_release(house: Household, shared: Shared, cannot_tell: bool) -> None:
+    """Home Assistant also remembers what a device said before a restart, and a later version may keep it elsewhere."""
+    desk = await shared.add_desk()
+    await house.start()
+    if cannot_tell:
+        shared.entry("esphome").runtime_data.device_info = object()
+    else:
+        turn_into(shared, **VOICE)
+        shared.entry("esphome").runtime_data.available = False
+    await house.keeper.reconcile()
+    assert house.sent("release_entry") == []
+    assert set(house.keeper.adopted) == {desk}
+
+
+async def test_a_release_leaves_the_connection_of_this_server_alone(house: Household, shared: Shared) -> None:
+    desk = await shared.add_desk()
+    await house.start()
+    shared.esphome.sessions.clear()
+    house.label(desk, False)
+    await house.keeper.reconcile()
+    await house.hass.async_block_till_done()
+    assert house.keeper.adopted == {}
+    assert shared.esphome.sessions == []
+
+
+async def test_the_standby_hears_what_is_still_to_be_shared(house: Household, shared: Shared) -> None:
+    """It deletes what it has set up without this server having a record of it, as when its reply was lost, but only once nobody wants it."""
+    shelf = await shared.add_shelf()
+    await shared.add_desk(info=VOICE)
+
+    def lost(message: dict[str, Any]) -> str:
+        shared._adopt(message)
+        return "entry_failed"
+
+    house.server.replies["lifeboat/adopt_entry"] = lost
+    await house.start()
+    assert house.sent("describe")[-1] == {"devices": [], "held": [], "wanted": ["aabbccddeeff"]}
+    house.label(shelf, False)
+    await house.keeper.reconcile()
+    assert house.sent("describe")[-1] == {"devices": [], "held": [], "wanted": []}
+
+    house.server.replies["lifeboat/adopt_entry"] = shared._adopt
+    house.label(shelf, True)
+    await house.keeper.reconcile()
+    assert house.sent("describe")[-1]["wanted"] == []
+    assert [item["standby_ref"] for item in house.sent("describe")[-1]["devices"]] == [house.keeper.adopted[shelf].standby_ref]
+
+
 # What changes.
+
+
+async def test_the_standby_hears_which_entry_it_has(house: Household, shared: Shared) -> None:
+    """If the device has moved to new hardware, that entry is in the way of the new one."""
+    await shared.add_desk()
+    await house.start()
+    first, *_, last = house.sent("adopt_entry")
+    assert ("entry_id" in first, last["entry_id"]) == (False, "entry-1")
 
 
 async def test_changes_on_the_primary_are_passed_on(house: Household, shared: Shared) -> None:
@@ -258,35 +343,66 @@ async def test_nothing_is_tried_without_the_standby(house: Household, shared: Sh
     assert not [record for record in caplog.records if record.levelno >= logging.WARNING and record.name.startswith("custom_components")]
 
 
-async def test_a_device_this_server_has_not_reached_waits(house: Household, shared: Shared) -> None:
-    """Whether a second connection would do harm is only known from the device itself."""
+@pytest.mark.parametrize("kind", ["wled", "esphome"])
+async def test_a_device_this_server_is_not_connected_to_waits(house: Household, shared: Shared, kind: str) -> None:
+    """Another device can have its address by now. And what a second connection would do is only known from the device itself."""
+    device = await (shared.add_shelf() if kind == "wled" else shared.add_desk())
+    runtime = shared.entry(kind).runtime_data
+    connected = "last_update_success" if kind == "wled" else "available"
+    setattr(runtime, connected, False)
+    await house.start()
+    assert house.sent("adopt_entry") == []
+    assert house.keeper.problems == {device: "This server has no connection to the device yet"}
+
+    setattr(runtime, connected, True)
+    await house.later(11 * MINUTES)
+    await until(lambda: set(house.keeper.adopted) == {device})
+
+    # What the standby has stays as it is.
+    setattr(runtime, connected, False)
+    house.server.received.clear()
+    await house.keeper.reconcile()
+    assert house.sent("adopt_entry") == house.sent("release_entry") == []
+    assert set(house.keeper.adopted) == {device}
+    assert house.keeper.problems == {}
+
+
+async def test_a_device_is_judged_right_before_it_is_shared(house: Household, shared: Shared) -> None:
+    """Pairing other devices can take minutes. This one connects to this server meanwhile, and only then says what it is."""
     desk = await shared.add_desk()
     runtime = shared.entry("esphome").runtime_data
     info, runtime.device_info = runtime.device_info, None
-    await house.start()
-    assert house.sent("adopt_entry") == []
-    assert house.keeper.problems == {desk: "This server has no connection to the device yet"}
-
+    house.add()
+    pair, paired = house.server.replies["lifeboat/adopt_matter"], asyncio.get_running_loop().create_future()
+    house.server.replies["lifeboat/adopt_matter"] = lambda _: paired
+    start = asyncio.create_task(house.start())
+    await until(lambda: house.sent("adopt_matter"))
     runtime.device_info = info
-    await house.later(11 * MINUTES)
-    await until(lambda: set(house.keeper.adopted) == {desk})
+    turn_into(shared, **VOICE)
+    paired.set_result(pair(house.sent("adopt_matter")[-1]))
+    await start
+    assert house.sent("adopt_entry") == []
+    assert desk not in house.keeper.adopted
+    assert house.keeper.targets is not None
+    assert [target.reason for target in house.keeper.targets if target.device_id == desk] == [REASON_VOICE]
 
 
 @pytest.mark.parametrize(
     ("info", "reason"),
     [
-        ({"voice_assistant_feature_flags": 1}, "Voice assistant: a second connection could take it away from this server"),
-        ({"legacy_voice_assistant_version": 1}, "Voice assistant: a second connection could take it away from this server"),
+        (VOICE, REASON_VOICE),
+        ({"legacy_voice_assistant_version": 1}, REASON_VOICE),
+        ({"bluetooth_proxy_feature_flags": 1}, "Bluetooth proxy: a second connection could take Bluetooth away from this server"),
+        ({"legacy_bluetooth_proxy_version": 1}, "Bluetooth proxy: a second connection could take Bluetooth away from this server"),
         ({"zwave_proxy_feature_flags": 1}, "Z-Wave adapter: a second connection could take it away from this server"),
         ({"serial_proxies": [SerialProxyInfo(name="Meter", port_type=SerialProxyPortType.TTL)]}, "Serial adapter: a second connection could take it away from this server"),
         ({"api_outgoing_connection_supported": True}, "The device connects to Home Assistant by itself, and would then call the standby instead of this server"),
     ],
-    ids=["voice assistant", "old voice assistant", "Z-Wave", "serial", "outgoing"],
+    ids=["voice assistant", "old voice assistant", "Bluetooth", "old Bluetooth", "Z-Wave", "serial", "outgoing"],
 )
 async def test_what_a_second_connection_could_take_away_is_not_shared(house: Household, shared: Shared, info: dict[str, Any], reason: str) -> None:
     desk = await shared.add_desk()
-    runtime = shared.entry("esphome").runtime_data
-    runtime.device_info = type(runtime.device_info)(**{**{name: getattr(runtime.device_info, name) for name in ("name", "mac_address")}, **info})
+    turn_into(shared, **info)
     assert house.home.targets() == [Target(desk, Kind.UNSUPPORTED, ("switch.desk_relay",), reason)]
     await house.start()
     assert house.sent("adopt_entry") == []

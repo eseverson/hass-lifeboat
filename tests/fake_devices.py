@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from aioesphomeapi import APIClient, APIVersion, DeviceInfo, InvalidEncryptionKeyAPIError, RequiresEncryptionAPIError, ResolveAPIError, SwitchInfo
+from aioesphomeapi import APIClient, APIConnectionError, APIVersion, DeviceInfo, EncryptionPlaintextAPIError, InvalidEncryptionKeyAPIError, RequiresEncryptionAPIError, ResolveAPIError, SwitchInfo
 from aioesphomeapi.model import DeviceCapabilities
 from homeassistant.config_entries import SOURCE_USER, ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -34,11 +34,13 @@ class FakeESPHome:
     mac: str = "11:22:33:44:55:AA"
     name: str = "desk"
     psk: str | None = None
+    # Whether it takes a key while it has none, as with `encryption:` but no key in its configuration.
+    takes_key: bool = False
     port: int = 6053
     info: dict[str, Any] = field(default_factory=dict)
 
     def device_info(self) -> DeviceInfo:
-        return DeviceInfo(name=self.name, friendly_name=self.name.title(), mac_address=self.mac, esphome_version="2026.12.0", api_encryption_supported=self.psk is not None, **self.info)
+        return DeviceInfo(name=self.name, friendly_name=self.name.title(), mac_address=self.mac, esphome_version="2026.12.0", api_encryption_supported=self.takes_key or self.psk is not None, **self.info)
 
 
 class ESPHomeNetwork:
@@ -48,6 +50,8 @@ class ESPHomeNetwork:
         self.devices: list[FakeESPHome] = []
         # The keys set on a device, by MAC address. An empty one clears the key.
         self.keys_set: list[tuple[str, bytes]] = []
+        # Where a config entry connected to a device, as opposed to a flow that only asks who is there.
+        self.sessions: list[str] = []
         # What a connection attempt does instead of connecting.
         self.connecting: Callable[[], Any] | None = None
 
@@ -66,11 +70,16 @@ class ESPHomeNetwork:
                 raise ResolveAPIError
             if found.psk and not noise_psk:
                 raise RequiresEncryptionAPIError
+            if noise_psk and not found.psk:
+                raise EncryptionPlaintextAPIError
             if (found.psk or None) != (noise_psk or None):
                 raise InvalidEncryptionKeyAPIError("Invalid key", found.name, found.mac)
 
         async def set_key(key: bytes) -> bool:
+            if found not in self.devices:
+                raise APIConnectionError
             self.keys_set.append((found.mac, key))
+            found.psk, found.takes_key = key.decode() or None, True
             return True
 
         client = MagicMock(spec=APIClient)
@@ -79,6 +88,7 @@ class ESPHomeNetwork:
         client.connected_address = "192.0.2.1"
         client.outgoing_connection_target = False
         client.noise_encryption_set_key = set_key
+        client.session = lambda: self.sessions.append(host)
         if found is not None:
             entities = [SwitchInfo(object_id="relay", key=1, name="Relay")]
             client.device_info = AsyncMock(side_effect=found.device_info)
@@ -99,8 +109,9 @@ class FakeReconnectLogic:
     async def start(self) -> None:
         try:
             await self._client.connect()
-        except (ResolveAPIError, RequiresEncryptionAPIError, InvalidEncryptionKeyAPIError):
+        except APIConnectionError:
             return
+        self._client.session()
         await self._on_connect()
 
     async def stop(self) -> None: ...

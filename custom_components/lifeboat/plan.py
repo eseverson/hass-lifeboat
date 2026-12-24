@@ -11,7 +11,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integration
 
-from .entries import async_why_exclusive
+from .entries import REASON_BLUETOOTH_PROXY, async_why_exclusive
 
 
 class Kind(StrEnum):
@@ -87,7 +87,6 @@ class Changes:
 
 CONTROL_DOMAINS: Final = frozenset({"light", "lock", "switch", "cover", "fan", "climate", "button", "valve"})
 
-REASON_BLUETOOTH_PROXY: Final = "Bluetooth proxy: a second connection could take Bluetooth away from this server"
 REASON_HELPER: Final = "Helper: label the underlying device instead"
 REASON_NO_ENTITIES: Final = "No entity that can be controlled"
 REASON_DISABLED: Final = "Disabled on this server"

@@ -24,11 +24,13 @@ from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
 from .const import CHANGE_DELAY, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL
+from .entries import async_does_harm
 from .entry_sharing import EntrySharing
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import MatterSharing
 from .naming import async_describe, async_name
 from .plan import (
+    ENTRY_KINDS,
     KEPT_DISABLED,
     KEPT_LABEL_CHANGED,
     KEPT_NO_LABEL,
@@ -277,9 +279,11 @@ class Keeper(MatterSharing, EntrySharing):
         changes = diff(targets, self.adopted)
         begun = [device_id for device_id in changes.release if self.adopted[device_id].releasing]
         unlabeled = [device_id for device_id in changes.release if device_id not in begun and not is_labeled(self.hass, label.label_id, device_id)]
+        # Unlike a pairing, an entry on the standby is easy to make again, so what does harm by now does not wait for the user.
+        harmful = [device_id for device_id in changes.release if device_id not in begun and device_id not in unlabeled and self.adopted[device_id].kind in ENTRY_KINDS and async_does_harm(self.hass, device_id)]
         # What has the label without being shared is disabled, or cannot be shared any more.
         unsupported = {target.device_id: target.reason for target in targets if target.kind is Kind.UNSUPPORTED}
-        kept = {device_id: unsupported.get(device_id) or KEPT_DISABLED for device_id in changes.release if device_id not in begun and device_id not in unlabeled}
+        kept = {device_id: unsupported.get(device_id) or KEPT_DISABLED for device_id in changes.release if device_id not in (*begun, *harmful, *unlabeled)}
         kept |= {device_id: reason for device_id in unlabeled if (reason := why_kept(self.hass, self.adopted[device_id].kind, device_id, self._carriers.get(device_id, [])))}
         release = [device_id for device_id in unlabeled if device_id not in kept]
         entries = self.hass.config_entries
@@ -299,7 +303,7 @@ class Keeper(MatterSharing, EntrySharing):
         else:
             self._clear_issue(LABEL_CHANGED_ISSUE)
         self._explain_kept(kept)
-        return Changes(changes.adopt, [*begun, *release])
+        return Changes(changes.adopt, [*begun, *harmful, *release])
 
     @callback
     def _explain_kept(self, kept: dict[str, str]) -> None:
@@ -369,6 +373,7 @@ class Keeper(MatterSharing, EntrySharing):
         message = {
             "devices": [item for group in described.values() for item in group],
             "held": [{"kind": held.kind.value, "standby_ref": held.standby_ref} for held in others],
+            "wanted": self._wanted(targets),
         }
         if message != self._described:
             self._asked_again = 0

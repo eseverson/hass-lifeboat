@@ -8,7 +8,7 @@ from typing import Any, Final
 from homeassistant.core import HomeAssistant
 
 from .const import ENTRY_TIMEOUT, REASON_UPDATE, RELEASE_TIMEOUT
-from .entries import async_shared_entry
+from .entries import async_does_harm, async_reconnect, async_shared_entry, async_unique_id, async_why_exclusive
 from .link import StandbyError, StandbyLink
 from .matter_sharing import Refused
 from .plan import ENTRY_KINDS, Adopted, Kind, Target
@@ -56,10 +56,18 @@ class EntrySharing(ABC):
             self._follow_up()
 
     async def _adopt_entry(self, device_id: str) -> None:
+        # Minutes can have passed since the targets were looked up, and a device may only have connected to this server since.
+        if (reason := async_why_exclusive(self.hass, device_id)) is not None:
+            raise Refused(reason)
+        held = self.adopted.get(device_id)
         if (shared := async_shared_entry(self.hass, device_id)) is None:
+            if held is not None:
+                return
             self._follow_up()
             raise Refused(REASON_NOT_SEEN)
-        reply = await self._call_entry("lifeboat/adopt_entry", ENTRY_TIMEOUT, **shared.as_fields())
+        # The device can have moved to new hardware, and what the standby has for the old one is in the way.
+        recorded = {"entry_id": held.standby_ref[0]} if held is not None else {}
+        reply = await self._call_entry("lifeboat/adopt_entry", ENTRY_TIMEOUT, **shared.as_fields(), **recorded)
         # Another one than before if the standby was replaced or has lost it.
         await self._async_record(device_id, Adopted(Kind(shared.kind), [reply["entry_id"]]))
 
@@ -69,6 +77,13 @@ class EntrySharing(ABC):
         await self._call_entry("lifeboat/release_entry", RELEASE_TIMEOUT, entry_id=held.standby_ref[0])
         del self.adopted[device_id]
         await self._async_save()
+        if async_does_harm(self.hass, device_id):
+            async_reconnect(self.hass, device_id)
+
+    def _wanted(self, targets: list[Target]) -> list[str]:
+        """The unique IDs of the devices to be shared that have no record yet. The standby may have one of them already, if its reply was lost."""
+        missing = [target.device_id for target in targets if target.kind in ENTRY_KINDS and target.device_id not in self.adopted]
+        return [unique_id for device_id in missing if (unique_id := async_unique_id(self.hass, device_id))]
 
     async def _call_entry(self, command: str, timeout: float, **fields: Any) -> dict[str, Any]:
         try:

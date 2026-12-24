@@ -79,7 +79,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | P
 async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> None:
     """Forget the primary, or what the standby holds.
 
-    The devices stay paired with the standby: unpairing them could fail halfway, and they can still be controlled there. If the entry is added again, the keeper finds those pairings through lifeboat/find_matter.
+    The devices stay paired with the standby: unpairing them could fail halfway, and they can still be controlled there. If the entry is added again, the keeper finds those pairings through lifeboat/find_matter. The WLED and ESPHome entries on the standby stay too, and count as the user's from then on: nothing says any more that Lifeboat created them.
     """
     if entry.data[CONF_ROLE] == ROLE_PRIMARY:
         # The role clears its own issues when unloaded.

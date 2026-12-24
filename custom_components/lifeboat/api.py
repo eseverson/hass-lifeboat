@@ -15,7 +15,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_UPDATE
 from .dashboard import async_has_dashboard
-from .entries import EntryFailed, SharedEntry, async_release, async_set_up
+from .entries import EntryFailed, SharedEntry, async_hand_back, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
@@ -95,6 +95,7 @@ async def ws_heartbeat(hass: HomeAssistant, connection: websocket_api.ActiveConn
         return
     await watcher.async_heartbeat()
     connection.send_result(msg["id"], {})
+    await async_hand_back(hass, watcher)
 
 
 @websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/goodbye"}))
@@ -188,6 +189,8 @@ async def ws_find_matter(hass: HomeAssistant, connection: websocket_api.ActiveCo
             # Named like that in lifeboat/adopt_matter, for the same reason.
             vol.Optional("token", default=None): vol.Any(str, None),
             vol.Optional("options", default=dict): dict,
+            # What the primary has on record for the device.
+            vol.Optional("entry_id", default=None): vol.Any(str, None),
         }
     )
 )
@@ -201,7 +204,7 @@ async def ws_adopt_entry(hass: HomeAssistant, connection: websocket_api.ActiveCo
         connection.send_error(msg["id"], "entry_failed", REASON_UPDATE)
         return
     try:
-        entry = await async_set_up(hass, watcher, SharedEntry(**{name: msg[name] for name in ("kind", "host", "unique_id", "port", "token", "options")}))
+        entry = await async_set_up(hass, watcher, SharedEntry(**{name: msg[name] for name in ("kind", "host", "unique_id", "port", "token", "options")}), msg["entry_id"])
     except EntryFailed as err:
         connection.send_error(msg["id"], "entry_failed", str(err))
         return
@@ -215,21 +218,42 @@ async def ws_release_entry(hass: HomeAssistant, connection: websocket_api.Active
     """Disconnect from a device, unless it was the user who set it up here."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
-    await async_release(hass, watcher, msg["entry_id"])
+    try:
+        await async_release(hass, watcher, msg["entry_id"])
+    except EntryFailed as err:
+        connection.send_error(msg["id"], "entry_failed", str(err))
+        return
     connection.send_result(msg["id"], {})
 
 
-@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/describe", vol.Required("devices"): list, vol.Optional("held", default=list): list}))
+@websocket_api.websocket_command(
+    _schema(
+        {
+            vol.Required("type"): "lifeboat/describe",
+            vol.Required("devices"): list,
+            # What the primary holds on to without having anything to say about it.
+            vol.Optional("held", default=list): list,
+            # The unique IDs of WLED and ESPHome devices that it could not share yet.
+            vol.Optional("wanted", default=list): list,
+        }
+    )
+)
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Take over the names and areas of the primary, and show what it shares. What it only holds on to stays shown if it was."""
+    """Take over the names and areas of the primary, and show what it shares. What it only holds on to stays shown if it was. This is all the primary holds, so what else Lifeboat has set up here is let go of."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
     shown, missing, unchecked = async_apply(hass, msg["devices"], watcher.shown)
     shown += async_still_shown(hass, msg["held"], [entity_id for entity_id in watcher.shown if entity_id not in shown])
     await watcher.async_set_shown(shown)
     connection.send_result(msg["id"], {"missing": missing, "unchecked": unchecked})
+    try:
+        held = {ref for item in (*msg["devices"], *msg["held"]) for ref in item["standby_ref"]}
+    except (KeyError, TypeError):
+        # It could be about any of them.
+        return
+    await async_release_others(hass, watcher, held, msg["wanted"])
 
 
 @websocket_api.websocket_command(
