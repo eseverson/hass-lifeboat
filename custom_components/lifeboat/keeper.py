@@ -30,6 +30,7 @@ from .naming import async_describe, async_name
 from .plan import (
     KEPT_DISABLED,
     KEPT_LABEL_CHANGED,
+    KEPT_NO_LABEL,
     Adopted,
     Changes,
     Kind,
@@ -38,6 +39,7 @@ from .plan import (
     choose_label,
     diff,
     find_carriers,
+    find_counted,
     find_missing,
     find_targets,
     is_labeled,
@@ -77,7 +79,7 @@ class Keeper(MatterSharing):
         self.hass = hass
         self.entry = entry
         self.link = link
-        # What has the label, shared or not. None until that has been looked at.
+        # What the user counts on, shared or not. None until that has been looked at.
         self.targets: list[Target] | None = None
         # What the standby holds, by device ID. Without a fabric index, it is paired but the pairing could not be told apart.
         self.adopted: dict[str, Adopted] = {}
@@ -247,7 +249,7 @@ class Keeper(MatterSharing):
             self._clear_issue(LABEL_CHANGED_ISSUE)
             self._forget_others(set())
             self._explain_kept({})
-            self.targets = []
+            self.targets = [Target(device_id, Kind.UNSUPPORTED, (), KEPT_NO_LABEL) for device_id, held in self.adopted.items() if not held.releasing]
             self._notify(False)
             await self._share_matter(Changes([], [device_id for device_id, held in self.adopted.items() if held.releasing]))
             return
@@ -257,7 +259,7 @@ class Keeper(MatterSharing):
         changes = self._check_releases(label, targets)
         self._leaving = changes.release
         self._note_carriers(label, targets)
-        self.targets = targets
+        self.targets = find_counted(self.hass, label.label_id, targets, self._kept, self._carriers, is_other_label=not label.is_same(self._label))
         # Sharing can take minutes for each device.
         self._notify(False)
         await self._async_save()

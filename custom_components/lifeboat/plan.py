@@ -1,7 +1,7 @@
 """Which labeled devices exist, how each can be shared with the standby, and what has to change. Decides only; changes nothing."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum, auto
 from typing import Any, Final
 
@@ -88,12 +88,15 @@ CONTROL_DOMAINS: Final = frozenset({"light", "lock", "switch", "cover", "fan", "
 REASON_BLUETOOTH_PROXY: Final = "Bluetooth proxy: a second connection could take Bluetooth away from this server"
 REASON_HELPER: Final = "Helper: label the underlying device instead"
 REASON_NO_ENTITIES: Final = "No entity that can be controlled"
+REASON_DISABLED: Final = "Disabled on this server"
+REASON_PART_MISSING: Final = "A part of it that had the label is missing. If that will not come back, give the device itself the label for a minute"
 
 # Why the standby keeps a device that is no target any more.
 KEPT_NOT_RUNNING: Final = "Still shared with the standby: its integration is not running on this server"
 KEPT_DISABLED: Final = "Still shared with the standby: it is disabled on this server"
 KEPT_PART_MISSING: Final = "Still shared with the standby: a part of it that had the label is missing. If that will not come back, give the device itself the label for a minute"
 KEPT_LABEL_CHANGED: Final = "Still shared with the standby: confirm the new label in Repairs"
+KEPT_NO_LABEL: Final = "Still shared with the standby: the label is missing, see Repairs"
 
 # The Matter integration identifies a device as deviceid_<fabric>-<node>-<part>, and a node's own device has this part.
 _MATTER_PREFIX: Final = "deviceid_"
@@ -212,6 +215,38 @@ def why_kept(hass: HomeAssistant, kind: Kind, device_id: str, carriers: Iterable
     if entry.disabled:
         return KEPT_DISABLED
     return KEPT_PART_MISSING if find_missing(hass, carriers) else None
+
+
+def find_counted(hass: HomeAssistant, label: str, targets: list[Target], kept: Mapping[str, str], carriers: Mapping[str, list[str]], *, is_other_label: bool) -> list[Target]:
+    """What the user counts on: the targets, and whatever else has the label, or had it and is not known to have lost it. The latter cannot be tested, so the reason says what is wrong with it."""
+    missing = {device_id for device_id, noted in carriers.items() if find_missing(hass, noted)}
+    counted = {target.device_id: target for target in _find_disabled(hass, label, {target.device_id for target in targets})}
+    for device_id, reason in kept.items():
+        # Nobody takes the label off by choosing another one.
+        if is_other_label or device_id in missing or is_labeled(hass, label, device_id):
+            counted[device_id] = Target(device_id, Kind.UNSUPPORTED, (), reason)
+    for target in targets:
+        # A test of its other parts would hide that this one is not on the standby's page any more.
+        is_incomplete = target.kind is not Kind.UNSUPPORTED and target.device_id in missing
+        counted[target.device_id] = replace(target, kind=Kind.UNSUPPORTED, reason=REASON_PART_MISSING) if is_incomplete else target
+    return list(counted.values())
+
+
+def _find_disabled(hass: HomeAssistant, label: str, targets: set[str]) -> list[Target]:
+    """What has the label but is no target because it is disabled: the device that stands for it, or only the part if that device is a target because of others."""
+    devices, entities = dr.async_get(hass), er.async_get(hass)
+    disabled: dict[str, dr.AnyDeviceEntry | None] = {device.id: device for device in dr.async_entries_for_label(devices, label) if device.disabled}
+    for entry in er.async_entries_for_label(entities, label):
+        device = devices.async_get(entry.device_id) if entry.device_id else None
+        if device is not None and device.disabled:
+            disabled[device.id] = device
+        elif entry.disabled:
+            disabled[entry.entity_id] = device
+    found = set()
+    for part, device in disabled.items():
+        whole = _paired_device_id(hass, device) if device else part
+        found.add(part if whole in targets else whole)
+    return [Target(device_id, Kind.UNSUPPORTED, (), REASON_DISABLED) for device_id in found]
 
 
 def can_tell(hass: HomeAssistant, kind: Kind, device_id: str) -> bool:

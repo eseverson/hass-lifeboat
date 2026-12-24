@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from time import time as wall_time
 from typing import Any, Final
 
@@ -15,7 +16,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR
+from .const import DOMAIN, LOSS_REPORTED_AFTER, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR
 from .keeper import Keeper, PrimaryConfigEntry
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import REASON_REPLACED
@@ -93,6 +94,7 @@ _RESULT: Final = vol.Schema(
     }
 )
 _DEVICE_IDS: Final = vol.Schema([str])
+_NAMES: Final = vol.Schema({str: str})
 
 
 def _valid(schema: vol.Schema, stored: Any) -> Any:
@@ -133,6 +135,11 @@ class Coverage:
         self._results: dict[str, Result] = {}
         # Those covered at some time since they were labeled. For them, not being covered is a loss.
         self._covered_before: set[str] = set()
+        # Those of them that have not been covered for so long that the user is told, and what cancels the wait for that.
+        self._lost: set[str] = set()
+        self._losses: dict[str, CALLBACK_TYPE] = {}
+        # What the user called the devices. One that is gone with its integration would otherwise be listed by its ID.
+        self._names: dict[str, str] = {}
         self._plans: dict[str, Plan] = {}
         self._store = coverage_store(hass)
         self._saved = self._data()
@@ -149,6 +156,8 @@ class Coverage:
             results = found if isinstance(found := data.get("results"), dict) else {}
             self._results = {device_id: Result(**result) for device_id, stored in results.items() if (result := _valid(_RESULT, stored))}
             self._covered_before = set(_valid(_DEVICE_IDS, data.get("covered_before")) or ())
+            self._lost = set(_valid(_DEVICE_IDS, data.get("lost")) or ())
+            self._names = _valid(_NAMES, data.get("names")) or {}
         self.entry.async_on_unload(self.keeper.async_listen(self._async_keeper_changed))
 
     async def stop(self) -> None:
@@ -156,7 +165,7 @@ class Coverage:
         if self._stopped:
             return
         self._stopped = True
-        for cancel in (self._cancel_expiry, *(plan.cancel for plan in self._plans.values())):
+        for cancel in (self._cancel_expiry, *self._losses.values(), *(plan.cancel for plan in self._plans.values())):
             if cancel is not None:
                 cancel()
         if self._task is not None and not self._task.done():
@@ -193,9 +202,12 @@ class Coverage:
         # A result from the future, after the clock was set back, would count for longer than it may.
         self._results = {device_id: replace(result, tested=min(result.tested, now)) for device_id, result in self._results.items()}
         self._forget_others(targets)
-        devices, expiries = [], []
+        devices, expiries, names = [], [], {}
         for target in targets:
-            device_id, name = target.device_id, async_name(self.hass, target.device_id)
+            device_id = target.device_id
+            if (name := async_name(self.hass, device_id)) == device_id:
+                name = self._names.get(device_id, device_id)
+            names[device_id] = name
             result = self._results.get(device_id)
             if result is not None and result.reason is None and (missing := self._missing(target)):
                 # The standby said so after the test. Unlike what the keeper knows, that has to outlast a restart.
@@ -207,6 +219,7 @@ class Coverage:
             self._show_loss(device_id, name, reason)
             tested = dt_util.utc_from_timestamp(result.tested).isoformat() if result else None
             devices.append({"name": name, "covered": reason is None, "evidence": result.evidence if result else None, "reason": reason, "tested": tested})
+        self._names = names
         if self._cancel_expiry is not None:
             self._cancel_expiry()
         # The two clocks run apart a little, hence at least a second.
@@ -284,19 +297,37 @@ class Coverage:
 
     @callback
     def _show_loss(self, device_id: str, name: str, reason: str | None) -> None:
-        """Raise the issue about a device that was covered and is not, or clear it."""
+        """Raise the issue about a device that was covered and has not been for a while, or clear it."""
         issue_id = f"{COVERAGE_LOST_ISSUE}_{device_id}"
         if reason is None or device_id not in self._covered_before:
+            if (cancel := self._losses.pop(device_id, None)) is not None:
+                cancel()
+            self._lost.discard(device_id)
             self._issues.discard(issue_id)
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        if device_id not in self._lost:
+            if device_id not in self._losses:
+                self._losses[device_id] = async_call_later(self.hass, LOSS_REPORTED_AFTER, partial(self._async_lost, device_id))
             return
         self._issues.add(issue_id)
         ir.async_create_issue(
             self.hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING, translation_key=COVERAGE_LOST_ISSUE, translation_placeholders={"device": name, "reason": reason}
         )
 
+    @callback
+    def _async_lost(self, device_id: str, _now: Any) -> None:
+        del self._losses[device_id]
+        self._lost.add(device_id)
+        self._update()
+
     def _data(self) -> dict[str, Any]:
-        return {"results": {device_id: asdict(result) for device_id, result in self._results.items()}, "covered_before": sorted(self._covered_before)}
+        return {
+            "results": {device_id: asdict(result) for device_id, result in self._results.items()},
+            "covered_before": sorted(self._covered_before),
+            "lost": sorted(self._lost),
+            "names": self._names,
+        }
 
     # When to test.
 

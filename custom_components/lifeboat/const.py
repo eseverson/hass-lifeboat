@@ -71,6 +71,8 @@ TEST_TIMEOUT: Final = 20
 TEST_FAILED_RETRY: Final = 3600
 # How long a successful test counts.
 TEST_VALID_FOR: Final = 172800
+# How long a device has to be without coverage until the user is told. Longer than RETRY_AFTER, so that a second test comes first.
+LOSS_REPORTED_AFTER: Final = 900
 
 # Why a device is not covered, as either role may have to say it.
 REASON_NO_MATTER: Final = "Matter is not running on the standby"
