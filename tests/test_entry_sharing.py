@@ -42,7 +42,7 @@ class Shared:
         return self._label(await set_up_by_user(self.house.hass, "wled", host="shelf.test"), labeled)
 
     async def add_desk(self, *, labeled: bool = True, **device: Any) -> str:
-        self.esphome.add(**{"psk": NOISE_PSK, **device})
+        self.esphome.add(**device)
         return self._label(await set_up_by_user(self.house.hass, "esphome", host="desk.test", port=6053), labeled)
 
     def _label(self, entry: ConfigEntry, labeled: bool) -> str:
@@ -97,6 +97,7 @@ def turn_into(shared: Shared, **info: Any) -> None:
 
 VOICE = {"voice_assistant_feature_flags": 1}
 REASON_VOICE = "Voice assistant: a second connection could take it away from this server"
+REASON_NO_KEY = "Give the device an encryption key in ESPHome: without one, the standby could set its own and lock this server out"
 
 
 async def test_devices_are_shared_and_recorded(house: Household, shared: Shared, hass_storage: dict[str, Any]) -> None:
@@ -111,12 +112,6 @@ async def test_devices_are_shared_and_recorded(house: Household, shared: Shared,
     [group] = [item for item in house.sent("describe")[-1]["devices"] if item["kind"] == "wled"]
     assert group["standby_ref"] == house.keeper.adopted[shelf].standby_ref
     assert [entity["entity_id"] for entity in group["entities"] if entity["show"]] == ["button.shelf_next_playlist_entry", "light.shelf"]
-
-
-async def test_a_device_without_a_key_is_shared_without_one(house: Household, shared: Shared) -> None:
-    await shared.add_desk(psk=None)
-    await house.start()
-    assert told(house) == {"esphome": {name: value for name, value in DESK.items() if name != "token"}}
 
 
 async def test_a_shared_device_is_covered(house: Household, shared: Shared) -> None:
@@ -207,6 +202,25 @@ async def test_a_device_that_a_second_connection_harms_by_now_is_released(house:
     assert house.keeper.targets == [Target(desk, Kind.UNSUPPORTED, ("switch.desk_relay",), REASON_VOICE)]
     [device] = house.entry.runtime_data.coverage.devices
     assert (device["covered"], device["reason"]) == (False, REASON_VOICE)
+
+
+@pytest.mark.parametrize("takes_key", [False, True])
+async def test_a_device_that_loses_its_key_is_released(house: Household, shared: Shared, takes_key: bool) -> None:
+    """The standby has taken nothing over. Home Assistant may be setting a new key right now, which this server would never learn if it connected again."""
+    desk = await shared.add_desk()
+    await house.start()
+    shared.change("esphome", noise_psk="")
+    shared.esphome.devices[0].psk, shared.esphome.devices[0].takes_key = None, takes_key
+    turn_into(shared, api_encryption_supported=takes_key)
+    shared.esphome.sessions.clear()
+    await house.keeper.reconcile()
+    await house.hass.async_block_till_done()
+    assert house.sent("release_entry") == [{"entry_id": "entry-1"}]
+    assert house.keeper.adopted == {}
+    assert shared.esphome.sessions == []
+    assert house.keeper.targets == [Target(desk, Kind.UNSUPPORTED, ("switch.desk_relay",), REASON_NO_KEY)]
+    [device] = house.entry.runtime_data.coverage.devices
+    assert (device["covered"], device["reason"]) == (False, REASON_NO_KEY)
 
 
 @pytest.mark.parametrize("cannot_tell", [False, True])
@@ -408,11 +422,20 @@ async def test_what_a_second_connection_could_take_away_is_not_shared(house: Hou
     assert house.sent("adopt_entry") == []
 
 
-async def test_a_device_that_would_get_a_key_is_not_shared(house: Household, shared: Shared) -> None:
-    await shared.add_desk()
-    shared.change("esphome", noise_psk="")
+@pytest.mark.parametrize("takes_key", [False, True])
+async def test_a_device_without_a_key_is_not_shared(house: Household, shared: Shared, takes_key: bool) -> None:
+    """One that does not take a key now can do so after the next update."""
+    desk = await shared.add_desk(psk=None)
+    turn_into(shared, api_encryption_supported=takes_key)
+    assert house.home.targets() == [Target(desk, Kind.UNSUPPORTED, ("switch.desk_relay",), REASON_NO_KEY)]
+    await house.start()
+    assert house.sent("adopt_entry") == []
+
+
+async def test_what_a_key_would_not_change_comes_first(house: Household, shared: Shared) -> None:
+    await shared.add_desk(psk=None, info=VOICE)
     [target] = house.home.targets()
-    assert target.reason == "The device has no encryption key yet: a second connection would set one, which would lock this server out"
+    assert target.reason == REASON_VOICE
 
 
 async def test_a_home_assistant_that_keeps_it_elsewhere_shares_the_others(house: Household, shared: Shared) -> None:

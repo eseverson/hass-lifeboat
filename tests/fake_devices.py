@@ -33,7 +33,7 @@ class FakeESPHome:
     host: str
     mac: str = "11:22:33:44:55:AA"
     name: str = "desk"
-    psk: str | None = None
+    psk: str | None = NOISE_PSK
     # Whether it takes a key while it has none, as with `encryption:` but no key in its configuration.
     takes_key: bool = False
     port: int = 6053
@@ -100,16 +100,18 @@ class ESPHomeNetwork:
 class FakeReconnectLogic:
     """Stands in for ReconnectLogic: connects once, right away."""
 
-    def __init__(self, *, client: MagicMock, on_connect: Callable[[], Any], **_: Any) -> None:
+    def __init__(self, *, client: MagicMock, on_connect: Callable[[], Any], on_connect_error: Callable[[Exception], Any], **_: Any) -> None:
         self.name: str | None = None
         self.deep_sleep = False
         self._client = client
         self._on_connect = on_connect
+        self._on_connect_error = on_connect_error
 
     async def start(self) -> None:
         try:
             await self._client.connect()
-        except APIConnectionError:
+        except APIConnectionError as err:
+            await self._on_connect_error(err)
             return
         self._client.session()
         await self._on_connect()

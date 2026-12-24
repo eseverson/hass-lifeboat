@@ -8,7 +8,7 @@ from typing import Any, Final
 from homeassistant.core import HomeAssistant
 
 from .const import ENTRY_TIMEOUT, REASON_UPDATE, RELEASE_TIMEOUT
-from .entries import async_does_harm, async_reconnect, async_shared_entry, async_unique_id, async_why_exclusive
+from .entries import async_shared_entry, async_take_back, async_unique_id, async_why_exclusive
 from .link import StandbyError, StandbyLink
 from .matter_sharing import Refused
 from .plan import ENTRY_KINDS, Adopted, Kind, Target
@@ -77,8 +77,7 @@ class EntrySharing(ABC):
         await self._call_entry("lifeboat/release_entry", RELEASE_TIMEOUT, entry_id=held.standby_ref[0])
         del self.adopted[device_id]
         await self._async_save()
-        if async_does_harm(self.hass, device_id):
-            async_reconnect(self.hass, device_id)
+        async_take_back(self.hass, device_id)
 
     def _wanted(self, targets: list[Target]) -> list[str]:
         """The unique IDs of the devices to be shared that have no record yet. The standby may have one of them already, if its reply was lost."""

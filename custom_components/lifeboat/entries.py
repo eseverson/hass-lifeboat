@@ -44,7 +44,7 @@ REASON_VOICE: Final = "Voice assistant: a second connection could take it away f
 REASON_ZWAVE: Final = "Z-Wave adapter: a second connection could take it away from this server"
 REASON_SERIAL: Final = "Serial adapter: a second connection could take it away from this server"
 REASON_CALLS: Final = "The device connects to Home Assistant by itself, and would then call the standby instead of this server"
-REASON_NO_KEY: Final = "The device has no encryption key yet: a second connection would set one, which would lock this server out"
+REASON_NO_KEY: Final = "Give the device an encryption key in ESPHome: without one, the standby could set its own and lock this server out"
 REASON_CANNOT_TELL: Final = "Update Lifeboat on this server: it cannot tell with this Home Assistant whether a second connection would do harm"
 
 REASON_IGNORED: Final = "The device is ignored on the standby: stop ignoring it there under Settings > Devices & services"
@@ -120,7 +120,8 @@ def async_why_exclusive(hass: HomeAssistant, device_id: str) -> str | None:
             return REASON_SERIAL
         if info.api_outgoing_connection_supported:
             return REASON_CALLS
-        if info.api_encryption_supported and not entry.data.get(_PSK):
+        # Also if it does not take one now: that can change with the next update, and then whoever connects first sets one.
+        if not entry.data.get(_PSK):
             return REASON_NO_KEY
     except AttributeError:
         # A later Home Assistant may keep this elsewhere. The other devices are still to be shared.
@@ -136,9 +137,10 @@ def async_does_harm(hass: HomeAssistant, device_id: str) -> bool:
 
 
 @callback
-def async_reconnect(hass: HomeAssistant, device_id: str) -> None:
-    """Connect to a device anew. What another connection has taken over, a device gives back to nobody when that ends."""
-    if (entry := _entry(hass, device_id)) is not None:
+def async_take_back(hass: HomeAssistant, device_id: str) -> None:
+    """Connect to a device anew if the standby had to let go of it. What another connection has taken over, a device gives back to nobody when that ends."""
+    # Without a key, nothing was taken over. And Home Assistant may be setting one right now, which would be lost.
+    if (entry := _entry(hass, device_id)) is not None and async_does_harm(hass, device_id) and async_why_exclusive(hass, device_id) != REASON_NO_KEY:
         hass.config_entries.async_schedule_reload(entry.entry_id)
 
 
@@ -161,7 +163,7 @@ def async_shared_entry(hass: HomeAssistant, device_id: str) -> SharedEntry | Non
         # Without it, the light that has the label may not exist on the standby.
         options = {"keep_main_light": entry.options.get(CONF_KEEP_MAIN_LIGHT, DEFAULT_KEEP_MAIN_LIGHT)}
         return SharedEntry(WLED, entry.data["host"], entry.unique_id, options=options)
-    return SharedEntry(ESPHOME, entry.data["host"], entry.unique_id, entry.data["port"], entry.data.get(_PSK) or None)
+    return SharedEntry(ESPHOME, entry.data["host"], entry.unique_id, entry.data["port"], entry.data.get(_PSK))
 
 
 # On the standby.
@@ -193,6 +195,9 @@ async def async_set_up(hass: HomeAssistant, watcher: Watcher, shared: SharedEntr
 
 
 async def _set_up(hass: HomeAssistant, watcher: Watcher, shared: SharedEntry, recorded: str | None) -> ConfigEntry:
+    # An entry without a key would set one of its own as soon as the device takes it.
+    if shared.kind == ESPHOME and not shared.token:
+        raise EntryFailed(REASON_NO_KEY)
     entries = hass.config_entries
     if recorded in watcher.created and (old := entries.async_get_entry(recorded)) is not None and old.unique_id != shared.unique_id:
         # The device has moved to new hardware on the primary, and ESPHome does not take a second one with the same name.
@@ -207,13 +212,15 @@ async def _set_up(hass: HomeAssistant, watcher: Watcher, shared: SharedEntry, re
     moved = (last.host, last.port) != address
     sent[shared.unique_id] = shared
     if entry is None:
+        # Before the entry has the same key: should this be cut off, the primary's would pass for one that this standby has set.
+        await _forget_key(hass, shared.kind, shared.unique_id)
         entry = await _create(hass, watcher, shared)
     # An address that works may be another one than the primary's: that can be a name, and discovery here finds the number.
     elif _key(entry) != shared.token or ((entry.data.get("host"), entry.data.get("port")) != address and (moved or not _is_connected(entry))):
         await _reconfigure(hass, entry, shared)
     if _key(entry) != shared.token:
         raise EntryFailed(REASON_OTHER_KEY)
-    await _forget_key(hass, shared)
+    await _forget_key(hass, shared.kind, shared.unique_id)
     if entry.entry_id in watcher.created:
         await _maintain(hass, entry, shared)
     return entry
@@ -267,7 +274,7 @@ async def _reconfigure(hass: HomeAssistant, entry: ConfigEntry, shared: SharedEn
     data = entry.data
     if _key(entry) != shared.token:
         # The flow takes the key from the entry and never asks for another one.
-        hass.config_entries.async_update_entry(entry, data={**data, _PSK: shared.token or ""})
+        hass.config_entries.async_update_entry(entry, data={**data, _PSK: shared.token})
     reason = None
     try:
         reason = (await _run_flow(hass, shared, SOURCE_RECONFIGURE, entry.entry_id))["reason"]
@@ -282,11 +289,9 @@ async def _reconfigure(hass: HomeAssistant, entry: ConfigEntry, shared: SharedEn
 
 async def _run_flow(hass: HomeAssistant, shared: SharedEntry, source: str, entry_id: str | None = None) -> ConfigFlowResult:
     """Go through one of the integration's own flows, as a user would, and return how it ended. Raises EntryFailed if it does not end."""
-    answers: dict[str, dict[str, Any]] = {"user": {"host": shared.host}}
+    answers: dict[str, dict[str, Any]] = {"user": {"host": shared.host}, "encryption_key": {_PSK: shared.token}}
     if shared.port is not None:
         answers["user"]["port"] = shared.port
-    if shared.token is not None:
-        answers["encryption_key"] = {_PSK: shared.token}
     flows = hass.config_entries.flow
     result = await flows.async_init(shared.kind, context={"source": source, **({"entry_id": entry_id} if entry_id else {})})
     try:
@@ -319,7 +324,7 @@ async def _maintain(hass: HomeAssistant, entry: ConfigEntry, shared: SharedEntry
         await hass.config_entries.async_reload(entry.entry_id)
 
 
-# Home Assistant sets a key on an ESPHome device that takes one and has none, as soon as it connects. It remembers that key, and clears the one on the device when the entry is deleted.
+# Home Assistant sets a key on an ESPHome device that takes one and has none, as soon as it connects without one. It remembers that key, and clears the one on the device when the entry is deleted. Lifeboat gives every entry the primary's key, but a device can lose that when it is flashed anew. This Home Assistant then asks whether to connect without a key, and somebody can say yes.
 
 
 async def _stored_keys(hass: HomeAssistant) -> ESPHomeEncryptionKeyStorage:
@@ -329,19 +334,15 @@ async def _stored_keys(hass: HomeAssistant) -> ESPHomeEncryptionKeyStorage:
     return await async_get_encryption_key_storage(hass)
 
 
-async def _forget_key(hass: HomeAssistant, shared: SharedEntry) -> None:
-    """Leave the primary's key alone when the entry is deleted, even by hand. After restoring a backup of the primary, this standby believes to have set it."""
-    if shared.kind == ESPHOME and shared.token is not None:
-        # The entry has the primary's key by now. An older one would have the same effect.
-        await (await _stored_keys(hass)).async_remove_key(shared.unique_id)
+async def _forget_key(hass: HomeAssistant, kind: str, unique_id: str) -> None:
+    """Have Home Assistant leave the key on the device alone when the entry is deleted, even by hand. After restoring a backup of the primary, it believes to have set the primary's, and any other key it remembers has the same effect."""
+    if kind == ESPHOME:
+        await (await _stored_keys(hass)).async_remove_key(unique_id)
 
 
 async def _has_set_key(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Whether it was this standby that set the key on the device. Nobody else knows that key."""
-    if entry.domain != ESPHOME or (key := _key(entry)) is None or await (await _stored_keys(hass)).async_get_key(entry.unique_id) != key:
-        return False
-    sent = hass.data.get(_SENT, {}).get(entry.unique_id)
-    return sent is None or sent.token != key
+    return entry.domain == ESPHOME and (key := _key(entry)) is not None and await (await _stored_keys(hass)).async_get_key(entry.unique_id) == key
 
 
 async def _take_back_key(entry: ConfigEntry) -> None:
@@ -375,7 +376,7 @@ async def async_release_others(hass: HomeAssistant, watcher: Watcher, held: Coll
 
 
 async def async_hand_back(hass: HomeAssistant, watcher: Watcher) -> None:
-    """Let go of every device that this standby has set a key on. That happens if a device is flashed so that it takes one and this standby is the first to connect, and it locks the primary out. To be called while the primary is there: in an outage, the standby has to keep the device."""
+    """Let go of every device that this standby has set a key on: that locks the primary out. To be called while the primary is there: in an outage, the standby has to keep the device."""
     # Something else is going on. This is called again soon.
     if _lock(hass).locked():
         return
@@ -402,8 +403,6 @@ async def _delete(hass: HomeAssistant, watcher: Watcher, entry: ConfigEntry) -> 
     """Delete an entry that Lifeboat created, and leave the device as it was without this standby. Raises EntryFailed if that is not possible now."""
     if await _has_set_key(hass, entry):
         await _take_back_key(entry)
-    if entry.domain == ESPHOME and _key(entry) is not None:
-        # Whatever else is stored, Home Assistant would clear the primary's key because of it.
-        await (await _stored_keys(hass)).async_remove_key(entry.unique_id)
+    await _forget_key(hass, entry.domain, entry.unique_id)
     await hass.config_entries.async_remove(entry.entry_id)
     await watcher.async_set_created([entry_id for entry_id in watcher.created if entry_id != entry.entry_id])
