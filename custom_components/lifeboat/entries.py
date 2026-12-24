@@ -51,7 +51,7 @@ REASON_IGNORED: Final = "The device is ignored on the standby: stop ignoring it 
 
 REASON_OTHER_KEY: Final = "The device and the primary do not agree on the encryption key"
 # Lifeboat never clears a key itself. The primary may have set another one meanwhile, and the one stored here can be that, typed in by the user.
-REASON_OWN_KEY: Final = "The standby has set its own encryption key on the device, which the main server does not know. While the device is on, delete it on the standby under Settings > Devices & services, which clears that key. Then reload it on the main server, and confirm there that encryption was removed"
+REASON_OWN_KEY: Final = "The standby has set its own encryption key on the device, which the main server does not know. While the device is on, delete it on the standby under Settings > Devices & services, which clears that key. Then reload it on the main server, and confirm there that encryption was removed. If the device no longer exists, deleting it on the standby is enough"
 
 _FAILED: Final = "The standby could not set up the device"
 

@@ -106,6 +106,8 @@ KEPT_NO_LABEL: Final = "Still shared with the standby: the label is missing, see
 _MATTER_PREFIX: Final = "deviceid_"
 _MATTER_NODE_PART: Final = "MatterNodeDevice"
 
+_KIND_NAMES: Final = {Kind.MATTER: "Matter", Kind.MQTT: "MQTT", Kind.WLED: "WLED", Kind.ESPHOME: "ESPHome"}
+
 # The standby connects to these per config entry, sub-devices and all.
 ENTRY_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED})
 
@@ -353,7 +355,8 @@ def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEnt
         counterparts = [other for other in paired if other.platform == kind and _is_control(other) and (other.device_id, other.domain) == (entry.device_id, entry.domain)]
         provided.update((other.entity_id, other) for other in counterparts)
         if not counterparts:
-            targets.append(_unsupported(hass, entry.entity_id, [entry]))
+            reason = f"No counterpart on the standby: it gets this device through {_KIND_NAMES[kind]}, which has no such entity"
+            targets.append(Target(entry.entity_id, Kind.UNSUPPORTED, (entry.entity_id,), reason))
 
     if not provided:
         # What only the device label picked has no target of its own, so the device reports it.

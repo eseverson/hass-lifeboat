@@ -135,7 +135,15 @@ def test_labeled_entity_without_a_counterpart_is_unsupported(home: Home) -> None
     home.entity("light.matter", "matter", device)
     home.entity("switch.tplink", "tplink", device, labeled=True)
 
-    assert home.targets() == [Target("switch.tplink", Kind.UNSUPPORTED, ("switch.tplink",), "tplink devices are not supported")]
+    assert home.targets() == [Target("switch.tplink", Kind.UNSUPPORTED, ("switch.tplink",), "No counterpart on the standby: it gets this device through Matter, which has no such entity")]
+
+
+def test_a_labeled_entity_of_a_supported_platform_without_a_counterpart(home: Home) -> None:
+    device = home.device("matter", "plug", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("switch.matter", "matter", device, labeled=True)
+    home.entity("light.mqtt", "mqtt", device, labeled=True)
+
+    assert {target.device_id: target.reason for target in home.targets()} == {device: None, "light.mqtt": "No counterpart on the standby: it gets this device through Matter, which has no such entity"}
 
 
 def test_labeled_entity_of_a_lower_kind_keeps_that_kind(home: Home) -> None:
@@ -384,7 +392,7 @@ def test_labeled_entity_without_a_counterpart_beside_a_covered_one(home: Home) -
 
     assert sorted(home.targets(), key=lambda target: target.kind) == [
         Target(device, Kind.MATTER, ("switch.matter",), None),
-        Target("light.tplink", Kind.UNSUPPORTED, ("light.tplink",), "tplink devices are not supported"),
+        Target("light.tplink", Kind.UNSUPPORTED, ("light.tplink",), "No counterpart on the standby: it gets this device through Matter, which has no such entity"),
     ]
 
 

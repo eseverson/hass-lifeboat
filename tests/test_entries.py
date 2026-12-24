@@ -224,7 +224,7 @@ async def lock_out(hass: HomeAssistant, primary, esphome: ESPHomeNetwork) -> tup
     return desk, entry_id
 
 
-OWN_KEY = "The standby has set its own encryption key on the device, which the main server does not know. While the device is on, delete it on the standby under Settings > Devices & services, which clears that key. Then reload it on the main server, and confirm there that encryption was removed"
+OWN_KEY = "The standby has set its own encryption key on the device, which the main server does not know. While the device is on, delete it on the standby under Settings > Devices & services, which clears that key. Then reload it on the main server, and confirm there that encryption was removed. If the device no longer exists, deleting it on the standby is enough"
 
 
 @pytest.mark.parametrize("on", [False, True])
