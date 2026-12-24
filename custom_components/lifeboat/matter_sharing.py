@@ -197,11 +197,12 @@ class MatterSharing(ABC):
             raise MatterNotReady(REASON_NO_NAME)
         if not label:
             raise Refused(REASON_NAME)
-        pairings = await async_pairings(self.hass, device_id)
         if (identity := async_identity(self.hass, device_id)) is None:
             raise MatterFailed("The device did not say what it is")
         # The label alone does not tell: it reaches the device some time after the pairing, and another controller can have the same.
         found = await self._call_matter("lifeboat/find_matter", **identity)
+        # Only now, so that a pairing which has just ended is seen on both sides.
+        pairings = await async_pairings(self.hass, device_id)
         if self._is_other_node(device_id, found, pairings):
             found = dict.fromkeys(found)
         # What a device that was reset had before does not count.

@@ -471,6 +471,23 @@ async def test_a_lost_reply_is_not_paired_twice_while_the_device_lacks_the_name(
     assert len(house.client.made("open_commissioning_window")) == 1
 
 
+async def test_a_pairing_that_ends_just_before_the_standby_is_asked_is_not_made_twice(house: Household) -> None:
+    lock = house.add()
+    device, find = house.node(lock).device, house.server.replies["lifeboat/find_matter"]
+
+    def end_pairing_and_find(message: dict[str, Any]) -> Any:
+        # Begun before this server restarted.
+        if not house.nodes:
+            house.nodes[7] = (device, device.join("Lifeboat"))
+        return find(message)
+
+    house.server.replies["lifeboat/find_matter"] = end_pairing_and_find
+    await house.start()
+    assert house.client.made("open_commissioning_window") == house.sent("adopt_matter") == []
+    assert house.keeper.adopted == {lock: house.record(lock, "7", 2)}
+    assert house.labels(lock) == {1: "Google", 2: "Lifeboat", 3: "noir"}
+
+
 async def test_a_device_that_was_reset_is_paired_again(house: Household) -> None:
     lock = house.add(labels={3: "noir"})
     # The standby still has it from before.
