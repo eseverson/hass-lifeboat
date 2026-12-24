@@ -1,0 +1,29 @@
+name: CI
+
+# Every branch: work here is merged without pull requests.
+on: push
+
+# Runner quirks (pinned container, `run:` under sh, no setup-python): see the me/ci README.
+jobs:
+  test:
+    runs-on: docker
+    container:
+      # python:3.14 (not -slim) ships git, which actions/checkout needs in the job container.
+      image: python:3.14
+      # /tmp in RAM keeps the tests' temporary files off the runner's disk.
+      options: --tmpfs /tmp:exec,size=1g
+    env:
+      UV_LINK_MODE: copy
+    steps:
+      - uses: actions/checkout@v7
+      - uses: me/ci/workspace@v1
+      - uses: me/ci/retry@v1
+
+      - name: Install
+        timeout-minutes: 10
+        run: ci-retry 300 sh -c 'pip install --no-cache-dir uv && uv sync --locked'
+
+      # Not retried: that would rerun genuine failures until one passed.
+      - name: Test
+        timeout-minutes: 10
+        run: timeout 540 uv run --no-sync pytest -q
