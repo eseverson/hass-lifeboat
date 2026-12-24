@@ -103,6 +103,7 @@ FAST = {
     "RUN_INTERVAL": 60,
     "TEST_FAILED_RETRY": 90,
     "LOSS_REPORTED_AFTER": 150,
+    "ALERT_REPORTED_AFTER": 90,
 }
 
 CONFIGURATION = """\
@@ -680,6 +681,106 @@ async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssis
         check(key not in await host.logs(service), f"the key is not in the log of {service}")
 
 
+def complaints(logs: str) -> list[str]:
+    """The log records in which Lifeboat warns, or in whose traceback it appears."""
+    records = re.split(r"(?m)^(?=\d{4}-\d\d-\d\d )", ANSI.sub("", logs))
+    # Home Assistant adds, at debug level, the traceback of every action that fails as it should, such as the test alert with a missing notify action.
+    return [
+        record[:600]
+        for record in records
+        if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|custom_components/lifeboat", record) and not re.match(r".* DEBUG .*\[homeassistant\.components\.websocket_api\.", record)
+    ]
+
+
+# The alerts, as the user of the primary sees them.
+
+MISSING_ACTION = "notify.no_such_phone"
+AWAY_HINT = "Away from home? Turn on the VPN first."
+
+
+async def set_notify_actions(standby: HomeAssistant, actions: list[str]) -> None:
+    """Choose the standby's notify actions the way its options dialog does."""
+    (entry,) = await standby.ws("config_entries/get", domain="lifeboat")
+    url = f"{standby.url}/api/config/config_entries/options/flow"
+    async with standby.session.post(url, headers=standby._headers, json={"handler": entry["entry_id"]}) as response:
+        flow = await response.json()
+    async with standby.session.post(f"{url}/{flow['flow_id']}", headers=standby._headers, json={"notify_actions": actions, "away_hint": AWAY_HINT}) as response:
+        result = await response.json()
+    require(result.get("type") == "create_entry", f"standby: notify actions are {actions}", result)
+
+
+async def send_test_alert(primary: HomeAssistant, notifications: Notifications, fails_with: str = "") -> None:
+    """Send one from the primary, and require that the phone gets exactly one message that says it is a test."""
+    count = len(notifications.received)
+    error = ""
+    try:
+        await primary.ws("call_service", timeout=120, domain="lifeboat", service="send_test_alert")
+    except RuntimeError as err:
+        error = str(err)
+    if fails_with:
+        check(fails_with in error, f"the test alert action fails and names {fails_with}", error or "it succeeded")
+    else:
+        check(error == "", "the test alert action succeeds", error)
+    await asyncio.sleep(10)
+    received = notifications.received[count:]
+    check([entry["title"] for entry in received] == ["Lifeboat test alert"], "the phone gets the test alert exactly once", notifications.titles(count))
+    if received:
+        check(received[0]["message"].startswith("This is only a test.") and received[0]["message"].endswith(AWAY_HINT), "and it says that it is only a test", received[0]["message"])
+        check(received[0]["data"] == {"url": "/lifeboat", "clickAction": "/lifeboat"}, "and opens /lifeboat", received[0]["data"])
+
+
+async def alerts(args: argparse.Namespace, primary: HomeAssistant, standby: HomeAssistant, notifications: Notifications) -> None:
+    """A test alert, a notify action that does not exist, and the repair issue that follows from one."""
+    log("--- Sending a test alert")
+    await send_test_alert(primary, notifications)
+
+    async def issue() -> dict | None:
+        issues = (await primary.ws("repairs/list_issues"))["issues"]
+        return next((found for found in issues if (found["domain"], found["issue_id"]) == ("lifeboat", "alert_not_ready")), None)
+
+    await set_notify_actions(standby, ["notify.e2e", MISSING_ACTION])
+    chosen = time.monotonic()
+    await send_test_alert(primary, notifications, fails_with=MISSING_ACTION)
+    if args.fast:
+        limit = FAST["ALERT_REPORTED_AFTER"]
+        check(await issue() is None, "the problem is not reported before it has lasted")
+        found = await until(issue, limit + 60)
+        lasted = time.monotonic() - chosen
+        check(found and MISSING_ACTION in found["translation_placeholders"]["problems"], "the primary raises alert_not_ready, naming the action", found)
+        check(lasted >= limit - 5, f"only after the problem has lasted {limit} s", f"after {lasted:.0f} s")
+        log(f"      after {lasted:.0f} s")
+    else:
+        log("Not run without --fast, as it takes 15 minutes with the primary up throughout: the alert_not_ready repair issue")
+    await set_notify_actions(standby, ["notify.e2e"])
+    if args.fast:
+
+        async def gone():
+            return await issue() is None
+
+        check(await until(gone, 20, 1), "the issue goes away with the first report without the problem")
+
+
+async def pair_again_as_new(host: Host, primary: HomeAssistant, standby: HomeAssistant, notifications: Notifications, light_id: str) -> None:
+    """A primary that has lost its records must find the standby's pairing on the real Matter servers, not make a second one."""
+    log("--- Adding Lifeboat to the primary anew")
+    count = len(notifications.received)
+    since = await host.now()
+    (entry,) = await primary.ws("config_entries/get", domain="lifeboat")
+    async with primary.session.delete(f"{primary.url}/api/config/config_entries/entry/{entry['entry_id']}", headers=primary._headers) as response:
+        require(response.status == 200, "primary: Lifeboat is removed", response.status)
+    await primary.flow(
+        "lifeboat",
+        {"next_step_id": "primary"},
+        {"url": f"http://127.0.0.1:{STANDBY_PORT}", "token": standby.token, "label": "critical", "address": f"http://127.0.0.1:{PRIMARY_PORT}", "router_host": ""},
+    )
+    await coverage(primary, [LIGHT, LOCK, BUTTON], 180, "with the records made anew")
+    sent = ANSI.sub("", await host.logs("ha-standby", since))
+    check("'type': 'lifeboat/find_matter'" in sent and "'type': 'lifeboat/adopt_matter'" not in sent, "the standby was asked for the light, not paired with it again")
+    check(await fabrics(primary, light_id) == ["Home", "Lifeboat"], "the light has the one pairing of the standby", await fabrics(primary, light_id))
+    check(await standby.state_is("binary_sensor.lifeboat_primary", "on", 60), "standby hears the primary again")
+    check(notifications.titles(count) == [], "and nothing was notified", notifications.titles(count))
+
+
 # The rig.
 
 
@@ -740,7 +841,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         await instance.flow("matter", {"url": f"ws://127.0.0.1:{matter_port}/ws"})
         await instance.flow("mqtt", {"broker": "127.0.0.1", "port": MQTT_PORT, "other_settings": {"set_client_cert": False, "set_ca_cert": "off"}})
 
-    await standby.flow("lifeboat", {"next_step_id": "standby"}, {"notify_actions": ["notify.e2e"], "away_hint": "Away from home? Turn on the VPN first."})
+    await standby.flow("lifeboat", {"next_step_id": "standby"}, {"notify_actions": ["notify.e2e"], "away_hint": AWAY_HINT})
     await primary.flow(
         "lifeboat",
         {"next_step_id": "primary"},
@@ -767,6 +868,9 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     require(await mirrored(standby, "matter", "light", LIGHT, 180), "light reached the standby")
     log(f"      after {time.monotonic() - labeled:.0f} s")
     check(await fabrics(primary, light_id) == ["Home", "Lifeboat"], "light carries the standby's pairing", await fabrics(primary, light_id))
+    asked = ANSI.sub("", await host.logs("ha-standby"))
+    found, paired = asked.find("'type': 'lifeboat/find_matter'"), asked.find("'type': 'lifeboat/adopt_matter'")
+    check(0 <= found < paired, "the standby was asked for the light before it was paired", (found, paired))
     await coverage(primary, [LIGHT], 180 - (time.monotonic() - labeled), "within 3 minutes of labeling")
 
     async def switch_light(wanted: str, watch_primary: bool) -> None:
@@ -846,6 +950,9 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         log("Not run without --fast, as the next test of a covered device is a day away: a lost device")
 
     check(notifications.received == [], "nothing was notified during setup", notifications.titles())
+    await alerts(args, primary, standby, notifications)
+    # Right before the kill: it must neither replace nor delay the real alert.
+    await send_test_alert(primary, notifications)
 
     log("--- Killing the primary")
     count = len(notifications.received)
@@ -857,6 +964,8 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
 
     check(await until(lambda: alerted("Home is down", count), 300), "one 'down' alert arrives within 5 minutes", notifications.titles(count))
     log(f"      after {time.monotonic() - killed:.0f} s")
+    due = down_after + timing.get("EVALUATE_INTERVAL", 15) + 10
+    check(time.monotonic() - killed <= due, f"and no later than {due} s after the kill, as without the test alert", f"{time.monotonic() - killed:.0f} s")
     check(await standby.state_is("binary_sensor.lifeboat_primary", "off", 10), "standby shows the primary as down")
     await switch_light("on", watch_primary=False)
     await switch_light("off", watch_primary=False)
@@ -908,6 +1017,8 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     await asyncio.sleep(down_after + 30)
     check(notifications.titles(count) == [], "a normal restart sends nothing", notifications.titles(count))
 
+    await pair_again_as_new(host, primary, standby, notifications, light_id)
+
     log("--- Taking the label off the light")
     await primary.add_label(light_id, [])
 
@@ -935,8 +1046,8 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         issues = [issue["issue_id"] for issue in (await instance.ws("repairs/list_issues"))["issues"] if issue["domain"] == "lifeboat"]
         check(issues == [], f"{instance.label}: no Lifeboat repair issues", issues)
         # The primary was killed and restarted, but none of that is an error of Lifeboat's.
-        errors = [line for line in ANSI.sub("", await host.logs(service)).splitlines() if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|custom_components/lifeboat", line)]
-        check(errors == [], f"{instance.label}: Lifeboat logged no warnings or errors", errors[:10])
+        errors = complaints(await host.logs(service))
+        check(errors == [], f"{instance.label}: Lifeboat logged no warnings or errors", errors[:3])
 
 
 # The page, in a browser.
