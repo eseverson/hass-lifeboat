@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN, PROTOCOL
-from .matter import MatterFailed, async_commission, async_fabric, async_find_node, async_remove_node
+from .matter import MatterFailed, OtherDevice, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .watch import Primary, Watcher
 
 
@@ -104,10 +104,21 @@ async def ws_adopt_matter(hass: HomeAssistant, connection: websocket_api.ActiveC
     except MatterFailed as err:
         connection.send_error(msg["id"], "matter_failed", str(err))
         return
-    connection.send_result(msg["id"], {"node_id": node_id})
+    connection.send_result(msg["id"], {"node_id": node_id, "fabric_index": await async_own_index(hass, node_id)})
 
 
-@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/release_matter", vol.Required("node_id"): int}))
+@websocket_api.websocket_command(
+    _schema(
+        {
+            vol.Required("type"): "lifeboat/release_matter",
+            vol.Required("node_id"): int,
+            vol.Optional("vendor_id", default=None): vol.Any(int, None),
+            vol.Optional("product_id", default=None): vol.Any(int, None),
+            vol.Optional("serial_number", default=None): vol.Any(str, None),
+            vol.Optional("unique_id", default=None): vol.Any(str, None),
+        }
+    )
+)
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_release_matter(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
@@ -115,7 +126,10 @@ async def ws_release_matter(hass: HomeAssistant, connection: websocket_api.Activ
     if _watcher(hass, connection, msg) is None:
         return
     try:
-        await async_remove_node(hass, msg["node_id"])
+        await async_remove_node(hass, msg["node_id"], msg["vendor_id"], msg["product_id"], msg["serial_number"], msg["unique_id"])
+    except OtherDevice as err:
+        connection.send_error(msg["id"], "other_device", str(err))
+        return
     except MatterFailed as err:
         connection.send_error(msg["id"], "matter_failed", str(err))
         return
@@ -134,8 +148,8 @@ async def ws_release_matter(hass: HomeAssistant, connection: websocket_api.Activ
     )
 )
 @websocket_api.require_admin
-@callback
-def ws_find_matter(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+@websocket_api.async_response
+async def ws_find_matter(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Say which node a device is here, for a primary that has lost its record."""
     if _watcher(hass, connection, msg) is None:
         return
@@ -144,4 +158,4 @@ def ws_find_matter(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
     except MatterFailed as err:
         connection.send_error(msg["id"], "matter_failed", str(err))
         return
-    connection.send_result(msg["id"], {"node_id": node_id})
+    connection.send_result(msg["id"], {"node_id": node_id, "fabric_index": None if node_id is None else await async_own_index(hass, node_id)})

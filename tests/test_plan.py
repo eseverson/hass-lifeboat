@@ -1,6 +1,7 @@
 """Tests for deciding what to do with each labeled device."""
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -9,7 +10,7 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import async_get_integration
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.plan import Adopted, Changes, Kind, Pairings, SlotDecision, Target, diff, find_label, find_pairing, may_remove, slots
+from custom_components.lifeboat.plan import Adopted, Changes, Kind, Pairings, SlotDecision, Target, can_tell, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots
 
 from .home import Home
 
@@ -238,7 +239,9 @@ def test_slots(used: int, supported: int, decision: SlotDecision) -> None:
 def test_diff() -> None:
     kept = Target("a", Kind.MQTT, ("switch.a",), None)
     new = Target("b", Kind.MATTER, ("switch.b",), None)
+    # A record keeps its kind, and what the standby holds is known by it, until the release is done.
     changed = Target("c", Kind.MATTER, ("switch.c",), None)
+    begun = Target("f", Kind.MATTER, ("switch.f",), None)
     broken = Target("d", Kind.UNSUPPORTED, ("switch.d",), PROXY)
     unknown = Target("e", Kind.UNSUPPORTED, ("switch.e",), HELPER)
     adopted = {
@@ -246,9 +249,78 @@ def test_diff() -> None:
         "a": Adopted(Kind.MQTT, ["a"]),
         "c": Adopted(Kind.MQTT, ["c"]),
         "d": Adopted(Kind.ESPHOME, ["d"]),
+        "f": Adopted(Kind.MATTER, ["6"], releasing=True),
     }
 
-    assert diff([kept, new, changed, broken, unknown], adopted) == Changes(adopt=[new, changed], release=["c", "d", "z"])
+    assert diff([kept, new, changed, broken, unknown, begun], adopted) == Changes(adopt=[new, begun], release=["d", "f", "z"])
+
+
+def test_a_label_counts_wherever_it_is_and_even_if_disabled(home: Home) -> None:
+    lock = home.device("matter", "lock", identifier=f"{NODE}-MatterNodeDevice")
+    part = home.device("matter", "part", identifier=f"{NODE}-2")
+    child = home.child("matter", lock, "child")
+    other = home.device("matter", "other", identifier="deviceid_00000000000000AA-0000000000000010-MatterNodeDevice", labeled=True)
+    home.entity("lock.part", "matter", part)
+    label = {home.label}
+    assert not is_labeled(home.hass, home.label, lock)
+    assert is_labeled(home.hass, home.label, other)
+    for update, target in ((home.devices.async_update_device, part), (home.devices.async_update_child_device, child), (home.entities.async_update_entity, "lock.part")):
+        update(target, labels=label)
+        assert is_labeled(home.hass, home.label, lock)
+        update(target, labels=set())
+        assert not is_labeled(home.hass, home.label, lock)
+    home.entities.async_update_entity("lock.part", labels=label, disabled_by=er.RegistryEntryDisabler.USER)
+    assert is_labeled(home.hass, home.label, lock)
+    assert not is_labeled(home.hass, home.label, "gone")
+
+
+def test_an_entity_without_a_device_can_be_labeled(home: Home) -> None:
+    home.entity("switch.plug", "mqtt", labeled=True)
+    home.entities.async_update_entity("switch.plug", disabled_by=er.RegistryEntryDisabler.USER)
+    assert is_labeled(home.hass, home.label, "switch.plug")
+    home.entities.async_update_entity("switch.plug", labels=set())
+    assert not is_labeled(home.hass, home.label, "switch.plug")
+
+
+def test_a_missing_label_means_something_only_while_the_device_can_be_seen(home: Home) -> None:
+    plug = home.device("mqtt", "plug")
+    home.entity("switch.plug", "mqtt")
+    entry = home.entry("mqtt")
+    assert not can_tell(home.hass, Kind.MQTT, plug)
+    assert not can_tell(home.hass, Kind.MQTT, "gone")
+    entry.mock_state(home.hass, ConfigEntryState.LOADED)
+    assert can_tell(home.hass, Kind.MQTT, plug)
+    assert can_tell(home.hass, Kind.MQTT, "switch.plug")
+    assert can_tell(home.hass, Kind.MQTT, "gone")
+    assert not can_tell(home.hass, Kind.MATTER, plug)
+    home.devices.async_update_device(plug, disabled_by=dr.DeviceEntryDisabler.USER)
+    home.entities.async_update_entity("switch.plug", disabled_by=er.RegistryEntryDisabler.USER)
+    assert not can_tell(home.hass, Kind.MQTT, plug)
+    assert not can_tell(home.hass, Kind.MQTT, "switch.plug")
+    entry.mock_state(home.hass, ConfigEntryState.NOT_LOADED)
+
+
+def test_a_known_label_stays_the_one(home: Home) -> None:
+    labels = lr.async_get(home.hass)
+    known = choose_label(home.hass, "Critical", None)
+    assert (known.configured, known.label_id) == ("Critical", home.label)
+    # Neither a new name nor another label with the old one changes that.
+    labels.async_update(home.label, name="Vital")
+    other = labels.async_create("critical").label_id
+    assert choose_label(home.hass, "Critical", known) == known
+    # Another choice does.
+    chosen = choose_label(home.hass, "critical", known)
+    assert (chosen.label_id, chosen.is_same(known)) == (other, False)
+    assert choose_label(home.hass, "vital", known).is_same(known)
+
+    labels.async_delete(home.label)
+    labels.async_delete(other)
+    assert choose_label(home.hass, "Critical", known) is None
+    labels.async_create("critical")
+    recreated = choose_label(home.hass, "Critical", known)
+    assert recreated.label_id == known.label_id
+    assert not recreated.is_same(known)
+    assert not recreated.is_same(None)
 
 
 @pytest.mark.parametrize("domain", ["esphome", "wled"])

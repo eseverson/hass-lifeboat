@@ -52,7 +52,8 @@ async def test_hello(hass: HomeAssistant, primary) -> None:
 
 @pytest.mark.parametrize(
     ("label", "expected"),
-    [(AsyncMock(return_value="Lifeboat"), "Lifeboat"), (AsyncMock(side_effect=NotConnected), None), (AsyncMock(side_effect=asyncio.CancelledError), None)],
+    # Having no name is not the same as not being able to say it.
+    [(AsyncMock(return_value="Lifeboat"), "Lifeboat"), (AsyncMock(return_value=None), ""), (AsyncMock(side_effect=NotConnected), None), (AsyncMock(side_effect=asyncio.CancelledError), None)],
 )
 async def test_hello_names_the_matter_controller(hass: HomeAssistant, primary, label: AsyncMock, expected: str | None) -> None:
     matter = MockConfigEntry(domain="matter")
@@ -111,9 +112,19 @@ async def test_matter_commands_without_matter(primary, command: dict[str, Any]) 
 
 
 async def test_adopt_matter(primary, matter: FakeMatterHelpers) -> None:
+    matter.client.nodes[7] = FakeNode(7, FakeDevice({}), own=4)
     reply = await primary("lifeboat/adopt_matter", token=CODE)
-    assert reply["result"] == {"node_id": 7}
+    assert reply["result"] == {"node_id": 7, "fabric_index": 4}
     assert matter.client.made("commission_with_code") == [(CODE, True)]
+
+
+async def test_a_device_that_does_not_name_our_pairing_is_adopted_all_the_same(primary, matter: FakeMatterHelpers) -> None:
+    node = matter.client.nodes[7] = FakeNode(7, FakeDevice({}), own=4)
+    matter.client.errors["read_attribute"] = NodeNotResolving("no route")
+    # The primary has to learn the node ID, and that the index is unknown rather than not supported.
+    assert (await primary("lifeboat/adopt_matter", token=CODE))["result"] == {"node_id": 7, "fabric_index": None}
+    info = node.device_info
+    assert (await primary("lifeboat/find_matter", vendor_id=info.vendorID, product_id=info.productID, unique_id=info.uniqueID))["result"] == {"node_id": 7, "fabric_index": None}
 
 
 @pytest.mark.parametrize(
@@ -179,6 +190,50 @@ async def test_release_matter(primary, matter: FakeMatterHelpers) -> None:
 
 
 @pytest.mark.parametrize(
+    ("ours", "asked", "released"),
+    [
+        ({}, {}, True),
+        ({}, {"unique_id": "other"}, False),
+        ({}, {"serial_number": "other"}, True),
+        ({}, {"unique_id": None, "serial_number": "other"}, False),
+        ({}, {"vendor_id": 2}, False),
+        ({}, {"product_id": 2}, False),
+        ({"uniqueID": None, "serialNumber": None}, {}, True),
+        ({}, {"unique_id": None, "serial_number": None}, True),
+        ({}, {"unique_id": None, "serial_number": None, "vendor_id": None, "product_id": None}, True),
+        (None, {}, True),
+    ],
+    ids=[
+        "same",
+        "other unique ID",
+        "unique ID outranks serial number",
+        "other serial number",
+        "other vendor",
+        "other product",
+        "only vendor and product here",
+        "only vendor and product sent",
+        "nothing sent",
+        "nothing known here",
+    ],
+)
+async def test_release_matter_spares_another_device(primary, matter: FakeMatterHelpers, ours: dict[str, Any] | None, asked: dict[str, Any], released: bool) -> None:
+    device = FakeDevice({})
+    message = {"vendor_id": device.info.vendorID, "product_id": device.info.productID, "serial_number": device.info.serialNumber, "unique_id": device.info.uniqueID, **asked}
+    if ours is None:
+        device.info = None
+    else:
+        vars(device.info).update(ours)
+    matter.client.nodes[7] = FakeNode(7, device, own=2)
+    reply = await primary("lifeboat/release_matter", node_id=7, **{key: value for key, value in message.items() if value is not None})
+    if released:
+        assert reply["result"] == {}
+        assert matter.client.nodes == {}
+    else:
+        assert reply["error"]["code"] == "other_device"
+        assert matter.client.made("remove_node") == []
+
+
+@pytest.mark.parametrize(
     ("ours", "asked", "found"),
     [
         ({}, {}, True),
@@ -210,14 +265,14 @@ async def test_find_matter(primary, matter: FakeMatterHelpers, ours: dict[str, A
     message = {"vendor_id": device.info.vendorID, "product_id": device.info.productID, "serial_number": device.info.serialNumber, "unique_id": device.info.uniqueID, **asked}
     vars(device.info).update(ours)
     matter.client.nodes = {5: FakeNode(5, FakeDevice({}), own=2), 7: FakeNode(7, device, own=2)}
-    assert (await primary("lifeboat/find_matter", **message))["result"] == {"node_id": 7 if found else None}
+    assert (await primary("lifeboat/find_matter", **message))["result"] == {"node_id": 7 if found else None, "fabric_index": 2 if found else None}
 
 
 async def test_find_matter_does_not_choose_between_two(primary, matter: FakeMatterHelpers) -> None:
     device = FakeDevice({})
     matter.client.nodes = {5: FakeNode(5, device, own=2), 7: FakeNode(7, device, own=2)}
     message = {"vendor_id": device.info.vendorID, "product_id": device.info.productID, "unique_id": device.info.uniqueID}
-    assert (await primary("lifeboat/find_matter", **message))["result"] == {"node_id": None}
+    assert (await primary("lifeboat/find_matter", **message))["result"] == {"node_id": None, "fabric_index": None}
 
 
 async def test_find_matter_skips_a_node_without_information(primary, matter: FakeMatterHelpers) -> None:
@@ -225,7 +280,7 @@ async def test_find_matter_skips_a_node_without_information(primary, matter: Fak
     message = {"vendor_id": device.info.vendorID, "product_id": device.info.productID, "unique_id": device.info.uniqueID}
     device.info = None
     matter.client.nodes = {5: FakeNode(5, device, own=2)}
-    assert (await primary("lifeboat/find_matter", **message))["result"] == {"node_id": None}
+    assert (await primary("lifeboat/find_matter", **message))["result"] == {"node_id": None, "fabric_index": None}
 
 
 def test_the_fake_client_has_the_real_signatures() -> None:

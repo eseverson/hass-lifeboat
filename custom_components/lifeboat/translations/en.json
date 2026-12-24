@@ -3,7 +3,7 @@
     "error": {
       "invalid_notify_action": "Each notify action must have the form notify.name.",
       "invalid_url": "Enter a URL that starts with http:// or https://.",
-      "label_not_found": "There is no label with this name. Create it first, or enter the name of an existing one.",
+      "label_not_found": "There is no label with this name. Create it and give it to the devices first, or enter the name of another one.",
       "cannot_connect": "Could not connect to the standby.",
       "invalid_auth": "The standby rejected the token.",
       "not_admin": "The token does not belong to an administrator.",
@@ -57,7 +57,7 @@
         },
         "data_description": {
           "url": "The standby's Home Assistant, for example http://standby.local:8123.",
-          "label": "Devices with this label are kept controllable from the standby. After a change, devices that only have the old label are unpaired from it.",
+          "label": "Devices with this label are kept controllable from the standby. After a change, Lifeboat asks before it unpairs devices that only have the old label.",
           "address": "The URL at which the standby reaches this server.",
           "router_host": "Optional. The standby raises no outage alert while the router is unreachable too."
         }
@@ -117,7 +117,22 @@
     },
     "label_missing": {
       "title": "The label \"{label}\" does not exist",
-      "description": "Lifeboat keeps the devices with the label \"{label}\" controllable from the standby, but there is no such label. Until there is, no further device is shared, and none is taken back. Create the label and give it to those devices, or choose another one by reconfiguring Lifeboat."
+      "description": "Lifeboat keeps the devices with the label \"{label}\" controllable from the standby, but there is no such label. Until there is, no further device is shared, and none is taken back. Create the label again and give it to those devices, or choose another one by reconfiguring Lifeboat. Lifeboat then asks before it unpairs devices that do not have the new label."
+    },
+    "label_changed": {
+      "title": "Some shared devices do not have the new label",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Unpair the devices without the new label?",
+            "description": "Lifeboat now goes by another label \"{label}\", because the old one was created again or another one was chosen. The standby still controls these devices, which do not have the new label: {devices}.\n\nIf you confirm, they are unpaired from the standby, which can then no longer control them.\n\nTo keep a device, give it the new label instead. This message goes away once all of them have it. Until then, no device is unpaired."
+          }
+        },
+        "abort": {
+          "not_loaded": "Lifeboat is not running. Try again once it is.",
+          "nothing_to_confirm": "The devices or the label have changed in the meantime. Nothing was unpaired. If there is still something to decide, a new message appears."
+        }
+      }
     },
     "last_slot": {
       "title": "{device} has only one free pairing slot",

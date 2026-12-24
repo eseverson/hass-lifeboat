@@ -6,7 +6,7 @@ from homeassistant.components.repairs import ConfirmRepairFlow, RepairsFlow, Rep
 from homeassistant.const import ATTR_DEVICE_ID
 from homeassistant.core import HomeAssistant
 
-from .keeper import async_get_keeper
+from .keeper import LABEL_CHANGED_ISSUE, async_get_keeper
 
 
 async def async_create_fix_flow(hass: HomeAssistant, issue_id: str, data: dict[str, Any] | None) -> RepairsFlow:
@@ -23,6 +23,9 @@ class KeeperRepairFlow(ConfirmRepairFlow):
                 return self.async_abort(reason="not_loaded")
             if device_id := self.data[ATTR_DEVICE_ID]:
                 await keeper.async_confirm_last_slot(device_id)
+            elif self.issue_id == LABEL_CHANGED_ISSUE:
+                if not await keeper.async_confirm_label():
+                    return self.async_abort(reason="nothing_to_confirm")
             elif not await keeper.async_confirm_replaced():
                 return self.async_abort(reason="not_replaced")
         return await super().async_step_confirm(user_input)

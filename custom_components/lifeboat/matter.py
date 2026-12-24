@@ -9,12 +9,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.hass_dict import HassKey
 
-from .const import COMMISSION_TIMEOUT, MATTER_TIMEOUT, PAIRING_TIMEOUT
+from .const import COMMISSION_TIMEOUT, INDEX_TIMEOUT, MATTER_TIMEOUT, PAIRING_TIMEOUT
 from .plan import Pairings
 
 # The Matter client library is only installed where Matter is used, so everything from it and from the integration is imported where it is needed.
 if TYPE_CHECKING:
     from matter_server.client import MatterClient
+    from chip.clusters.Objects import BasicInformation
     from matter_server.client.models.node import MatterNode
 
 # OperationalCredentials, on the node itself.
@@ -32,6 +33,10 @@ class MatterFailed(Exception):
 
 class MatterNotReady(MatterFailed):
     """Matter or the device cannot be reached right now, so nothing was tried."""
+
+
+class OtherDevice(MatterFailed):
+    """The node ID belongs to another device here than the one it was sent for."""
 
 
 @asynccontextmanager
@@ -62,7 +67,7 @@ def _client(hass: HomeAssistant) -> MatterClient:
 
 
 async def async_fabric(hass: HomeAssistant) -> tuple[str | None, str | None]:
-    """The identity and label of this instance's Matter controller, as far as they can be read."""
+    """The identity and label of this instance's Matter controller, as far as they can be read. An empty label means that it has none."""
     try:
         client = _client(hass)
     except MatterNotReady:
@@ -72,9 +77,9 @@ async def async_fabric(hass: HomeAssistant) -> tuple[str | None, str | None]:
     fabric = f"{info.compressed_fabric_id:016X}"
     try:
         async with _calls(10):
-            return fabric, await client.get_fabric_label()
+            return fabric, await client.get_fabric_label() or ""
     except MatterFailed:
-        # An old or busy Matter server; the primary refuses to pair while the label is unknown.
+        # An old or busy Matter server; the primary does not pair while the label is unknown.
         return fabric, None
 
 
@@ -130,11 +135,11 @@ async def async_remove_pairing(hass: HomeAssistant, device_id: str, fabric_index
 
 
 @callback
-def async_identity(hass: HomeAssistant, device_id: str) -> dict[str, Any]:
-    """What tells this device from others for every controller, as lifeboat/find_matter takes it."""
+def async_identity(hass: HomeAssistant, device_id: str) -> dict[str, Any] | None:
+    """What tells this device from others for every controller, as the standby's commands take it. None if it did not say."""
     _, node = _node(hass, device_id)
     if (info := node.device_info) is None:
-        raise MatterFailed("The device did not say what it is")
+        return None
     return {"vendor_id": info.vendorID, "product_id": info.productID, "serial_number": info.serialNumber, "unique_id": info.uniqueID}
 
 
@@ -160,14 +165,38 @@ async def async_commission(hass: HomeAssistant, code: str) -> int:
         hass.data[_PAIRING] = False
 
 
-async def async_remove_node(hass: HomeAssistant, node_id: int) -> None:
-    """Unpair from a device. One that is not known counts as unpaired."""
+async def async_own_index(hass: HomeAssistant, node_id: int) -> int | None:
+    """The index of this instance's pairing on a device, or None if the device does not say."""
+    try:
+        client = _client(hass)
+        async with _calls(INDEX_TIMEOUT):
+            return (await client.read_attribute(node_id, _CURRENT_FABRIC_INDEX))[_CURRENT_FABRIC_INDEX]
+    except MatterFailed:
+        return None
+
+
+async def async_remove_node(hass: HomeAssistant, node_id: int, vendor_id: int | None, product_id: int | None, serial_number: str | None, unique_id: str | None) -> None:
+    """Unpair from a device, unless the node is known to be another one. One that is not known counts as unpaired."""
     client = _client(hass)
     from matter_server.common.errors import NodeNotExists  # noqa: PLC0415
 
+    info = next((node.device_info for node in client.get_nodes() if node.node_id == node_id), None)
+    if info is not None and _is_device(info, vendor_id, product_id, serial_number, unique_id) is False:
+        raise OtherDevice(f"Node {node_id} is another device on the standby")
     async with _calls(MATTER_TIMEOUT):
         with suppress(NodeNotExists):
             await client.remove_node(node_id)
+
+
+def _is_device(info: BasicInformation, vendor_id: int | None, product_id: int | None, serial_number: str | None, unique_id: str | None) -> bool | None:
+    """Whether this describes the same device. None if nothing speaks against it, but it could be another one of the same model."""
+    if vendor_id not in (None, info.vendorID) or product_id not in (None, info.productID):
+        return False
+    if info.uniqueID and unique_id:
+        return info.uniqueID == unique_id
+    if info.serialNumber and serial_number:
+        return info.serialNumber == serial_number
+    return None
 
 
 @callback
@@ -176,13 +205,5 @@ def async_find_node(hass: HomeAssistant, vendor_id: int, product_id: int, serial
     client = _client(hass)
     # A device being paired is not known yet, and "not found" would be wrong a moment later.
     _check_not_pairing(hass)
-
-    def matches(node: MatterNode) -> bool:
-        if (info := node.device_info) is None or (info.vendorID, info.productID) != (vendor_id, product_id):
-            return False
-        if info.uniqueID and unique_id:
-            return info.uniqueID == unique_id
-        return bool(serial_number) and info.serialNumber == serial_number
-
-    found = [node.node_id for node in client.get_nodes() if matches(node)]
+    found = [node.node_id for node in client.get_nodes() if (info := node.device_info) is not None and _is_device(info, vendor_id, product_id, serial_number, unique_id)]
     return found[0] if len(found) == 1 else None

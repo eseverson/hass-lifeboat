@@ -117,7 +117,7 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             data, errors = _clean(user_input)
-            # Not created here: with a mistyped name, every device would lack the label and be released.
+            # Not created here: a mistyped name would become a label that no device has.
             if find_label(self.hass, data[CONF_LABEL]) is None:
                 errors[CONF_LABEL] = "label_not_found"
             if not errors:

@@ -53,6 +53,8 @@ QUICK_RETRIES: Final = 3
 PAIRING_TIMEOUT: Final = 300
 # The standby answers before the primary gives up.
 COMMISSION_TIMEOUT: Final = 285
+# Within what is left of that: which pairing of the device is the standby's.
+INDEX_TIMEOUT: Final = 10
 # One call to the Matter server; a battery-powered device can be slow to answer.
 MATTER_TIMEOUT: Final = 60
 RELEASE_TIMEOUT: Final = 75

@@ -26,17 +26,19 @@ from homeassistant.helpers.storage import Store
 from .const import CALL_TIMEOUT, CHANGE_DELAY, CONF_LABEL, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter import MatterFailed, MatterNotReady, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
-from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, diff, find_label, find_pairing, find_targets, may_remove, slots
+from .plan import Adopted, Changes, Kind, Label, Pairings, SlotDecision, can_tell, choose_label, diff, find_pairing, find_targets, is_labeled, may_remove, slots
 
 _LOGGER = logging.getLogger(__name__)
 
 LABEL_ISSUE: Final = "label_missing"
+LABEL_CHANGED_ISSUE: Final = "label_changed"
 REPLACED_ISSUE: Final = "standby_replaced"
 LAST_SLOT_ISSUE: Final = "last_slot"
 NO_SLOT_ISSUE: Final = "no_slot"
 REMOVE_ORPHANED_PAIRING: Final = "remove_orphaned_pairing"
 
 REASON_NAME: Final = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
+REASON_NO_NAME: Final = "The standby's Matter server has not said its name yet"
 REASON_LAST_SLOT: Final = "Only the last pairing slot is free: confirm in Repairs that the standby may take it"
 REASON_NO_SLOT: Final = "No pairing slot is free: remove a controller you no longer use from the device"
 REASON_NO_MATTER: Final = "Matter is not running on the standby"
@@ -75,6 +77,9 @@ class Keeper:
         self._fabric: str | None = None
         # The pairings of a replaced standby that are still on their devices.
         self._replaced: dict[str, Adopted] = {}
+        # The label whose absence releases a device, and one that is to take its place if the user agrees.
+        self._label: Label | None = None
+        self._offered: Label | None = None
         # The devices whose last free slot the user lets the standby take.
         self._last_slot: set[str] = set()
         self._store = keeper_store(hass)
@@ -100,6 +105,7 @@ class Keeper:
             self.adopted = _load(data["adopted"])
             self._replaced = _load(data["replaced"])
             self._last_slot = set(data["last_slot"])
+            self._label = Label(**data["label"]) if data.get("label") else None
         self.entry.async_on_unload(self.link.on_connected(self.async_request))
         for event_type in (dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
             self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
@@ -174,16 +180,43 @@ class Keeper:
 
     async def _run(self) -> None:
         configured = self.entry.data[CONF_LABEL]
-        if (label := find_label(self.hass, configured)) is None:
-            # Nothing is released: a label deleted by mistake would unpair everything.
+        if (label := choose_label(self.hass, configured, self._label)) is None:
+            # Nothing is released: a label deleted by mistake would unpair everything. Only what has been begun is finished.
             self._raise_issue(LABEL_ISSUE, LABEL_ISSUE, {"label": configured})
+            self._offered = None
+            self._clear_issue(LABEL_CHANGED_ISSUE)
             self._forget_others(set())
+            await self._share_matter(Changes([], [device_id for device_id, held in self.adopted.items() if held.releasing]))
             return
         self._clear_issue(LABEL_ISSUE)
-        targets = find_targets(self.hass, label)
+        targets = find_targets(self.hass, label.label_id)
         self._forget_others({target.device_id for target in targets if target.kind is not Kind.UNSUPPORTED})
+        changes = self._check_releases(label, diff(targets, self.adopted))
         await self._async_save()
-        await self._share_matter(diff(targets, self.adopted))
+        await self._share_matter(changes)
+
+    @callback
+    def _check_releases(self, label: Label, changes: Changes) -> Changes:
+        """Leave only the releases that somebody asked for by taking the label off."""
+        begun = [device_id for device_id in changes.release if self.adopted[device_id].releasing]
+        unlabeled = [device_id for device_id in changes.release if device_id not in begun and not is_labeled(self.hass, label.label_id, device_id)]
+        release = [device_id for device_id in unlabeled if can_tell(self.hass, self.adopted[device_id].kind, device_id)]
+        entries = self.hass.config_entries
+        if any(not entries.async_loaded_entries(kind) and entries.async_entries(kind, include_disabled=False) for kind in {self.adopted[device_id].kind for device_id in unlabeled}):
+            # The integration will be back, and nothing says when.
+            self._follow_up()
+        self._offered = None
+        if label.is_same(self._label) or not unlabeled:
+            self._label = label
+        elif release:
+            # Nobody took anything off: the label is another one, which these devices never had. Accepting it settles it for all of them, also for those that cannot be released yet.
+            self._offered = label
+            name = lr.async_get(self.hass).async_get_label(label.label_id).name
+            self._raise_issue(LABEL_CHANGED_ISSUE, LABEL_CHANGED_ISSUE, {"label": name, "devices": self._names(unlabeled)}, fixable=True)
+            release = []
+        if self._offered is None:
+            self._clear_issue(LABEL_CHANGED_ISSUE)
+        return Changes(changes.adopt, [*begun, *release])
 
     @callback
     def _forget_others(self, wanted: set[str]) -> None:
@@ -214,10 +247,12 @@ class Keeper:
             self.problems.update({device_id: problem for device_id in (*release, *adopt) if device_id not in self._waiting})
             return
         for device_id in held:
-            if self.adopted[device_id].fabric_label not in (None, self.link.info.matter_label):
-                # The new name reaches a device some time after hello, so the next run looks again.
+            if (label := self.link.info.matter_label) and self.adopted[device_id].fabric_label not in (None, label):
                 with suppress(MatterFailed):
                     await self._read_pairings(device_id)
+                if self.adopted[device_id].fabric_label != label:
+                    # The new name reaches a device some time after hello.
+                    self._follow_up()
         for device_id in list(self._replaced):
             if await self._failed(device_id, self._remove_replaced):
                 self._follow_up()
@@ -229,7 +264,7 @@ class Keeper:
             if not self.link.connected:
                 return
             # What is left of an old pairing has to go first.
-            if device_id in self._waiting or device_id in self._replaced:
+            if device_id in self._waiting or device_id in self._replaced or (device_id in self.adopted and self.adopted[device_id].releasing):
                 continue
             if await self._failed(device_id, self._adopt_matter):
                 self._retry_later(device_id)
@@ -247,8 +282,7 @@ class Keeper:
         if info.matter_fabric != self._fabric:
             if held:
                 # The recorded node IDs can belong to other devices there.
-                names = ", ".join(sorted(self._name(device_id) for device_id in held))
-                self._raise_issue(REPLACED_ISSUE, REPLACED_ISSUE, {"devices": names}, fixable=True)
+                self._raise_issue(REPLACED_ISSUE, REPLACED_ISSUE, {"devices": self._names(held)}, fixable=True)
                 return REASON_REPLACED
             self._fabric = info.matter_fabric
         self._clear_issue(REPLACED_ISSUE)
@@ -300,29 +334,42 @@ class Keeper:
         return await self.link.call(command, timeout=timeout, **fields)
 
     async def _adopt_matter(self, device_id: str) -> None:
-        if not (label := self.link.info.matter_label):
+        if (label := self.link.info.matter_label) is None:
+            raise MatterNotReady(REASON_NO_NAME)
+        if not label:
             raise Refused(REASON_NAME)
         pairings = await async_pairings(self.hass, device_id)
-        if (held := self.adopted.get(device_id)) is not None:
-            standby_ref, index = held.standby_ref, find_pairing(pairings, label)
-        elif label in pairings.labels.values():
-            standby_ref, index = await self._recover(device_id, label, pairings)
+        if device_id not in self.adopted and label not in pairings.labels.values():
+            index = await self._pair(device_id, label, pairings)
         else:
-            standby_ref, index = await self._pair(device_id, label, pairings)
+            index = await self._recover(device_id, label, pairings)
         if index is None:
             raise MatterFailed(REASON_UNCLEAR)
         self._show_slots(device_id, SlotDecision.OK)
-        await self._async_record(device_id, Adopted(Kind.MATTER, standby_ref, index, label))
+        await self._async_record(device_id, replace(self.adopted[device_id], fabric_index=index, fabric_label=label))
 
-    async def _recover(self, device_id: str, label: str, pairings: Pairings) -> tuple[list[str], int]:
-        """Find the pairing made when a reply was lost, or before this server lost its records. Pairing again would take another slot."""
-        index = find_pairing(pairings, label)
-        reply = await self._call_matter("lifeboat/find_matter", **async_identity(self.hass, device_id)) if index is not None else {}
-        if (node_id := reply.get("node_id")) is None:
-            raise Refused(REASON_NAME)
-        return [str(node_id)], index
+    async def _recover(self, device_id: str, label: str, pairings: Pairings) -> int | None:
+        """Find the pairing made when a reply was lost, before this server lost its records, or without learning its index. Pairing again would take another slot."""
+        if (identity := async_identity(self.hass, device_id)) is None:
+            raise MatterFailed("The device did not say what it is")
+        reply = await self._call_matter("lifeboat/find_matter", **identity)
+        index = self._standby_index(reply, pairings, label)
+        if device_id not in self.adopted:
+            # A standby that does not tell its index leaves only the label to go by, which has to be unmistakable.
+            if (node_id := reply.get("node_id")) is None or (index is None and "fabric_index" not in reply):
+                raise Refused(REASON_NAME)
+            await self._async_record(device_id, Adopted(Kind.MATTER, [str(node_id)], identity=identity))
+        return index
 
-    async def _pair(self, device_id: str, label: str, before: Pairings) -> tuple[list[str], int | None]:
+    @staticmethod
+    def _standby_index(reply: dict[str, Any], pairings: Pairings, label: str) -> int | None:
+        """Which pairing is the standby's. Its own word counts, if the device agrees; another controller can have the same name."""
+        if "fabric_index" not in reply:
+            return find_pairing(pairings, label)
+        index = reply["fabric_index"]
+        return index if may_remove(pairings, Adopted(Kind.MATTER, [], index, label)) else None
+
+    async def _pair(self, device_id: str, label: str, before: Pairings) -> int | None:
         """Pair the standby with a device that has room for it."""
         decision = slots(*await async_slots(self.hass, device_id))
         if decision is SlotDecision.LAST and device_id in self._last_slot:
@@ -331,18 +378,25 @@ class Keeper:
         if decision is not SlotDecision.OK:
             raise Refused(REASON_LAST_SLOT if decision is SlotDecision.LAST else REASON_NO_SLOT)
 
+        identity = async_identity(self.hass, device_id)
         code = await async_open_window(self.hass, device_id)
         reply = await self._call_matter("lifeboat/adopt_matter", timeout=PAIRING_TIMEOUT, token=code)
         if (node_id := reply.get("node_id")) is None:
             raise MatterFailed(REASON_UNCLEAR)
-        standby_ref = [str(node_id)]
         # Before anything else can go wrong, so that a later release can clean up.
-        await self._async_record(device_id, Adopted(Kind.MATTER, standby_ref))
-        index = find_pairing(await async_pairings(self.hass, device_id), label)
-        return standby_ref, None if index in before.labels else index
+        await self._async_record(device_id, Adopted(Kind.MATTER, [str(node_id)], identity=identity))
+        index = self._standby_index(reply, await async_pairings(self.hass, device_id), label)
+        return None if "fabric_index" not in reply and index in before.labels else index
 
     async def _release_matter(self, device_id: str) -> None:
-        await self._call_matter("lifeboat/release_matter", timeout=RELEASE_TIMEOUT, node_id=int(self.adopted[device_id].standby_ref[0]))
+        held = self.adopted[device_id]
+        await self._async_record(device_id, replace(held, releasing=True))
+        try:
+            await self._call_matter("lifeboat/release_matter", timeout=RELEASE_TIMEOUT, node_id=int(held.standby_ref[0]), **(held.identity or {}))
+        except StandbyError as err:
+            # It has given the ID to another device, so it no longer has this one, as when it does not know the ID.
+            if err.code != "other_device":
+                raise
         # The standby also forgets a device it could not reach.
         await self._ensure_removed(device_id, self.adopted)
         del self.adopted[device_id]
@@ -366,7 +420,11 @@ class Keeper:
 
     async def _ensure_removed(self, device_id: str, records: dict[str, Adopted]) -> None:
         """Raise unless the recorded pairing is off the device, removing it if necessary."""
-        if records[device_id].fabric_index is None or dr.async_get(self.hass).async_get(device_id) is None:
+        if records[device_id].fabric_index is None:
+            _LOGGER.warning("%s: a pairing of the standby may remain on the device, because it was never clear which one it is", self._name(device_id))
+            return
+        # Without Matter running, the device may only be out of sight.
+        if dr.async_get(self.hass).async_get(device_id) is None and can_tell(self.hass, Kind.MATTER, device_id):
             return
         pairings = await self._read_pairings(device_id)
         held = records[device_id]
@@ -388,6 +446,15 @@ class Keeper:
         self._last_slot.add(device_id)
         await self._async_save()
         self.async_request()
+
+    async def async_confirm_label(self) -> bool:
+        """Go by the new label, which releases the devices that do not have it. False if there is no question any more."""
+        if self._offered is None:
+            return False
+        self._label, self._offered = self._offered, None
+        await self._async_save()
+        self.async_request()
+        return True
 
     async def async_confirm_replaced(self) -> bool:
         """Remove the pairings of the previous standby and share everything with the new one. False if there is no new one."""
@@ -420,6 +487,8 @@ class Keeper:
 
     async def _async_record(self, device_id: str, held: Adopted) -> None:
         self.adopted[device_id] = held
+        # Sharing the device anew would be another decision.
+        self._last_slot.discard(device_id)
         await self._async_save()
 
     def _records(self) -> dict[str, Any]:
@@ -428,6 +497,7 @@ class Keeper:
             "adopted": {device_id: asdict(held) for device_id, held in self.adopted.items()},
             "replaced": {device_id: asdict(held) for device_id, held in self._replaced.items()},
             "last_slot": sorted(self._last_slot),
+            "label": self._label and asdict(self._label),
         }
 
     async def _async_save(self) -> None:
@@ -438,6 +508,9 @@ class Keeper:
     def _name(self, device_id: str) -> str:
         device = dr.async_get(self.hass).async_get(device_id)
         return (device and (device.name_by_user or device.name)) or device_id
+
+    def _names(self, device_ids: list[str]) -> str:
+        return ", ".join(sorted(self._name(device_id) for device_id in device_ids))
 
     @callback
     def _show_slots(self, device_id: str, decision: SlotDecision) -> None:

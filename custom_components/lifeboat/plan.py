@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum, auto
-from typing import Final
+from typing import Any, Final
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -40,6 +40,23 @@ class Adopted:
     standby_ref: list[str]
     fabric_index: int | None = None
     fabric_label: str | None = None
+    # What tells a Matter device from others. The node ID alone can mean another device on a standby that was restored from a backup.
+    identity: dict[str, Any] | None = None
+    # Set before the standby is told to release the device: from then on it may no longer hold it.
+    releasing: bool = False
+
+
+@dataclass(frozen=True)
+class Label:
+    """The label that marks the devices. One that is created again gets the same ID, but no device has it yet."""
+
+    # The name or ID in the configuration when the label was chosen.
+    configured: str
+    label_id: str
+    created_at: str
+
+    def is_same(self, other: Label | None) -> bool:
+        return other is not None and (self.label_id, self.created_at) == (other.label_id, other.created_at)
 
 
 class SlotDecision(StrEnum):
@@ -85,6 +102,18 @@ def find_label(hass: HomeAssistant, configured: str) -> str | None:
     labels = lr.async_get(hass)
     label = labels.async_get_label_by_name(configured) or labels.async_get_label(configured)
     return label.label_id if label else None
+
+
+def choose_label(hass: HomeAssistant, configured: str, known: Label | None) -> Label | None:
+    """The configured label. The known one stays the one for as long as it exists, whatever it and others are named by now."""
+    labels = lr.async_get(hass)
+    if known is not None and known.configured == configured:
+        entry = labels.async_get_label(known.label_id)
+        if entry is not None and entry.created_at.isoformat() == known.created_at:
+            return known
+    if (label_id := find_label(hass, configured)) is None:
+        return None
+    return Label(configured, label_id, labels.async_get_label(label_id).created_at.isoformat())
 
 
 def find_targets(hass: HomeAssistant, label: str) -> list[Target]:
@@ -136,12 +165,33 @@ def may_remove(pairings: Pairings, held: Adopted) -> bool:
 
 
 def diff(targets: list[Target], adopted: Mapping[str, Adopted]) -> Changes:
-    """What to adopt and release. A device whose kind changed is both."""
+    """What to adopt, and what no target stands for any more. A device whose release has begun is both, whatever the label says by now."""
     wanted = {target.device_id: target for target in targets if target.kind is not Kind.UNSUPPORTED}
     return Changes(
-        adopt=[target for device_id, target in wanted.items() if device_id not in adopted or adopted[device_id].kind is not target.kind],
-        release=sorted(device_id for device_id, held in adopted.items() if device_id not in wanted or wanted[device_id].kind is not held.kind),
+        adopt=[target for device_id, target in wanted.items() if device_id not in adopted or adopted[device_id].releasing],
+        release=sorted(device_id for device_id, held in adopted.items() if device_id not in wanted or held.releasing),
     )
+
+
+def is_labeled(hass: HomeAssistant, label: str, device_id: str) -> bool:
+    """Whether the label is on anything paired together under this device. What is disabled counts: it is no target, but nobody took the label off."""
+    entities = er.async_get(hass)
+    if (entry := entities.async_get(device_id)) is not None:
+        return label in entry.labels
+    if (top := dr.async_get(hass).async_get(device_id)) is None:
+        return False
+    devices = _paired_devices(hass, top)
+    return any(label in device.labels for device in devices) or any(
+        label in entry.labels for device in devices for entry in er.async_entries_for_device(entities, device.id, include_disabled_entities=True)
+    )
+
+
+def can_tell(hass: HomeAssistant, kind: Kind, device_id: str) -> bool:
+    """Whether a missing label means that somebody took it off. Disabling an integration disables its devices and removing it removes them, and neither is a wish to unpair them."""
+    if not hass.config_entries.async_loaded_entries(kind):
+        return False
+    entry = er.async_get(hass).async_get(device_id) or dr.async_get(hass).async_get(device_id)
+    return entry is None or not entry.disabled
 
 
 def _is_control(entry: er.RegistryEntry) -> bool:
@@ -187,14 +237,18 @@ def _paired_device_id(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> str:
 def _paired_entities(hass: HomeAssistant, device_id: str) -> list[er.RegistryEntry]:
     """Every enabled entity of everything paired together under this device."""
     devices = dr.async_get(hass)
-    top = devices.async_get(device_id)
+    return [entry for device in _paired_devices(hass, devices.async_get(device_id)) for entry in er.async_entries_for_device(er.async_get(hass), device.id)]
+
+
+def _paired_devices(hass: HomeAssistant, top: dr.AnyDeviceEntry) -> list[dr.AnyDeviceEntry]:
+    """Every device paired together under this one, itself included."""
+    devices = dr.async_get(hass)
     members = [top]
     if _paired_per_entry(hass, top):
         members = dr.async_entries_for_config_entry(devices, top.config_entry_id)
     elif (node := _matter_node(top)) is not None:
         members = [device for device in dr.async_entries_for_config_entry(devices, top.config_entry_id) if _matter_node(device) == node]
-    ids = [device.id for member in members for device in (member, *dr.async_entries_for_parent_device(devices, member.id))]
-    return [entry for member_id in ids for entry in er.async_entries_for_device(er.async_get(hass), member_id)]
+    return [device for member in members for device in (member, *dr.async_entries_for_parent_device(devices, member.id))]
 
 
 def _is_helper(hass: HomeAssistant, platform: str) -> bool:
