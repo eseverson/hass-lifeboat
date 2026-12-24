@@ -299,3 +299,29 @@ def test_diff() -> None:
     }
 
     assert diff([kept, new, changed, broken, unknown], adopted) == Changes(adopt=[new, changed], release=["c", "d", "z"])
+
+
+@pytest.mark.parametrize("domain", ["esphome", "wled"])
+def test_one_config_entry_is_one_target(home: Home, domain: str) -> None:
+    main = home.device(domain, "node")
+    sub = home.device(domain, "sub", labeled=True, via_device_id=main)
+    home.entity("switch.main", domain, main, labeled=True)
+    home.entity("switch.sub", domain, sub)
+    home.entity("switch.unlabeled", domain, home.device(domain, "other sub", via_device_id=main))
+
+    assert home.targets() == [Target(main, Kind(domain), ("switch.main", "switch.sub"), None)]
+
+
+def test_bluetooth_proxy_refusal_covers_the_whole_node(home: Home) -> None:
+    main = home.device("esphome", "proxy")
+    sub = home.device("esphome", "sub", labeled=True, via_device_id=main)
+    home.entity("switch.sub", "esphome", sub)
+    bluetooth_proxy(home, "esphome")
+
+    assert home.targets() == [Target(main, Kind.UNSUPPORTED, ("switch.sub",), PROXY)]
+
+
+def test_mqtt_entity_without_a_device(home: Home) -> None:
+    home.entity("switch.yaml", "mqtt", labeled=True)
+
+    assert home.targets() == [Target("switch.yaml", Kind.MQTT, ("switch.yaml",), None)]

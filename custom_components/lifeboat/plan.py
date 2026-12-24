@@ -65,6 +65,9 @@ REASON_NO_ENTITIES: Final = "No entity that can be controlled"
 _MATTER_PREFIX: Final = "deviceid_"
 _MATTER_NODE_PART: Final = "MatterNodeDevice"
 
+# The standby connects to these per config entry, sub-devices and all.
+_PAIRED_PER_ENTRY: Final = frozenset({"esphome", "wled"})
+
 
 def find_targets(hass: HomeAssistant, label: str) -> list[Target]:
     """Every device carrying the label itself or through an entity, sorted by device ID."""
@@ -124,11 +127,25 @@ def _matter_node(device: dr.AnyDeviceEntry) -> str | None:
     return None
 
 
+def _paired_per_entry(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> bool:
+    entry = hass.config_entries.async_get_entry(device.config_entry_id)
+    return entry is not None and entry.domain in _PAIRED_PER_ENTRY
+
+
+def _main_device_id(devices: dr.DeviceRegistry, config_entry_id: str) -> str:
+    """The device of a config entry that is not linked via another device of the same entry."""
+    members = dr.async_entries_for_config_entry(devices, config_entry_id)
+    ids = {device.id for device in members}
+    return min(device.id for device in members if device.via_device_id not in ids)
+
+
 def _paired_device_id(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> str:
     """The device that stands for everything paired together with this one."""
     devices = dr.async_get(hass)
     if isinstance(device, dr.ChildDeviceEntry):
         device = devices.async_get(device.parent_device_id)
+    if _paired_per_entry(hass, device):
+        return _main_device_id(devices, device.config_entry_id)
     if (node := _matter_node(device)) is not None:
         top = devices.async_get_device_by_identifier(("matter", f"{node}{_MATTER_NODE_PART}"), device.config_entry_id)
         if top is not None:
@@ -141,7 +158,9 @@ def _paired_entities(hass: HomeAssistant, device_id: str) -> list[er.RegistryEnt
     devices = dr.async_get(hass)
     top = devices.async_get(device_id)
     members = [top]
-    if (node := _matter_node(top)) is not None:
+    if _paired_per_entry(hass, top):
+        members = dr.async_entries_for_config_entry(devices, top.config_entry_id)
+    elif (node := _matter_node(top)) is not None:
         members = [device for device in dr.async_entries_for_config_entry(devices, top.config_entry_id) if _matter_node(device) == node]
     ids = [device.id for member in members for device in (member, *dr.async_entries_for_parent_device(devices, member.id))]
     return [entry for member_id in ids for entry in er.async_entries_for_device(er.async_get(hass), member_id)]
@@ -185,6 +204,9 @@ def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEnt
 
 
 def _without_device(hass: HomeAssistant, entry: er.RegistryEntry) -> Target:
+    # Discovery creates it on the standby too, and the coverage test reports it if not.
+    if entry.platform == "mqtt":
+        return Target(entry.entity_id, Kind.MQTT, (entry.entity_id,), None)
     reason = REASON_HELPER if _is_helper(hass, entry.platform) else f"{entry.platform} devices are not supported"
     return Target(entry.entity_id, Kind.UNSUPPORTED, (entry.entity_id,), reason)
 
