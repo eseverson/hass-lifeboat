@@ -1630,6 +1630,21 @@ async def test_missing_entities_are_asked_for_again(house: Household) -> None:
     assert len(described(house)) == 7
 
 
+async def test_entities_the_standby_cannot_vouch_for_are_asked_about_again(house: Household) -> None:
+    lock = house.add()
+    house.server.replies["lifeboat/describe"] = {"missing": [], "unchecked": ["lock.lock"]}
+    await house.start()
+    await until(lambda: len(described(house)) == 1)
+    assert (house.keeper.missing, house.keeper.unchecked) == ({}, {lock})
+    house.server.replies["lifeboat/describe"] = {"missing": []}
+    await house.later(31)
+    await asked(house, 2)
+    assert house.keeper.unchecked == set()
+    await house.later(31)
+    await asyncio.sleep(0.05)
+    assert len(described(house)) == 2
+
+
 async def test_the_daily_run_sends_the_description_even_if_unchanged(house: Household) -> None:
     await house.start()
     await until(lambda: described(house) == [[]])

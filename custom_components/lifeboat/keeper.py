@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final
@@ -65,6 +65,11 @@ def _load(records: dict[str, dict[str, Any]]) -> dict[str, Adopted]:
     return {device_id: Adopted(**{**record, "kind": Kind(record["kind"])}) for device_id, record in records.items()}
 
 
+def _pick(described: dict[str, list[dict[str, Any]]], entity_ids: Collection[str]) -> dict[str, list[str]]:
+    """Those of the entities, by the device they were described for."""
+    return {device_id: found for device_id, group in described.items() if (found := [entity["entity_id"] for item in group for entity in item["entities"] if entity["entity_id"] in entity_ids])}
+
+
 class Keeper(MatterSharing):
     """Share the labeled devices with the standby, take back the others, and remember what the standby holds."""
 
@@ -80,6 +85,8 @@ class Keeper(MatterSharing):
         self.problems: dict[str, str] = {}
         # The entities the standby has not created yet, by device ID.
         self.missing: dict[str, list[str]] = {}
+        # The devices the standby still shows without knowing whether it has them, because Matter is starting there.
+        self.unchecked: set[str] = set()
         # What the standby last accepted, how often it has been asked again for what was missing, and what cancels the next time.
         self._described: dict[str, list[dict[str, Any]]] | None = None
         self._asked_again = 0
@@ -151,6 +158,11 @@ class Keeper(MatterSharing):
     def standby_replaced(self) -> bool:
         """Whether the standby is another Matter controller than the one in the records. Not if Matter is not running there."""
         return self.link.info is not None and self.link.info.matter_fabric not in (None, self._fabric)
+
+    @property
+    def is_refused(self) -> bool:
+        """Whether the standby is there but did not take the last description, as far as a finished run can tell."""
+        return self.link.connected and self._described is None
 
     @callback
     def async_listen(self, listener: Callable[[bool], None]) -> CALLBACK_TYPE:
@@ -375,9 +387,9 @@ class Keeper(MatterSharing):
                 return
             reply = {}
         self._described = message
-        absent = set(reply.get("missing", ()))
-        self.missing = {device_id: found for device_id, group in described.items() if (found := [entity["entity_id"] for item in group for entity in item["entities"] if entity["entity_id"] in absent])}
-        if self.missing and not self._stopped:
+        self.missing = _pick(described, reply.get("missing", ()))
+        self.unchecked = set(_pick(described, reply.get("unchecked", ())))
+        if (self.missing or self.unchecked) and not self._stopped:
             delay = MISSING_RETRY if self._asked_again < MISSING_QUICK_RETRIES else RETRY_AFTER
             self._cancel_describe = async_call_later(self.hass, delay, self._async_ask_again)
 

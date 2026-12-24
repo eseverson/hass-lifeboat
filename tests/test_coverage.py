@@ -3,7 +3,7 @@
 import asyncio
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -31,10 +31,14 @@ HOURS = 3600
 DAY = 86400
 START = datetime(2026, 12, 24, 9, 30, tzinfo=UTC).timestamp()
 
-LIVE = {"ok": True, "evidence": "live"}
+LIVE = {"ok": True, "evidence": "live", "confirmed": ["lock.lock"]}
 SILENT = {"ok": False, "evidence": "live", "reason": "The standby got no answer from the device"}
 UNTESTED = "Not tested yet"
 OLD = "The last successful test is more than 48 hours old"
+CHANGED = "Changed since the last successful test"
+NO_LOCK = "The standby does not have lock.lock"
+NOT_SHOWN = "Not on the standby's page: lock.lock"
+NO_MATTER = "Matter is not running on the standby"
 
 
 class Clock:
@@ -90,6 +94,31 @@ async def start_covered(house: Household) -> str:
     return lock
 
 
+async def go_offline(house: Household) -> None:
+    await house.server.drop()
+    await until(lambda: not house.entry.runtime_data.link.connected)
+
+
+async def restart(house: Household, *, offline: bool = False) -> None:
+    """Start the primary anew, with or without a standby that answers."""
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    house.server.silent_auth = offline
+    if not offline:
+        await house.start()
+        return
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await house.hass.async_block_till_done()
+    await house.keeper.reconcile()
+    assert not house.entry.runtime_data.link.connected
+
+
+def capture_verdicts(house: Household) -> list[str]:
+    """Every state of the sensor from now on."""
+    states: list[str] = []
+    house.hass.bus.async_listen(EVENT_STATE_CHANGED, lambda event: states.append(event.data["new_state"].state) if event.data["entity_id"] == SENSOR else None)
+    return states
+
+
 def add_plug(house: Household, **kwargs: Any) -> str:
     device_id = house.home.device("mqtt", "plug", labeled=True, name_by_user="Kettle", **kwargs)
     house.home.entity("switch.plug", "mqtt", device_id)
@@ -120,7 +149,10 @@ async def test_the_sensor_shows_what_the_tests_found(house: Household, clock: Cl
         covered("The lock"),
     ]
     # Nothing but reading happens, and only on the standby.
-    assert sorted(asked(house), key=lambda test: test["kind"]) == [{"kind": "matter", "standby_ref": ["7"], **house.identity(lock)}, {"kind": "mqtt", "standby_ref": ["plug", "power"]}]
+    assert sorted(asked(house), key=lambda test: test["kind"]) == [
+        {"kind": "matter", "standby_ref": ["7"], "entities": [{"key": "lock", "entity_id": "lock.lock"}], **house.identity(lock)},
+        {"kind": "mqtt", "standby_ref": ["plug", "power"], "entities": [{"key": "plug", "entity_id": "switch.plug"}]},
+    ]
     assert calls == []
     done = list(house.client.calls)
     await clock.advance(DAY + 1)
@@ -253,34 +285,198 @@ async def test_a_device_shared_as_another_kind_is_not_covered(house: Household, 
 async def test_an_entity_the_standby_lacks_is_not_hidden_by_a_test(house: Household, clock: Clock) -> None:
     lock = house.add()
     house.home.entity("sensor.battery", "matter", lock)
-    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock", "sensor.battery"]}
+    house.absent = {"lock.lock", "sensor.battery"}
+    # A standby that only looks at the device.
+    answer(house, LIVE)
     await house.start()
-    reason = "The standby does not have lock.lock"
-    assert verdict(house) == (False, reason)
+    assert verdict(house) == (False, NO_LOCK)
     # It needs a moment to create them, so the first test waits for that, but not forever.
     await clock.advance(9 * MINUTES)
     assert asked(house) == []
     await clock.advance(10 * MINUTES)
     await until(lambda: len(asked(house)) == 1)
     await until(lambda: row(house)["tested"] is not None)
-    assert verdict(house) == (False, reason)
+    assert verdict(house) == (False, NO_LOCK)
 
     # What the page does not show does not count.
-    house.server.replies["lifeboat/describe"] = {"missing": ["sensor.battery"]}
+    house.absent = {"sensor.battery"}
     await clock.advance(11 * MINUTES)
     await until(lambda: verdict(house) == (True, None))
-    assert len(asked(house)) == 1
+
+
+async def test_a_failed_test_knows_better_why_an_entity_is_missing(house: Household, clock: Clock) -> None:
+    house.add()
+    house.absent = {"lock.lock"}
+    # As a standby that does not know this kind of device: nothing of it is there, and this is why.
+    answer(house, {"ok": False, "reason": "Update Lifeboat on the standby"})
+    await house.start()
+    assert verdict(house) == (False, NO_LOCK)
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (False, "Update Lifeboat on the standby"))
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, "Update Lifeboat on the standby")
 
 
 async def test_the_first_test_runs_once_nothing_is_missing(house: Household) -> None:
     house.add()
-    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock"]}
+    house.absent = {"lock.lock"}
     await house.start()
     assert asked(house) == []
-    house.server.replies["lifeboat/describe"] = {"missing": []}
+    house.absent = set()
     await house.later(31)
     await until(lambda: verdict(house) == (True, None))
     assert len(asked(house)) == 1
+
+
+@pytest.mark.parametrize("reply", ["failure", "not_ready"])
+async def test_a_test_during_the_wait_does_not_end_it(house: Household, clock: Clock, reply: str) -> None:
+    house.add()
+    house.absent = {"lock.lock"}
+    await house.start()
+    # So that nothing else leads to another look.
+    await house.later(11)
+    real = house.server.replies["lifeboat/test"]
+    if reply == "not_ready":
+        answer(house, reply)
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: len(asked(house)) == 1)
+    await asyncio.sleep(0.05)
+    answer(house, real)
+    house.absent = set()
+    await house.later(31)
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 2
+
+
+async def test_a_covered_device_is_not_tested_for_a_description(house: Household) -> None:
+    await start_covered(house)
+    describe, house.server.replies["lifeboat/describe"] = house.server.replies["lifeboat/describe"], "unknown_error"
+    await house.reconnect()
+    await until(lambda: len(house.sent("describe")) == 2)
+    await house.keeper.reconcile()
+    house.server.replies["lifeboat/describe"] = describe
+    refused = len(house.sent("describe"))
+    await house.later(10 * MINUTES + 1)
+    await until(lambda: len(house.sent("describe")) > refused)
+    await asyncio.sleep(0.05)
+    assert verdict(house) == (True, None)
+    assert len(asked(house)) == 1
+
+
+async def test_an_entity_that_disappears_from_the_standby_is_a_loss_until_it_is_back(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    house.absent = {"lock.lock"}
+    await house.reconnect()
+    await until(lambda: verdict(house) == (False, NO_LOCK))
+    assert len(asked(house)) == 1
+    # Known after a restart too, when the standby cannot be asked.
+    await restart(house, offline=True)
+    assert verdict(house) == (False, NO_LOCK)
+
+    clock.now += 11 * MINUTES
+    await restart(house)
+    await until(lambda: len(asked(house)) == 2)
+    # That failed again, so it is an hour until the next test, unless the description says that one is worth it.
+    await clock.advance(11 * MINUTES)
+    await asyncio.sleep(0.05)
+    assert len(asked(house)) == 2
+    house.absent = set()
+    await house.later(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 3
+
+
+@pytest.mark.parametrize("offline", [True, False])
+async def test_a_restart_does_not_forget_that_an_entity_is_missing(house: Household, clock: Clock, hass_storage: dict[str, Any], offline: bool) -> None:
+    lock = house.add()
+    house.absent = {"lock.lock"}
+    await house.start()
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: row(house)["tested"] is not None)
+    states = capture_verdicts(house)
+    await restart(house, offline=offline)
+    await asyncio.sleep(0.05)
+    assert verdict(house) == (False, NO_LOCK)
+    assert "1" not in states
+    await clock.advance(16 * MINUTES)
+    assert house.issue(f"coverage_lost_{lock}") is None
+    await house.entry.runtime_data.stop()
+    assert hass_storage[STORE]["data"]["covered_before"] == []
+
+
+@pytest.mark.parametrize("reply", ["unknown_error", "invalid_format", None])
+async def test_a_device_the_standby_was_never_told_about_is_not_covered(house: Household, clock: Clock, reply: str | None) -> None:
+    house.add()
+    describe, house.server.replies["lifeboat/describe"] = house.server.replies["lifeboat/describe"], reply
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("describe"))
+    await house.later(31)
+    states = capture_verdicts(house)
+    for _ in range(3):
+        await clock.advance(11 * MINUTES)
+        await house.later(31)
+    await until(lambda: verdict(house) == (False, NOT_SHOWN))
+    assert "1" not in states
+    # The next test would be in an hour, but this is news.
+    house.server.replies["lifeboat/describe"] = describe
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (True, None))
+
+
+@pytest.mark.parametrize("change", ["another entity", "another entity under the same ID"])
+async def test_what_the_standby_has_not_confirmed_is_not_covered(house: Household, change: str) -> None:
+    lock = await start_covered(house)
+    await go_offline(house)
+    if change == "another entity":
+        house.home.entity("light.keypad", "matter", lock)
+    else:
+        house.home.entities.async_remove("lock.lock")
+        house.home.entities.async_get_or_create("lock", "matter", "bolt", suggested_object_id="lock", device_id=lock, config_entry=house.home.entry("matter"))
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, CHANGED)
+    await house.pauses.end()
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 2
+
+
+async def test_an_entity_that_is_gone_is_not_covered_even_if_the_keeper_fails(house: Household, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = house.add()
+    house.home.entity("light.keypad", "matter", lock)
+    await house.start()
+    await until(lambda: verdict(house) == (True, None))
+    house.home.entities.async_remove("light.keypad")
+    monkeypatch.setattr("custom_components.lifeboat.keeper.find_targets", MagicMock(side_effect=RuntimeError("boom")))
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, CHANGED)
+
+
+async def test_fewer_entities_need_no_new_word_of_the_standby(house: Household) -> None:
+    lock = house.add()
+    house.home.entity("light.keypad", "matter", lock)
+    await house.start()
+    await until(lambda: verdict(house) == (True, None))
+    await go_offline(house)
+    house.home.entities.async_remove("light.keypad")
+    await house.keeper.reconcile()
+    assert verdict(house) == (True, None)
+
+
+async def test_a_success_is_about_one_pairing(house: Household) -> None:
+    lock = await start_covered(house)
+    answer(house, None)
+    # As after a pairing by hand; the device is the same, but the standby knows it as another node.
+    house.keeper.adopted[lock] = house.record(lock, "8", 1)
+    await house.keeper.reconcile()
+    assert verdict(house) == (False, CHANGED)
+    await until(lambda: len(asked(house)) == 2)
+
+
+@pytest.mark.parametrize("confirmed", [{}, {"confirmed": []}, {"confirmed": ["lock.lock"]}, {"confirmed": "lock.lock light.keypad"}, {"confirmed": None}, {"confirmed": [{}]}])
+async def test_a_yes_counts_only_with_every_entity_named(house: Household, confirmed: dict[str, Any]) -> None:
+    house.home.entity("light.keypad", "matter", house.add())
+    answer(house, {"ok": True, "evidence": "live", **confirmed})
+    await house.start()
+    await until(lambda: verdict(house) == (False, "Update Lifeboat on the standby"))
 
 
 async def test_a_covered_device_is_tested_daily(house: Household, clock: Clock) -> None:
@@ -298,7 +494,7 @@ async def test_a_change_is_followed_by_a_test(house: Household) -> None:
     house.home.entity("light.keypad", "matter", lock)
     await house.keeper.reconcile()
     await until(lambda: len(asked(house)) == 2)
-    assert verdict(house) == (True, None)
+    await until(lambda: verdict(house) == (True, None))
     await house.keeper.reconcile()
     await asyncio.sleep(0.05)
     assert len(asked(house)) == 2
@@ -418,6 +614,31 @@ async def test_without_the_standby_the_last_success_counts_for_48_hours(house: H
     assert house.issue(f"coverage_lost_{lock}") is None
 
 
+async def test_the_last_moment_of_a_success_is_not_watched_all_the_time(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    clock.now = START + 2 * DAY - 0.001
+    with patch("custom_components.lifeboat.coverage.async_call_later", wraps=async_call_later) as call_later:
+        await house.keeper.reconcile()
+    assert min(call.args[1] for call in call_later.call_args_list) == 1
+
+
+async def test_every_success_expires_in_its_own_time(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    clock.now += 30 * HOURS
+    house.add("door")
+    await house.keeper.reconcile()
+    await until(lambda: verdict(house, "The door") == (True, None))
+    assert verdict(house) == (True, None)
+    # So that nothing else leads to another look.
+    await house.later(11)
+    await go_offline(house)
+    await clock.advance(18 * HOURS + 1)
+    assert verdict(house) == (False, OLD)
+    assert verdict(house, "The door") == (True, None)
+    await clock.advance(30 * HOURS)
+    assert verdict(house, "The door") == (False, OLD)
+
+
 async def test_a_success_expires_without_any_other_event(house: Household, clock: Clock) -> None:
     await start_covered(house)
     answer(house, None)
@@ -505,6 +726,47 @@ async def test_results_survive_a_restart(house: Household, clock: Clock, hass_st
     await until(lambda: len(asked(house)) == 2)
 
 
+@pytest.mark.parametrize(
+    "stored",
+    [
+        5,
+        {},
+        {"subject": ["7", "lock.lock"], "tested": START, "evidence": "live", "reason": None, "failures": 0},
+        {"added_later": 1},
+        {"tested": None},
+        {"tested": -1e300},
+        {"entities": ["lock.lock"]},
+        {"evidence": 5},
+        {"failures": "none"},
+    ],
+    ids=["no result", "empty", "earlier format", "later format", "no time", "impossible time", "other entities", "bad evidence", "bad count"],
+)
+async def test_a_stored_result_that_does_not_load_is_tested_anew(house: Household, clock: Clock, hass_storage: dict[str, Any], stored: Any) -> None:
+    lock = house.add()
+    house.add("door")
+    await house.start()
+    await until(lambda: state(house).state == "2")
+    answer(house, None)
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    results = hass_storage[STORE]["data"]["results"]
+    results[lock] = {**results[lock], **stored} if isinstance(stored, dict) and stored and "subject" not in stored else stored
+    await house.start()
+    assert verdict(house) == (False, UNTESTED)
+    assert verdict(house, "The door") == (True, None)
+    await until(lambda: len(asked(house)) == 3)
+    assert asked(house)[-1]["standby_ref"] == house.keeper.adopted[lock].standby_ref
+
+
+@pytest.mark.parametrize("stored", [{}, {"results": None, "covered_before": None}, {"results": [1], "covered_before": {}}, ["x"]])
+async def test_a_store_that_does_not_load_starts_empty(house: Household, hass_storage: dict[str, Any], stored: Any) -> None:
+    await start_covered(house)
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    hass_storage[STORE]["data"] = stored
+    await house.start()
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 2
+
+
 async def test_a_change_during_the_downtime_is_tested_at_once(house: Household, hass_storage: dict[str, Any]) -> None:
     lock = await start_covered(house)
     assert await house.hass.config_entries.async_unload(house.entry.entry_id)
@@ -513,11 +775,12 @@ async def test_a_change_during_the_downtime_is_tested_at_once(house: Household, 
     await until(lambda: len(asked(house)) == 2)
 
 
-async def test_a_result_is_stored_soon_even_without_a_shutdown(house: Household, hass_storage: dict[str, Any]) -> None:
+async def test_a_result_is_stored_soon_even_without_a_shutdown(house: Household, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each change puts the writing off again, by the real clock.
+    monkeypatch.setattr("custom_components.lifeboat.coverage._SAVE_DELAY", 0.01)
     lock = await start_covered(house)
-    await house.later(11)
+    await until(lambda: STORE in hass_storage and hass_storage[STORE]["data"]["covered_before"] == [lock])
     assert set(hass_storage[STORE]["data"]["results"]) == {lock}
-    assert hass_storage[STORE]["data"]["covered_before"] == [lock]
 
 
 async def test_a_result_that_became_too_old_during_the_downtime(house: Household, clock: Clock) -> None:
@@ -531,12 +794,12 @@ async def test_a_result_that_became_too_old_during_the_downtime(house: Household
     assert house.issue(f"coverage_lost_{lock}") is not None
 
 
-@pytest.mark.parametrize("restart", [False, True])
-async def test_a_clock_that_jumped_back_does_not_make_a_success_last_longer(house: Household, clock: Clock, restart: bool) -> None:
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_a_clock_that_jumped_back_does_not_make_a_success_last_longer(house: Household, clock: Clock, restarted: bool) -> None:
     await start_covered(house)
     clock.now = START - 10 * DAY
     answer(house, None)
-    if restart:
+    if restarted:
         assert await house.hass.config_entries.async_reload(house.entry.entry_id)
         await until(lambda: house.entry.runtime_data.link.connected)
     await house.keeper.reconcile()
@@ -579,7 +842,7 @@ async def test_one_device_at_a_time(house: Household) -> None:
     await house.keeper.reconcile()
     await asyncio.sleep(0.05)
     assert len(asked(house)) == 1
-    first.set_result(LIVE)
+    first.set_result({**LIVE, "confirmed": ["lock.lock", "lock.door"]})
     await until(lambda: state(house).state == "2")
     assert len(asked(house)) == 2
 
@@ -639,19 +902,53 @@ async def test_a_replaced_standby_covers_no_matter_device(house: Household) -> N
     assert house.issue(f"coverage_lost_{lock}") is None
 
 
-async def test_a_standby_that_is_still_starting_matter_has_not_lost_its_entities(house: Household) -> None:
-    lock = await start_covered(house)
-    house.hello(matter_fabric=None, matter_label=None)
-    house.server.replies["lifeboat/describe"] = {"missing": ["lock.lock"]}
+async def test_what_a_replaced_standby_confirmed_does_not_come_back(house: Household) -> None:
+    await start_covered(house)
+    fabric = house.server.replies["lifeboat/hello"]["matter_fabric"]
+    house.hello(matter_fabric="0000000000000DEF")
     await house.reconnect()
-    await until(lambda: house.keeper.missing)
-    assert verdict(house) == (True, None)
-    assert house.issue(f"coverage_lost_{lock}") is None
+    await house.keeper.reconcile()
+    # Offline, the primary does not know which standby it is, and the last word was that it is another one.
+    await restart(house, offline=True)
+    assert verdict(house) == (False, UNTESTED)
+    # The old one is asked again before it counts.
+    house.hello(matter_fabric=fabric)
+    await restart(house)
+    await until(lambda: verdict(house) == (True, None))
+    assert len(asked(house)) == 2
+
+
+async def test_a_standby_that_is_still_starting_matter_has_not_lost_its_entities(house: Household, clock: Clock) -> None:
+    await start_covered(house)
+    states = capture_verdicts(house)
+    house.hello(matter_fabric=None, matter_label=None)
+    await house.reconnect()
+    await until(lambda: len(house.sent("describe")) == 2)
+    await house.keeper.reconcile()
+    assert states == []
 
     # But that is not taken for granted until the next day.
-    answer(house, {"ok": False, "evidence": "live", "reason": "Matter is not running on the standby"})
-    await house.later(10 * MINUTES + 1)
-    await until(lambda: verdict(house) == (False, "Matter is not running on the standby"))
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (False, NO_MATTER))
+    house.hello(matter_fabric="0000000000000ABC", matter_label="Lifeboat")
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: verdict(house) == (True, None))
+
+
+async def test_a_missing_entity_is_not_excused_by_matter_starting(house: Household, clock: Clock) -> None:
+    house.add()
+    house.absent = {"lock.lock"}
+    await house.start()
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: row(house)["tested"] is not None)
+    states = capture_verdicts(house)
+    fabric = house.server.replies["lifeboat/hello"]["matter_fabric"]
+    for matter_fabric in (None, fabric):
+        house.hello(matter_fabric=matter_fabric)
+        await house.reconnect()
+        await house.keeper.reconcile()
+        assert verdict(house) == (False, NO_LOCK)
+    assert states == []
 
 
 async def test_a_standby_whose_matter_comes_back_as_another_one_is_not_asked(house: Household) -> None:
@@ -713,10 +1010,10 @@ async def test_nothing_is_reported_after_stopping(house: Household) -> None:
     assert house.issue(f"coverage_lost_{lock}") is None
 
 
-async def test_removing_the_entry_forgets_the_results(house: Household, hass_storage: dict[str, Any]) -> None:
+async def test_removing_the_entry_forgets_the_results(house: Household, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("custom_components.lifeboat.coverage._SAVE_DELAY", 0.01)
     await start_covered(house)
-    await house.later(11)
-    assert STORE in hass_storage
+    await until(lambda: STORE in hass_storage)
     await house.hass.config_entries.async_remove(house.entry.entry_id)
     assert STORE not in hass_storage
     assert er.async_get(house.hass).async_get(SENSOR) is None

@@ -1,18 +1,22 @@
 """The commands the primary sends to the standby."""
 
+import re
 from typing import Any
 
 import probatio as vol
 from homeassistant.components import websocket_api
+from homeassistant.components.lock import CONF_DEFAULT_CODE
+from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, __version__
-from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.core import CoreState, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
-from .const import DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_UPDATE
+from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_UPDATE
+from .dashboard import async_has_dashboard
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
-from .naming import async_apply, async_entities_of, async_still_shown
+from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import Kind
 from .watch import Primary, Watcher
 
@@ -20,6 +24,8 @@ from .watch import Primary, Watcher
 REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
 REASON_NO_ANSWER = "The standby got no answer from the device"
 REASON_NO_ENTITY = "The standby has no entity of this device"
+REASON_NO_PAGE = f"The standby could not add its page: {DASHBOARD_PATH} is already in use there"
+REASON_NOT_SHOWN = "The standby's page does not show this device"
 
 
 def _schema(fields: dict[Any, Any]) -> vol.All:
@@ -176,10 +182,10 @@ async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConne
     """Take over the names and areas of the primary, and show what it shares. What it only holds on to stays shown if it was."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
-    shown, missing = async_apply(hass, msg["devices"])
+    shown, missing, unchecked = async_apply(hass, msg["devices"], watcher.shown)
     shown += async_still_shown(hass, msg["held"], [entity_id for entity_id in watcher.shown if entity_id not in shown])
     await watcher.async_set_shown(shown)
-    connection.send_result(msg["id"], {"missing": missing})
+    connection.send_result(msg["id"], {"missing": missing, "unchecked": unchecked})
 
 
 @websocket_api.websocket_command(
@@ -188,6 +194,8 @@ async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConne
             vol.Required("type"): "lifeboat/test",
             vol.Required("kind"): str,
             vol.Required("standby_ref"): [str],
+            # Those the page is to show, as in lifeboat/describe.
+            vol.Optional("entities", default=list): [vol.Schema({vol.Required("key"): str, vol.Required("entity_id"): str}, extra=vol.ALLOW_EXTRA)],
             vol.Optional("vendor_id", default=None): vol.Any(int, None),
             vol.Optional("product_id", default=None): vol.Any(int, None),
             vol.Optional("serial_number", default=None): vol.Any(str, None),
@@ -217,10 +225,10 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         case _:
             result = {}
             reason = REASON_UPDATE
-    # The page offers these, and they do nothing.
-    if reason is None and (disabled := [entry.entity_id for entry in entries if entry.disabled and entry.entity_id in watcher.shown]):
-        reason = f"Disabled on the standby: {', '.join(disabled)}"
-    connection.send_result(msg["id"], {"ok": True, **result} if reason is None else {"ok": False, **result, "reason": reason})
+    if reason is None:
+        reason = _test_page(hass, msg["entities"], entries, watcher.shown)
+    # The entities are named because a version that does not know the field would leave them out, and the primary must not take that for a yes.
+    connection.send_result(msg["id"], {"ok": True, **result, "confirmed": [entity["entity_id"] for entity in msg["entities"]]} if reason is None else {"ok": False, **result, "reason": reason})
 
 
 async def _test_matter(hass: HomeAssistant, msg: dict[str, Any]) -> str | None:
@@ -247,3 +255,39 @@ def _test_entities(hass: HomeAssistant, entries: list[er.RegistryEntry]) -> str 
     if unavailable := [state.entity_id for state in states if state.state == STATE_UNAVAILABLE]:
         return f"Unavailable on the standby: {', '.join(unavailable)}"
     return None
+
+
+@callback
+def _test_page(hass: HomeAssistant, wanted: list[dict[str, Any]], entries: list[er.RegistryEntry], shown: list[str]) -> str | None:
+    """Why the user cannot operate these entities of a device from the page, or None if that is possible. A device can answer for a part that does not."""
+    if not async_has_dashboard(hass):
+        return REASON_NO_PAGE
+    if wanted:
+        here = {(entry.domain, entity_key(entry.platform, entry.unique_id)): entry for entry in entries}
+        found = {entity["entity_id"]: here.get((split_entity_id(entity["entity_id"])[0], entity["key"])) for entity in wanted}
+    else:
+        found = {entry.entity_id: entry for entry in entries if entry.entity_id in shown}
+    if not found:
+        return REASON_NOT_SHOWN
+    if missing := [entity_id for entity_id, entry in found.items() if entry is None]:
+        return f"The standby does not have {', '.join(missing)}"
+
+    offered = list(found.values())
+    states = {entry.entity_id: hass.states.get(entry.entity_id) for entry in offered}
+    for trouble, affected in (
+        ("Not on the standby's page:", [entry.entity_id for entry in offered if entry.entity_id not in shown]),
+        ("Disabled on the standby:", [entry.entity_id for entry in offered if entry.disabled]),
+        # Without a state, it is only registered.
+        ("Unavailable on the standby:", [entity_id for entity_id, state in states.items() if state is None or state.state == STATE_UNAVAILABLE]),
+        ("Needs a code, which the page cannot ask for: set a default code on the standby for", [entry.entity_id for entry in offered if _lacks_code(entry, states[entry.entity_id])]),
+    ):
+        if affected:
+            return f"{trouble} {', '.join(affected)}"
+    return None
+
+
+def _lacks_code(entry: er.RegistryEntry, state: State | None) -> bool:
+    """Whether Home Assistant would refuse to operate a lock without a code, going by the same rule."""
+    if state is None or entry.domain != LOCK_DOMAIN or not (code_format := state.attributes.get("code_format")):
+        return False
+    return re.match(code_format, entry.options.get(LOCK_DOMAIN, {}).get(CONF_DEFAULT_CODE, "")) is None

@@ -2,8 +2,10 @@
 
 import logging
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -67,10 +69,17 @@ def lock_item(node: int = 7, **entity: Any) -> dict[str, Any]:
     return {"kind": "matter", "standby_ref": [str(node)], "name": "Front door", "area": "Entry Hall", "entities": [fields]}
 
 
-async def describe(primary, *items: dict[str, Any], **fields: Any) -> list[str]:
+async def describe_all(primary, *items: dict[str, Any], **fields: Any) -> dict[str, list[str]]:
     reply = await primary("lifeboat/describe", devices=list(items), **fields)
     assert reply["success"], reply
-    return reply["result"]["missing"]
+    return reply["result"]
+
+
+async def describe(primary, *items: dict[str, Any], **fields: Any) -> list[str]:
+    """What the standby says is missing."""
+    result = await describe_all(primary, *items, **fields)
+    assert result["unchecked"] == []
+    return result["missing"]
 
 
 async def test_names_and_areas_are_applied(standby: MockConfigEntry, primary, copy: Copy) -> None:
@@ -250,10 +259,35 @@ async def test_one_bad_entity_does_not_cost_its_device_the_rest(standby: MockCon
     assert standby.runtime_data.shown == ["lock.front_door"]
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [{"area": 5}, {"kind": "added_later"}, {"standby_ref": ["no node"]}, {"standby_ref": []}, {"entities": [{**lock_item()["entities"][0], "name": 5}]}, {"entities": [None, {"entity_id": 5}, {"entity_id": "lock.front_door"}]}],
+    ids=["bad field", "unknown kind", "bad node", "no node", "bad entity", "no key"],
+)
+async def test_the_entities_of_what_cannot_be_applied_are_missing(standby: MockConfigEntry, primary, copy: Copy, changes: dict[str, Any]) -> None:
+    copy.matter("lock.front_door", 7)
+    copy.matter("lock.back_door", 8)
+    back = lock_item(8, entity_id="lock.back_door")
+    assert await describe(primary, back, {**lock_item(), **changes}) == ["lock.front_door"]
+    assert standby.runtime_data.shown == ["lock.back_door"]
+
+
+async def test_a_device_that_only_kept_its_old_name_is_not_missing(standby: MockConfigEntry, primary, copy: Copy, monkeypatch: pytest.MonkeyPatch) -> None:
+    copy.matter("lock.front_door", 7)
+    monkeypatch.setattr("custom_components.lifeboat.naming._apply_device", MagicMock(side_effect=RuntimeError("boom")))
+    assert await describe(primary, lock_item()) == []
+    assert standby.runtime_data.shown == ["lock.front_door"]
+
+
+@pytest.mark.parametrize("bad", [5, {"kind": "matter"}, {"kind": "matter", "entities": 5}])
+async def test_an_item_that_names_no_entities_is_skipped(standby: MockConfigEntry, primary, copy: Copy, bad: Any) -> None:
+    assert await describe(primary, bad) == []
+
+
 async def test_what_cannot_be_applied_is_logged_once(standby: MockConfigEntry, primary, copy: Copy, caplog: pytest.LogCaptureFixture) -> None:
     copy.matter("lock.matter_lock", 7)
     bad_entity = {**lock_item(), "entities": [{"key": PRIMARY_KEY}]}
-    unknown = {**lock_item(), "kind": "added_later"}
+    unknown = {**lock_item(), "kind": "added_later", "entities": []}
     for _ in range(2):
         assert await describe(primary, {"kind": "matter"}, bad_entity, unknown, {**unknown, "name": "Another"}) == []
     records = [record for record in caplog.records if record.name.startswith("custom_components") and record.levelno >= logging.WARNING]
@@ -271,9 +305,34 @@ async def test_only_the_current_fabric_counts(standby: MockConfigEntry, primary,
     assert copy.entry("lock.front_door").unique_id.startswith(FABRIC)
     assert copy.devices.async_get(old).name_by_user is None
 
-    # While Matter cannot say which fabric is its own, nothing is guessed.
-    matter.client.server_info = None
-    assert await describe(primary, lock_item()) == ["lock.front_door"]
+
+@pytest.mark.parametrize("state", ["connecting", "not loaded"])
+async def test_what_was_shown_stays_while_matter_is_starting(hass: HomeAssistant, standby: MockConfigEntry, primary, copy: Copy, home: Home, matter: FakeMatterHelpers, state: str) -> None:
+    """The primary can be gone before Matter is up, and the page is needed then."""
+    home.entity("switch.kettle", "mqtt", home.device("mqtt", "plug"))
+    device_id = copy.matter("lock.front_door", 7)
+    copy.matter("sensor.battery", 7, "battery", device_id)
+    copy.matter("lock.back_door", 8)
+    copy.matter("lock.never_shown", 9)
+    lock, back, new = lock_item(), lock_item(8, entity_id="lock.back_door"), lock_item(9, entity_id="lock.never_shown")
+    lock["entities"].append({"key": "battery", "entity_id": "sensor.battery"})
+    plug = {"kind": "mqtt", "standby_ref": ["kettle"], "entities": [{"key": "kettle", "entity_id": "switch.kettle", "show": True}]}
+    assert await describe(primary, lock, plug, back) == []
+
+    if state == "connecting":
+        matter.client.server_info = None
+    else:
+        home.entry("matter").mock_state(hass, ConfigEntryState.SETUP_RETRY)
+    renamed = {**lock, "name": "Main door"}
+    result = await describe_all(primary, back, renamed, new, plug, held=[{"kind": "matter", "standby_ref": ["8"]}])
+    assert standby.runtime_data.shown == ["lock.back_door", "lock.front_door", "switch.kettle"]
+    # Whether they are still there is not known. The others were not on the page, so they are not there now.
+    assert result == {"missing": ["sensor.battery", "lock.never_shown"], "unchecked": ["lock.back_door", "lock.front_door"]}
+    # Nor is it known whose they are, so nothing is changed on them.
+    assert copy.devices.async_get(device_id).name_by_user == "Front door"
+    # What the primary no longer shares goes all the same.
+    assert (await describe_all(primary, {**renamed, "entities": [{**lock["entities"][0], "show": False}]}))["unchecked"] == []
+    assert standby.runtime_data.shown == []
 
 
 async def test_a_shown_entity_that_its_integration_disabled_is_enabled(standby: MockConfigEntry, primary, copy: Copy) -> None:

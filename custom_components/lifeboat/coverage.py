@@ -7,7 +7,9 @@ from dataclasses import asdict, dataclass, replace
 from time import time as wall_time
 from typing import Any, Final
 
+import probatio as vol
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
@@ -17,7 +19,7 @@ from .const import DOMAIN, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED
 from .keeper import Keeper, PrimaryConfigEntry
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import REASON_REPLACED
-from .naming import async_name
+from .naming import async_name, entity_key
 from .plan import Adopted, Kind, Target
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,6 +29,7 @@ COVERAGE_LOST_ISSUE: Final = "coverage_lost"
 REASON_WAITING: Final = "Waiting to be paired"
 REASON_OTHER_KIND: Final = "The standby has this device through another integration: take the label off, wait until it is released, and label it again"
 REASON_UNTESTED: Final = "Not tested yet"
+REASON_CHANGED: Final = "Changed since the last successful test"
 REASON_OLD: Final = "The last successful test is more than 48 hours old"
 REASON_NO_TEST: Final = "The standby could not test the device"
 
@@ -42,11 +45,20 @@ def coverage_store(hass: HomeAssistant) -> Store[dict[str, Any]]:
 
 
 @dataclass(frozen=True)
+class Subject:
+    """What is tested: how the standby knows the device, and the keys of the entities it is to show, by entity ID."""
+
+    standby_ref: list[str]
+    entities: dict[str, str]
+
+
+@dataclass(frozen=True)
 class Result:
     """What the last test that the standby answered found."""
 
-    # What was tested: how the standby knows the device, and which of its entities it is to show.
-    subject: list[str]
+    # As in Subject. If the test succeeded, the standby has confirmed every one of these entities.
+    standby_ref: list[str]
+    entities: dict[str, str]
     # Wall-clock time, so that it means something after a restart.
     tested: float
     evidence: str | None
@@ -62,17 +74,49 @@ class Result:
             return RUN_INTERVAL
         return RETRY_AFTER if self.failures == 1 else TEST_FAILED_RETRY
 
+    def is_about(self, subject: Subject) -> bool:
+        return (self.standby_ref, self.entities) == (subject.standby_ref, subject.entities)
+
+    def confirms(self, subject: Subject) -> bool:
+        """Whether the test succeeded with everything that would be tested now."""
+        return self.reason is None and self.standby_ref == subject.standby_ref and subject.entities.items() <= self.entities.items()
+
+
+_RESULT: Final = vol.Schema(
+    {
+        vol.Required("standby_ref"): [str],
+        vol.Required("entities"): {str: str},
+        vol.Required("tested"): vol.All(vol.Any(int, float), vol.Range(min=0)),
+        vol.Required("evidence"): vol.Any("live", "mirrored", None),
+        vol.Required("reason"): vol.Any(str, None),
+        vol.Required("failures"): vol.All(int, vol.Range(min=0)),
+    }
+)
+_DEVICE_IDS: Final = vol.Schema([str])
+
+
+def _valid(schema: vol.Schema, stored: Any) -> Any:
+    """What was stored, or None if this version cannot use it. That costs a test, whereas an error would keep everything else from starting."""
+    try:
+        return schema(stored)
+    except vol.Invalid:
+        return None
+
 
 @dataclass(eq=False)
 class Plan:
     """The next test of a device. Another plan in its place means that this one's answer no longer matters."""
 
-    subject: list[str]
+    subject: Subject
     # How long the test was put off, and what cancels that. It is due without the latter.
     delay: float
     cancel: CALLBACK_TYPE | None = None
-    # Whether it is put off because the standby has yet to create the entities.
+    # Whether the standby has yet to be told about the device or to create its entities, so that a test sooner than planned can be worth it.
     waits: bool = False
+
+
+def _absent(entity_ids: list[str]) -> str:
+    return f"The standby does not have {', '.join(entity_ids)}"
 
 
 class Coverage:
@@ -100,10 +144,11 @@ class Coverage:
 
     async def async_start(self) -> None:
         """Load the results, and follow what the keeper does."""
-        if data := await self._store.async_load():
+        if isinstance(data := await self._store.async_load(), dict):
             self._saved = data
-            self._results = {device_id: Result(**result) for device_id, result in data["results"].items()}
-            self._covered_before = set(data["covered_before"])
+            results = found if isinstance(found := data.get("results"), dict) else {}
+            self._results = {device_id: Result(**result) for device_id, stored in results.items() if (result := _valid(_RESULT, stored))}
+            self._covered_before = set(_valid(_DEVICE_IDS, data.get("covered_before")) or ())
         self.entry.async_on_unload(self.keeper.async_listen(self._async_keeper_changed))
 
     async def stop(self) -> None:
@@ -152,6 +197,9 @@ class Coverage:
         for target in targets:
             device_id, name = target.device_id, async_name(self.hass, target.device_id)
             result = self._results.get(device_id)
+            if result is not None and result.reason is None and (missing := self._missing(target)):
+                # The standby said so after the test. Unlike what the keeper knows, that has to outlast a restart.
+                result = self._results[device_id] = replace(result, reason=_absent(missing), failures=1)
             reason = self._why_not(target, result, now)
             if reason is None:
                 self._covered_before.add(device_id)
@@ -162,7 +210,7 @@ class Coverage:
         if self._cancel_expiry is not None:
             self._cancel_expiry()
         # The two clocks run apart a little, hence at least a second.
-        self._cancel_expiry = async_call_later(self.hass, max(1, *expiries), self._async_expired) if expiries else None
+        self._cancel_expiry = async_call_later(self.hass, max(1, min(expiries)), self._async_expired) if expiries else None
         if (data := self._data()) != self._saved:
             self._saved = data
             self._store.async_delay_save(self._data, _SAVE_DELAY)
@@ -179,14 +227,14 @@ class Coverage:
 
     @callback
     def _forget_others(self, targets: list[Target]) -> None:
-        """Drop what is about devices that no longer have the label or are not with the standby any more."""
+        """Drop what is about devices that no longer have the label, or that this standby does not have. A replaced one can be offline the next time, and then looks like the old one."""
         labeled = {target.device_id for target in targets}
-        held = {target.device_id for target in targets if self._held(target) is not None}
+        testable = {target.device_id for target in targets if self._is_testable(target)}
         for device_id in self._covered_before - labeled:
             self._show_loss(device_id, "", None)
         self._covered_before &= labeled
-        self._results = {device_id: result for device_id, result in self._results.items() if device_id in held}
-        for device_id in self._plans.keys() - {target.device_id for target in targets if self._is_testable(target)}:
+        self._results = {device_id: result for device_id, result in self._results.items() if device_id in testable}
+        for device_id in self._plans.keys() - testable:
             if (plan := self._plans.pop(device_id)).cancel is not None:
                 plan.cancel()
 
@@ -208,9 +256,12 @@ class Coverage:
         missing = self.keeper.missing.get(target.device_id, ())
         return [entity_id for entity_id in target.entity_ids if entity_id in missing]
 
-    def _is_matter_starting(self, target: Target) -> bool:
-        """Whether the standby does not know its own Matter entities, as after a restart. A test will tell whether that stays so."""
-        return target.kind is Kind.MATTER and self.link.info is not None and self.link.info.matter_fabric is None
+    def _subject(self, target: Target) -> Subject:
+        """What there is to test about a device the standby holds."""
+        registry = er.async_get(self.hass)
+        # An entity that is gone since the keeper looked gets no key, so that nothing the standby has said counts for it.
+        entities = {entity_id: entity_key(entry.platform, entry.unique_id) if (entry := registry.async_get(entity_id)) else "" for entity_id in target.entity_ids}
+        return Subject(self.keeper.adopted[target.device_id].standby_ref, entities)
 
     def _why_not(self, target: Target, result: Result | None, now: float) -> str | None:
         """Why the standby does not cover a device, or None if it does."""
@@ -223,13 +274,12 @@ class Coverage:
             return self.keeper.problems.get(target.device_id, REASON_WAITING)
         if self._is_replaced(target):
             return REASON_REPLACED
-        # No test looks for these, so its success would hide them.
-        if (missing := self._missing(target)) and not self._is_matter_starting(target):
-            return f"The standby does not have {', '.join(missing)}"
         if result is None:
-            return REASON_UNTESTED
+            return _absent(missing) if (missing := self._missing(target)) else REASON_UNTESTED
         if result.reason is not None:
             return result.reason
+        if not result.confirms(self._subject(target)):
+            return REASON_CHANGED
         return REASON_OLD if now - result.tested >= TEST_VALID_FOR else None
 
     @callback
@@ -257,25 +307,25 @@ class Coverage:
         for target in self.keeper.targets or ():
             if not self._is_testable(target):
                 continue
-            device_id = target.device_id
-            subject = [*self.keeper.adopted[device_id].standby_ref, *target.entity_ids]
+            device_id, subject = target.device_id, self._subject(target)
             plan, result = self._plans.get(device_id), self._results.get(device_id)
-            missing = bool(self._missing(target))
-            if plan is None and result is not None and result.subject == subject:
+            waits = bool(self._missing(target)) or self.keeper.is_refused
+            if plan is None and result is not None and result.is_about(subject):
                 self._plan(device_id, subject, max(0, result.tested + result.interval - now))
             elif plan is None or plan.subject != subject:
-                self._plan(device_id, subject, RETRY_AFTER if missing else 0, waits=missing)
-            elif plan.waits and not missing:
+                self._plan(device_id, subject, RETRY_AFTER if waits else 0)
+            elif plan.waits and not waits and not (result and result.confirms(subject)):
                 self._plan(device_id, subject, 0)
             plan = self._plans[device_id]
-            # What the device is judged by is out of date.
-            is_doubtful = (missing and self._is_matter_starting(target)) or (result is not None and now - result.tested >= TEST_VALID_FOR)
+            # A success that is out of date, or that the standby cannot vouch for right now, is not left alone until the next day.
+            is_doubtful = device_id in self.keeper.unchecked or (result is not None and now - result.tested >= TEST_VALID_FOR)
             if is_doubtful and plan.cancel is not None and plan.delay > RETRY_AFTER:
                 self._plan(device_id, subject, RETRY_AFTER)
+            self._plans[device_id].waits = waits
         self._test_due()
 
     @callback
-    def _plan(self, device_id: str, subject: list[str], delay: float, *, waits: bool = False) -> None:
+    def _plan(self, device_id: str, subject: Subject, delay: float, *, waits: bool = False) -> None:
         """Test a device after a while, instead of when it was planned."""
         if (before := self._plans.get(device_id)) is not None and before.cancel is not None:
             before.cancel()
@@ -314,7 +364,7 @@ class Coverage:
     def _put_off(self, device_id: str, plan: Plan) -> None:
         """Try again later, unless something else has been planned."""
         if self._plans.get(device_id) is plan:
-            self._plan(device_id, plan.subject, RETRY_AFTER)
+            self._plan(device_id, plan.subject, RETRY_AFTER, waits=plan.waits)
 
     async def _test(self, device_id: str, plan: Plan) -> None:
         """Have the standby test one device. Without an answer there is no result."""
@@ -350,16 +400,21 @@ class Coverage:
         if not self._is_current(device_id, plan):
             return None
         held = self.keeper.adopted[device_id]
-        return await self.link.call("lifeboat/test", kind=held.kind.value, standby_ref=held.standby_ref, **(held.identity or {}))
+        entities = [{"key": key, "entity_id": entity_id} for entity_id, key in plan.subject.entities.items()]
+        return await self.link.call("lifeboat/test", kind=held.kind.value, standby_ref=held.standby_ref, entities=entities, **(held.identity or {}))
 
     @callback
     def _record(self, device_id: str, plan: Plan, reply: dict[str, Any]) -> None:
-        before = self._results.get(device_id)
-        evidence = reply.get("evidence")
+        before, subject = self._results.get(device_id), plan.subject
+        evidence, confirmed = reply.get("evidence"), reply.get("confirmed")
         reason, failures = None, 0
         if reply.get("ok") is not True:
             reason = found if isinstance(found := reply.get("reason"), str) and found else REASON_NO_TEST
+        elif not isinstance(confirmed, list) or not all(entity_id in confirmed for entity_id in subject.entities):
+            # An older version answers for the device, and knows nothing of the entities.
+            reason = REASON_UPDATE
+        if reason is not None:
             failures = (before.failures if before else 0) + 1
-        result = self._results[device_id] = Result(plan.subject, wall_time(), evidence if evidence in ("live", "mirrored") else None, reason, failures)
-        self._plan(device_id, plan.subject, result.interval)
+        result = self._results[device_id] = Result(subject.standby_ref, subject.entities, wall_time(), evidence if evidence in ("live", "mirrored") else None, reason, failures)
+        self._plan(device_id, subject, result.interval, waits=plan.waits)
         self._update()

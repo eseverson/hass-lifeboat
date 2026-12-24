@@ -3,6 +3,7 @@
 import logging
 import re
 from collections.abc import Collection
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 import probatio as vol
@@ -129,25 +130,49 @@ def _order(item: dict[str, Any]) -> tuple[str, str]:
 # On the standby.
 
 
-@callback
-def async_apply(hass: HomeAssistant, items: list[Any]) -> tuple[list[str], list[str]]:
-    """Name what is here as the primary describes it. Returns the entity IDs to show, and the primary's IDs of the entities that are not here."""
-    entities = er.async_get(hass)
-    matter = _matter_entities(entities, async_fabric_id(hass))
-    missing: list[str] = []
+@dataclass
+class _Applied:
+    """What has come of a description so far."""
+
     # The registry IDs of the entities to show, which renaming does not change.
-    shown: list[str] = []
+    shown: list[str] = field(default_factory=list)
     # The entity ID each entity is to have, by registry ID.
-    renames: dict[str, str] = {}
+    renames: dict[str, str] = field(default_factory=dict)
+    # The primary's IDs of the entities that are not here.
+    missing: list[str] = field(default_factory=list)
+    # Those of the entities that stay shown although it cannot be told whether they are still here.
+    unchecked: list[str] = field(default_factory=list)
+    # Those of the entities that could not be applied.
+    failed: list[str] = field(default_factory=list)
+
+
+@callback
+def async_apply(hass: HomeAssistant, items: list[Any], shown: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Name what is here as the primary describes it. Returns the entity IDs to show, and the primary's IDs of the entities that are missing, and of those that only stay shown because Matter is still starting."""
+    entities, fabric = er.async_get(hass), async_fabric_id(hass)
+    matter = _matter_entities(entities, fabric, shown)
+    applied = _Applied()
     for item in items:
         try:
-            _apply_item(hass, _DEVICE(item), matter, missing, shown, renames)
+            _apply_item(hass, _DEVICE(item), fabric, matter, applied)
         # Whatever is wrong with one item must not keep the others from being applied.
         except Exception:
+            applied.failed += _described_ids(item)
             if _unreported(hass, "device", repr(item)):
                 _LOGGER.exception("Could not apply a device the primary described")
-    _rename(hass, renames)
-    return [entities.entities.get_entry(registry_id).entity_id for registry_id in shown], missing
+    _rename(hass, applied.renames)
+    # A device can fail after its entities have been applied.
+    done = {*applied.renames.values(), *applied.unchecked, *applied.missing}
+    missing = [*applied.missing, *(entity_id for entity_id in applied.failed if entity_id not in done)]
+    return [entities.entities.get_entry(registry_id).entity_id for registry_id in applied.shown], missing, applied.unchecked
+
+
+def _described_ids(item: Any) -> list[str]:
+    """The entity IDs in something the primary described, as far as they can be read."""
+    entities = item.get("entities") if isinstance(item, dict) else None
+    if not isinstance(entities, list):
+        return []
+    return [entity["entity_id"] for entity in entities if isinstance(entity, dict) and isinstance(entity.get("entity_id"), str)]
 
 
 @callback
@@ -190,30 +215,34 @@ def _unreported(hass: HomeAssistant, what: str, which: str) -> bool:
     return True
 
 
-def _matter_entities(entities: er.EntityRegistry, fabric: str | None) -> dict[tuple[str, int, str], er.RegistryEntry]:
-    """This instance's Matter entities by domain, node and key. The registry can still hold those of an earlier fabric, with the same node IDs."""
+def _matter_entities(entities: er.EntityRegistry, fabric: str | None, shown: list[str]) -> dict[tuple[str, int, str], er.RegistryEntry]:
+    """This instance's Matter entities by domain, node and key. The registry can still hold those of an earlier fabric, with the same node IDs. While the current one is unknown, only what is shown counts."""
     found = {}
     for entry in entities.entities.values():
-        if entry.platform == Kind.MATTER and (match := _MATTER_UNIQUE_ID.fullmatch(entry.unique_id)) and match[1].upper() == fabric:
+        if entry.platform != Kind.MATTER or (match := _MATTER_UNIQUE_ID.fullmatch(entry.unique_id)) is None:
+            continue
+        if match[1].upper() == fabric or (fabric is None and entry.entity_id in shown):
             found[entry.domain, int(match[2], 16), match[3]] = entry
     return found
 
 
-def _apply_item(hass: HomeAssistant, item: dict[str, Any], matter: dict[tuple[str, int, str], er.RegistryEntry], missing: list[str], shown: list[str], renames: dict[str, str]) -> None:
+def _apply_item(hass: HomeAssistant, item: dict[str, Any], fabric: str | None, matter: dict[tuple[str, int, str], er.RegistryEntry], applied: _Applied) -> None:
     if (kind := item["kind"]) not in _KINDS:
+        applied.failed += _described_ids(item)
         if _unreported(hass, "kind", kind):
             _LOGGER.warning("The primary describes devices of the kind %s, which this version does not know", kind)
         return
     node = int(item["standby_ref"][0]) if kind == Kind.MATTER else None
-    # Another device under that node ID must not get these names. Without any Matter entity there is nothing to guard, and Matter may not be running.
-    if node is not None and matter and async_is_other_device(hass, node, item["vendor_id"], item["product_id"], item["serial_number"], item["unique_id"]):
+    # Another device under that node ID must not get these names. While Matter is starting, nothing gets any.
+    if node is not None and fabric is not None and async_is_other_device(hass, node, item["vendor_id"], item["product_id"], item["serial_number"], item["unique_id"]):
         matter = {}
     device_ids: dict[str, None] = {}
     for described in item["entities"]:
         try:
-            entry = _apply_entity(hass, kind, node, _ENTITY(described), matter, missing, shown, renames)
+            entry = _apply_entity(hass, kind, node, _ENTITY(described), fabric, matter, applied)
         # One entity must not cost its device the name, the area and the other entities.
         except Exception:
+            applied.failed += _described_ids({"entities": [described]})
             if _unreported(hass, "entity", repr(described)):
                 _LOGGER.exception("Could not apply an entity the primary described")
             continue
@@ -224,9 +253,9 @@ def _apply_item(hass: HomeAssistant, item: dict[str, Any], matter: dict[tuple[st
 
 
 def _apply_entity(
-    hass: HomeAssistant, kind: str, node: int | None, described: dict[str, Any], matter: dict[tuple[str, int, str], er.RegistryEntry], missing: list[str], shown: list[str], renames: dict[str, str]
+    hass: HomeAssistant, kind: str, node: int | None, described: dict[str, Any], fabric: str | None, matter: dict[tuple[str, int, str], er.RegistryEntry], applied: _Applied
 ) -> er.RegistryEntry | None:
-    """Name one entity and note what else is to happen with it. None if it is not here."""
+    """Name one entity and note what else is to happen with it. None if it is not here, or stays as it is."""
     entities = er.async_get(hass)
     domain = split_entity_id(described["entity_id"])[0]
     if kind == Kind.MATTER:
@@ -234,16 +263,22 @@ def _apply_entity(
     else:
         entry = entities.async_get(entities.async_get_entity_id(domain, kind, described["key"]) or "")
     if entry is None:
-        missing.append(described["entity_id"])
+        applied.missing.append(described["entity_id"])
+        return None
+    if kind == Kind.MATTER and fabric is None:
+        # The primary may be gone before Matter is up, so the page must not lose the device over that.
+        if described["show"]:
+            applied.shown.append(entry.id)
+            applied.unchecked.append(described["entity_id"])
         return None
     changes: dict[str, Any] = {"name": described["name"], "icon": described["icon"], "area_id": _area_id(hass, described["area"])}
     # The page is to offer it. Home Assistant then reloads the config entry by itself; what a user disabled stays that way.
     if described["show"] and entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION:
         changes["disabled_by"] = None
     entities.async_update_entity(entry.entity_id, **changes)
-    renames[entry.id] = described["entity_id"]
+    applied.renames[entry.id] = described["entity_id"]
     if described["show"]:
-        shown.append(entry.id)
+        applied.shown.append(entry.id)
     return entry
 
 

@@ -37,7 +37,11 @@ class Household:
         self.joins = ["Lifeboat"]
         # Whether the standby says which pairing is its own, as every version but the first does.
         self.tells_index = True
-        server.replies.update({"lifeboat/adopt_matter": self._adopt, "lifeboat/release_matter": self._release, "lifeboat/find_matter": self._find, "lifeboat/test": self._test})
+        # What the standby's page shows, with the device each entity belongs to there, and which entities the standby does not have. By the primary's IDs.
+        self.page: dict[str, tuple[str, list[str]]] = {}
+        self.absent: set[str] = set()
+        commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "describe": self._describe, "test": self._test}
+        server.replies.update({f"lifeboat/{command}": reply for command, reply in commands.items()})
 
     @property
     def keeper(self) -> Keeper:
@@ -139,8 +143,42 @@ class Household:
     def _find(self, message: dict[str, Any]) -> dict[str, Any]:
         return self._answer(next((node_id for node_id, (device, _) in self.nodes.items() if device.info.uniqueID == message["unique_id"]), None))
 
+    @property
+    def _matter_runs(self) -> bool:
+        return self.server.replies["lifeboat/hello"]["matter_fabric"] is not None
+
+    def _describe(self, message: dict[str, Any]) -> dict[str, Any]:
+        held = [(item["kind"], item["standby_ref"]) for item in message["held"]]
+        page = {entity_id: device for entity_id, device in self.page.items() if device in held}
+        missing, unchecked = [], []
+        for item in message["devices"]:
+            device = (item["kind"], item["standby_ref"])
+            for entity in item["entities"]:
+                entity_id = entity["entity_id"]
+                if item["kind"] == Kind.MATTER and not self._matter_runs and entity_id in self.page:
+                    unchecked.append(entity_id)
+                elif entity_id in self.absent or (item["kind"] == Kind.MATTER and not self._matter_runs):
+                    missing.append(entity_id)
+                    continue
+                if entity["show"]:
+                    page[entity_id] = device
+        self.page = page
+        return {"missing": missing, "unchecked": unchecked}
+
     def _test(self, message: dict[str, Any]) -> dict[str, Any]:
-        if message["kind"] != Kind.MATTER:
-            return {"ok": True, "evidence": "mirrored"}
-        ok = int(message["standby_ref"][0]) in self.nodes
-        return {"ok": ok, "evidence": "live", **({} if ok else {"reason": "The standby got no answer from the device"})}
+        result = {"evidence": "live" if message["kind"] == Kind.MATTER else "mirrored"}
+        reason = self._why_not(message)
+        return {"ok": False, **result, "reason": reason} if reason else {"ok": True, **result, "confirmed": [entity["entity_id"] for entity in message.get("entities", ())]}
+
+    def _why_not(self, message: dict[str, Any]) -> str | None:
+        if message["kind"] == Kind.MATTER:
+            if not self._matter_runs:
+                return "Matter is not running on the standby"
+            if int(message["standby_ref"][0]) not in self.nodes:
+                return "The standby got no answer from the device"
+        for entity in message.get("entities", ()):
+            if entity["entity_id"] in self.absent:
+                return f"The standby does not have {entity['entity_id']}"
+            if entity["entity_id"] not in self.page:
+                return f"Not on the standby's page: {entity['entity_id']}"
+        return None

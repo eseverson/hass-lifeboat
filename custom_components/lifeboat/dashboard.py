@@ -113,6 +113,12 @@ class LifeboatDashboard(LovelaceConfig):
 
 
 @callback
+def async_has_dashboard(hass: HomeAssistant) -> bool:
+    """Whether the page is there, and not something else in its place."""
+    return isinstance(hass.data[LOVELACE_DATA].dashboards.get(URL_PATH), LifeboatDashboard)
+
+
+@callback
 def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
     """Add the page to the sidebar, and keep it current until the entry is unloaded."""
     dashboards = hass.data[LOVELACE_DATA].dashboards
