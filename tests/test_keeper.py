@@ -29,6 +29,7 @@ from .household import Household
 
 STORE = "lifeboat.primary"
 NAME = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
+NAME_TAKEN = "The device already has a pairing with the standby's name. If that is left over from a standby that no longer exists, remove it under Manage fabrics on the device's page, otherwise give the standby a unique name (Settings > System > General) and restart it"
 OWN_FABRIC = "00000000000000AA"
 MINUTES = 60
 DAY = 86400
@@ -43,7 +44,9 @@ async def test_pairing_stores_the_node_and_the_new_index(house: Household, hass_
     assert house.keeper.problems == {}
     assert house.client.made("open_commissioning_window") == [(15, 300)]
     assert house.sent("adopt_matter") == [{"token": CODE}]
-    assert house.sent("find_matter") == []
+    # It could have had the device already.
+    assert house.server.types().index("find_matter") < house.server.types().index("adopt_matter")
+    assert len(house.sent("find_matter")) == 1
     assert hass_storage[STORE]["data"] == {
         "matter_fabric": "0000000000000ABC",
         "adopted": {lock: {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": False}},
@@ -140,7 +143,7 @@ async def test_a_record_keeps_its_node_if_the_standby_does_not_find_the_device(h
     await house.start()
     house.nodes.clear()
     await house.later(11 * MINUTES)
-    await until(lambda: house.sent("find_matter"))
+    await until(lambda: len(house.sent("find_matter")) == 2)
     await house.keeper.reconcile()
     assert house.keeper.adopted == {lock: house.record(lock, "7")}
 
@@ -151,7 +154,7 @@ async def test_a_late_label_on_another_pairing_completes_nothing(house: Househol
     await house.start()
     house.labels(lock)[4] = "Lifeboat"
     await house.later(11 * MINUTES)
-    await until(lambda: len(house.sent("find_matter")) == 1)
+    await until(lambda: len(house.sent("find_matter")) == 2)
     await house.keeper.reconcile()
     assert house.keeper.adopted == {lock: house.record(lock, "7")}
 
@@ -271,7 +274,7 @@ async def test_a_name_already_on_the_device_is_refused(house: Household, labels:
     if known:
         house.nodes[9] = (house.node(lock).device, 1)
     await house.start()
-    assert house.keeper.problems == {lock: NAME}
+    assert house.keeper.problems == {lock: NAME_TAKEN}
     assert house.keeper.adopted == {}
     assert house.labels(lock) == labels
     assert house.client.made("open_commissioning_window") == []
@@ -280,9 +283,13 @@ async def test_a_name_already_on_the_device_is_refused(house: Household, labels:
 async def test_a_name_that_belongs_to_another_controller_is_refused(house: Household) -> None:
     lock = house.add(labels={1: "Lifeboat", 3: "noir"})
     await house.start()
-    assert house.keeper.problems == {lock: NAME}
+    assert house.keeper.problems == {lock: NAME_TAKEN}
     assert house.keeper.adopted == {}
     assert house.client.made("open_commissioning_window") == []
+    # It was a leftover, and the user has removed it.
+    del house.labels(lock)[1]
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {lock: house.record(lock, "7", 1)}
 
 
 async def test_recovery_never_takes_the_pairing_of_a_namesake(house: Household) -> None:
@@ -356,11 +363,40 @@ async def test_a_lost_reply_is_not_paired_twice(house: Household) -> None:
     await until(lambda: lock in house.keeper.problems)
     # It connected at once, but the standby may still be pairing.
     await house.keeper.reconcile()
-    assert house.sent("find_matter") == []
+    assert len(house.sent("find_matter")) == 1
     await house.later(11 * MINUTES)
     await until(lambda: lock in house.keeper.adopted)
     assert house.keeper.adopted == {lock: house.record(lock, "7", 2)}
     assert len(house.sent("adopt_matter")) == 1
+
+
+@pytest.mark.parametrize("tells_index", [True, False])
+async def test_a_lost_reply_is_not_paired_twice_while_the_device_lacks_the_name(house: Household, tells_index: bool) -> None:
+    lock = house.add()
+    house.tells_index = tells_index
+    house.joins = [""]
+    adopt = house.server.replies["lifeboat/adopt_matter"]
+    house.server.replies["lifeboat/adopt_matter"] = lambda message: adopt(message) and "matter_failed"
+    await house.start()
+    assert (house.keeper.adopted, house.labels(lock)) == ({}, {1: "Google", 2: "", 3: "noir"})
+    await house.later(11 * MINUTES)
+    await until(lambda: lock in house.keeper.adopted)
+    # A release can clean up from now on.
+    assert house.keeper.adopted == {lock: house.record(lock, "7")}
+    house.labels(lock)[2] = "Lifeboat"
+    await house.later(11 * MINUTES)
+    await until(lambda: house.keeper.adopted == {lock: house.record(lock, "7", 2)})
+    assert len(house.sent("adopt_matter")) == 1
+    assert len(house.client.made("open_commissioning_window")) == 1
+
+
+async def test_a_device_that_was_reset_is_paired_again(house: Household) -> None:
+    lock = house.add(labels={3: "noir"})
+    # The standby still has it from before.
+    house.nodes[9] = (house.node(lock).device, None)
+    await house.start()
+    assert house.keeper.adopted == {lock: house.record(lock, "10", 1)}
+    assert house.keeper.problems == {}
 
 
 async def test_no_device_is_opened_to_pairing_while_the_standby_is_gone(house: Household) -> None:
@@ -749,7 +785,8 @@ async def test_a_begun_release_that_the_standby_refuses_keeps_the_device_from_be
     house.label(lock, True)
     await house.keeper.reconcile()
     assert "matter_failed" in house.keeper.problems[lock]
-    assert house.sent("find_matter") == []
+    # Only the one before the pairing.
+    assert len(house.sent("find_matter")) == 1
     assert house.keeper.adopted == {lock: house.record(lock, "7", 2, releasing=True)}
 
 

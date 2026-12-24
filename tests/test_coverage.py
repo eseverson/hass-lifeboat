@@ -1088,6 +1088,7 @@ async def test_an_answer_about_an_earlier_state_is_followed_by_another_test(hous
 async def test_a_pairing_removed_by_hand_ends_the_coverage(house: Household) -> None:
     lock = await start_covered(house)
     house.server.replies["lifeboat/adopt_matter"] = "matter_failed"
+    house.nodes.clear()
     await house.remove_orphaned(lock)
     assert verdict(house) == (False, "Waiting to be paired")
     await house.later(15 * MINUTES + 1)

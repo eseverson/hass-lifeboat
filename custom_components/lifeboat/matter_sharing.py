@@ -25,6 +25,7 @@ LAST_SLOT_ISSUE: Final = "last_slot"
 NO_SLOT_ISSUE: Final = "no_slot"
 
 REASON_NAME: Final = "Give the standby Home Assistant a unique name (Settings > System > General) and restart it"
+REASON_NAME_TAKEN: Final = "The device already has a pairing with the standby's name. If that is left over from a standby that no longer exists, remove it under Manage fabrics on the device's page, otherwise give the standby a unique name (Settings > System > General) and restart it"
 REASON_NO_NAME: Final = "The standby's Matter server has not said its name yet"
 REASON_LAST_SLOT: Final = "Only the last pairing slot is free: confirm in Repairs that the standby may take it"
 REASON_NO_SLOT: Final = "No pairing slot is free: remove a controller you no longer use from the device"
@@ -189,26 +190,31 @@ class MatterSharing(ABC):
         if not label:
             raise Refused(REASON_NAME)
         pairings = await async_pairings(self.hass, device_id)
-        if device_id not in self.adopted and label not in pairings.labels.values():
-            index = await self._pair(device_id, label, pairings)
+        if (identity := async_identity(self.hass, device_id)) is None:
+            raise MatterFailed("The device did not say what it is")
+        # The label alone does not tell: it reaches the device some time after the pairing, and another controller can have the same.
+        found = await self._call_matter("lifeboat/find_matter", **identity)
+        # What a device that was reset had before does not count.
+        is_there = found.get("node_id") is not None and pairings.labels.keys() != {pairings.own}
+        if device_id in self.adopted or is_there:
+            index = await self._recover(device_id, label, pairings, identity, found)
+        elif label in pairings.labels.values():
+            raise Refused(REASON_NAME_TAKEN)
         else:
-            index = await self._recover(device_id, label, pairings)
+            index = await self._pair(device_id, label, pairings, identity)
         if index is None:
             raise MatterFailed(REASON_UNCLEAR)
         self._show_slots(device_id, SlotDecision.OK)
         await self._async_record(device_id, replace(self.adopted[device_id], fabric_index=index, fabric_label=label))
 
-    async def _recover(self, device_id: str, label: str, pairings: Pairings) -> int | None:
-        """Find the pairing made when a reply was lost, before this server lost its records, or without learning its index. Pairing again would take another slot."""
-        if (identity := async_identity(self.hass, device_id)) is None:
-            raise MatterFailed("The device did not say what it is")
-        reply = await self._call_matter("lifeboat/find_matter", **identity)
-        index = self._standby_index(reply, pairings, label)
-        node_id = reply.get("node_id")
+    async def _recover(self, device_id: str, label: str, pairings: Pairings, identity: dict[str, Any], found: dict[str, Any]) -> int | None:
+        """Take over the pairing made when a reply was lost, before this server lost its records, or without learning its index. Pairing again would take another slot."""
+        index = self._standby_index(found, pairings, label)
+        node_id = found.get("node_id")
         if device_id not in self.adopted:
             # A standby that does not tell its index leaves only the label to go by, which has to be unmistakable.
-            if node_id is None or (index is None and "fabric_index" not in reply):
-                raise Refused(REASON_NAME)
+            if index is None and "fabric_index" not in found and label in pairings.labels.values():
+                raise Refused(REASON_NAME_TAKEN)
             await self._async_record(device_id, Adopted(Kind.MATTER, [str(node_id)], identity=identity))
         elif node_id is not None:
             # The index belongs to the node the standby has now, so a release has to name that one.
@@ -223,7 +229,7 @@ class MatterSharing(ABC):
         index = reply["fabric_index"]
         return index if may_remove(pairings, Adopted(Kind.MATTER, [], index, label)) else None
 
-    async def _pair(self, device_id: str, label: str, before: Pairings) -> int | None:
+    async def _pair(self, device_id: str, label: str, before: Pairings, identity: dict[str, Any]) -> int | None:
         """Pair the standby with a device that has room for it."""
         decision = slots(*await async_slots(self.hass, device_id))
         if decision is SlotDecision.LAST and device_id in self._last_slot:
@@ -232,7 +238,6 @@ class MatterSharing(ABC):
         if decision is not SlotDecision.OK:
             raise Refused(REASON_LAST_SLOT if decision is SlotDecision.LAST else REASON_NO_SLOT)
 
-        identity = async_identity(self.hass, device_id)
         code = await async_open_window(self.hass, device_id)
         reply = await self._call_matter("lifeboat/adopt_matter", timeout=PAIRING_TIMEOUT, token=code)
         if (node_id := reply.get("node_id")) is None:
