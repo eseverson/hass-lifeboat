@@ -1,0 +1,20 @@
+"""Constants for Lifeboat."""
+
+from typing import Final
+
+DOMAIN: Final = "lifeboat"
+DEFAULT_LABEL: Final = "critical"
+DASHBOARD_PATH: Final = "/lifeboat"
+FABRIC_LABEL: Final = "Lifeboat"
+
+# Both instances speak this; they may be months apart, so it only changes on an incompatible change.
+PROTOCOL: Final = 1
+
+# All in seconds.
+HEARTBEAT_INTERVAL: Final = 30
+DOWN_AFTER: Final = 180
+# A primary that announced its shutdown is probably restarting or updating.
+GRACE_AFTER_GOODBYE: Final = 600
+# After a power cut the standby boots well before the primary does.
+STARTUP_GRACE: Final = 600
+LINK_BROKEN_AFTER: Final = 900
