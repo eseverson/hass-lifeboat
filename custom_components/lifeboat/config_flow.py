@@ -21,7 +21,6 @@ _ERROR_CODES = {"unauthorized": "not_admin", "unknown_command": "lifeboat_missin
 
 
 def _standby_schema(hass: HomeAssistant) -> vol.Schema:
-    # notify.send_message needs a target entity, so it cannot be called the way alerts are sent.
     actions = sorted(f"notify.{name}" for name in hass.services.async_services_for_domain("notify") if name != "send_message")
     return vol.Schema(
         {
@@ -33,7 +32,8 @@ def _standby_schema(hass: HomeAssistant) -> vol.Schema:
 
 def _standby_errors(user_input: dict[str, Any]) -> dict[str, str]:
     # The selector takes typed values, and anything else would fail only when an alert is due.
-    if all(re.fullmatch(r"notify\.[a-z0-9_]+", action) for action in user_input[CONF_NOTIFY_ACTIONS]):
+    # notify.send_message needs a target entity, so it cannot deliver an alert.
+    if all(re.fullmatch(r"notify\.(?!send_message$)[a-z0-9_]+", action) for action in user_input[CONF_NOTIFY_ACTIONS]):
         return {}
     return {CONF_NOTIFY_ACTIONS: "invalid_notify_action"}
 

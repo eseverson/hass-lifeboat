@@ -11,7 +11,7 @@ from itertools import count
 from typing import Any, Self
 
 import aiohttp
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.const import CONF_TOKEN, CONF_URL
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
@@ -299,6 +299,9 @@ class StandbyLink:
             self._cancel_unreachable()
             self._cancel_unreachable = None
         ir.async_delete_issue(self.hass, DOMAIN, UNREACHABLE_ISSUE)
+        # The token works again, so there is nothing left to sign in to.
+        for flow in list(self.entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})):
+            self.hass.config_entries.flow.async_abort(flow["flow_id"])
         if self.info.protocol == PROTOCOL:
             ir.async_delete_issue(self.hass, DOMAIN, PROTOCOL_ISSUE)
         else:

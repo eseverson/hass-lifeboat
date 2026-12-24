@@ -296,9 +296,13 @@ async def test_a_token_that_becomes_valid_again_reconnects(hass: HomeAssistant, 
     server.token = "another"
     link = await set_up(hass, primary_entry)
     await until(lambda: pauses.lengths)
+    await until(lambda: reauth_flows(hass))
     server.token = TOKEN
     await pauses.end()
     await until(lambda: link.connected and "heartbeat" in server.types())
+    # Nothing is left to sign in to, so neither the flow nor its repair issue stays.
+    assert not reauth_flows(hass)
+    assert ir.async_get(hass).async_get_issue("homeassistant", f"config_entry_reauth_{DOMAIN}_{primary_entry.entry_id}") is None
 
 
 async def test_a_protocol_mismatch_keeps_only_heartbeats(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
@@ -337,4 +341,3 @@ async def test_on_connected(hass: HomeAssistant, link: StandbyLink, server: Fake
     assert not removed
     assert link.connected
     assert [record for record in caplog.records if record.levelno == logging.ERROR and record.exc_info and "broken callback" in str(record.exc_info[1])]
-    caplog.clear()
