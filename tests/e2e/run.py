@@ -625,8 +625,18 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     await switch_lock("unlock", "unlocked", watch_primary=False)
     await switch_lock("lock", "locked", watch_primary=False)
     if page:
+        since = re.search(r"since (\d\d:\d\d)", notifications.received[count]["message"] if len(notifications.received) > count else "")
+        outage = f"Home is down since {since[1] if since else '??'}. These controls still work without it."
+        await page.shows("ha-alert", outage, "the open page turns to the alert by itself, with the time of the notification")
         await page.shot("down")
+        await page.check_widths()
+        await page.wide("down")
         await page.operate_while_down()
+        log("--- Restarting the standby during the outage")
+        await host.arun(f"docker restart {PREFIX}-ha-standby", timeout=600)
+        require(await standby.state_is("binary_sensor.lifeboat_primary", "off", 300), "the restarted standby still has the primary down")
+        await page.open()
+        await page.shows("ha-alert", outage, "and the page still gives the start of the outage")
     await asyncio.sleep(max(30, down_after / 2))
     check(notifications.titles(count) == ["Home is down"], "exactly one alert while down", notifications.titles(count))
     if received := notifications.received[count:]:
@@ -637,6 +647,9 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     await host.arun(f"docker start {PREFIX}-ha-primary")
     check(await until(lambda: alerted("Home is back", count), 400), "a 'back' message arrives", notifications.titles(count))
     check(await standby.state_is("binary_sensor.lifeboat_primary", "on", 10), "standby shows the primary as up")
+    if page:
+        await page.shows("hui-tile-card", "Connected", "the open page turns back to the tile by itself")
+        check(await page.page.locator("ha-alert").count() == 0, "and the alert is gone")
     await asyncio.sleep(down_after + 30)
     check(notifications.titles(count) == ["Home is back"], "exactly one 'back' message, and nothing after it", notifications.titles(count))
     check(await primary.state_is(LIGHT["entity_id"], "off", 120), "primary has the light again")
@@ -715,9 +728,40 @@ class Page:
         return self.page
 
     async def shot(self, name: str) -> None:
-        page = await self.open()
-        await page.screenshot(path=self.directory / f"page-{name}.png", full_page=True)
-        log(f"      screenshot page-{name}.png")
+        await self.open()
+        await self.capture(name)
+
+    async def capture(self, name: str, full_page: bool = True) -> None:
+        """Screenshot the page as it is, in light and dark."""
+        for scheme, suffix in (("dark", "-dark"), ("light", "")):
+            await self.page.emulate_media(color_scheme=scheme)
+            await asyncio.sleep(1)
+            await self.page.screenshot(path=self.directory / f"page-{name}{suffix}.png", full_page=full_page)
+        log(f"      screenshot page-{name}.png, also dark")
+
+    async def wide(self, name: str) -> None:
+        await self.page.set_viewport_size({"width": 1400, "height": 860})
+        await asyncio.sleep(2)
+        await self.page.screenshot(path=self.directory / f"page-{name}-wide.png")
+        await self.page.set_viewport_size({"width": 400, "height": 860})
+        await asyncio.sleep(2)
+
+    async def shows(self, selector: str, text: str, what: str) -> None:
+        """Whether the open page comes to show this by itself, without being loaded again."""
+        try:
+            await self.page.locator(selector).filter(has_text=text).first.wait_for(timeout=30000)
+        except Exception as err:  # Playwright's own timeout, which is not imported where there is no browser.
+            check(False, what, type(err).__name__)
+        else:
+            check(True, what)
+
+    async def check_widths(self) -> None:
+        widths = [round((await tile.bounding_box())["width"]) for tile in await self.page.locator("hui-tile-card:visible").all()]
+        check(widths and min(widths) > 340, "every tile takes the width of the phone", widths)
+
+    async def check_question(self, question: str) -> None:
+        check(await self.page.get_by_text(question, exact=True).is_visible(), f"the dialog asks '{question}'")
+        check(await self.page.get_by_text("Are you sure").count() == 0, "and does not also ask 'Are you sure'")
 
     def tile(self, name: str):
         return self.page.locator("hui-tile-card:visible").filter(has_text=name).first
@@ -729,27 +773,30 @@ class Page:
         return await self.page.get_by_role("button", name="Cancel").is_visible()
 
     async def answer(self, name: str) -> None:
-        await self.page.get_by_role("button", name=name).tap()
+        await self.page.get_by_role("button", name=name, exact=True).tap()
         await asyncio.sleep(2)
 
     async def operate(self, devices: Devices, primary: HomeAssistant) -> None:
         await self.shot("up")
+        await self.check_widths()
+        await self.wide("up")
         standby = self.standby
 
         sent = len(devices.commands)
         asked = await self.tap(LOCK["name"])
         check(asked, "tapping the locked lock asks for confirmation")
         if asked:
-            await self.page.screenshot(path=self.directory / "page-confirm-unlock.png")
+            await self.check_question(f"Unlock {LOCK['name']}?")
+            await self.capture("confirm-unlock", full_page=False)
             await self.answer("Cancel")
-            # Had Cancel unlocked, the next tap would not ask and there would be no OK to tap.
+            # Had Cancel unlocked, the next tap would not ask and there would be no button to confirm with.
             check(devices.commands[sent:] == [], "canceling sends nothing", devices.commands[sent:])
             await self.tap(LOCK["name"])
-            await self.answer("OK")
+            await self.answer("Unlock")
         check(await standby.state_is(LOCK["entity_id"], "unlocked", 15), "confirming unlocks")
         # Had the canceled dialog sent anything, it would be here before the confirmed one's.
         check(devices.commands[sent:] == [("e2e/lock/set", "UNLOCK")], "one command in all, so canceling sent none", devices.commands[sent:])
-        await self.page.screenshot(path=self.directory / "page-unlocked.png", full_page=True)
+        await self.capture("unlocked")
         check(not await self.tap(LOCK["name"]), "locking does not ask")
         check(await standby.state_is(LOCK["entity_id"], "locked", 15), "one tap locks")
 
@@ -757,10 +804,11 @@ class Page:
         asked = await self.tap(BUTTON["name"])
         check(asked, "tapping the button asks for confirmation")
         if asked:
-            await self.page.screenshot(path=self.directory / "page-confirm-button.png")
+            await self.check_question(f"Press {BUTTON['name']}?")
+            await self.capture("confirm-button", full_page=False)
             await self.answer("Cancel")
             await self.tap(BUTTON["name"])
-            await self.answer("OK")
+            await self.answer("Press")
 
         async def pressed():
             return devices.presses() == presses + 1
@@ -769,7 +817,7 @@ class Page:
 
         check(not await self.tap(LIGHT["name"]), "the light does not ask")
         check(await standby.state_is(LIGHT["entity_id"], "on", 15), "one tap turns the light on")
-        await self.page.screenshot(path=self.directory / "page-light-on.png", full_page=True)
+        await self.capture("light-on")
         await self.tap(LIGHT["name"])
         check(await standby.state_is(LIGHT["entity_id"], "off", 15), "another tap turns it off")
 
