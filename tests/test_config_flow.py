@@ -1,5 +1,10 @@
 """Tests for the config and options flows."""
 
+import ast
+import json
+from collections import defaultdict
+from pathlib import Path
+
 import probatio
 import pytest
 from homeassistant.core import HomeAssistant
@@ -7,6 +12,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
+from custom_components.lifeboat import config_flow
 from custom_components.lifeboat.const import DOMAIN
 
 from .fake_standby import TOKEN, FakeStandby, until
@@ -209,3 +215,43 @@ async def test_reconfigure_changes_everything_but_the_token(hass: HomeAssistant,
 async def test_a_standby_cannot_be_reconfigured(hass: HomeAssistant, standby: MockConfigEntry) -> None:
     result = await standby.start_reconfigure_flow(hass)
     assert (result["type"], result["reason"]) == (FlowResultType.ABORT, "standby_reconfigure")
+
+
+def test_every_step_error_and_abort_reason_has_a_string() -> None:
+    component = Path(config_flow.__file__).parent
+    strings = json.loads((component / "strings.json").read_text())
+    assert strings == json.loads((component / "translations" / "en.json").read_text())
+
+    # Read from the source, so that a new one cannot be forgotten.
+    produced: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for top in ast.parse(Path(config_flow.__file__).read_text()).body:
+        flows = {"StandbyOptionsFlow": ["options"], "_standby_errors": ["config", "options"]}.get(getattr(top, "name", ""), ["config"])
+        for function in ast.walk(top):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            found: dict[str, set[str]] = defaultdict(set)
+            for node in ast.walk(function):
+                match node:
+                    case ast.keyword(arg="step_id", value=ast.Constant(value=str(step))):
+                        found["step"].add(step)
+                    case ast.Call(func=ast.Attribute(attr="_show_primary_form"), args=[ast.Constant(value=str(step)), *_]):
+                        found["step"].add(step)
+                    case ast.keyword(arg="reason", value=ast.Constant(value=str(reason))):
+                        found["abort"].add(reason)
+                    case ast.Call(func=ast.Attribute(attr="async_update_reload_and_abort")):
+                        found["abort"].add("reconfigure_successful" if function.name == "async_step_reconfigure" else "reauth_successful")
+                    case ast.Dict(values=values):
+                        found["error"].update(value.value for value in values if function.name.startswith(("async_step", "_standby_errors")) and isinstance(value, ast.Constant))
+                    case ast.Assign(targets=[ast.Subscript(value=ast.Name(id="errors"))], value=ast.Constant(value=str(error))):
+                        found["error"].add(error)
+                    case ast.Return(value=value) if function.name == "_async_check_standby":
+                        found["error"].update(part.value for part in ast.walk(value) if isinstance(part, ast.Constant) and isinstance(part.value, str) and part.value in {"invalid_auth", "cannot_connect", "protocol"})
+            for flow in flows:
+                for section, keys in found.items():
+                    produced[flow, section] |= keys
+    produced["config", "error"] |= set(config_flow._ERROR_CODES.values())  # noqa: SLF001
+
+    assert produced["config", "step"] >= {"primary", "standby", "reconfigure", "reauth_confirm", "user"}
+    assert produced["config", "abort"] == {"standby_reconfigure", "reauth_successful", "reconfigure_successful"}
+    for (flow, section), keys in produced.items():
+        assert keys <= set(strings[flow].get(section, {})), (flow, section)
