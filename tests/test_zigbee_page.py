@@ -39,7 +39,7 @@ from .test_zigbee import ENTRY_ID, network
 
 DAY = 24 * HOUR
 NAME = "Kitchen Sink Water"
-GIVEN_UP = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
+GIVEN_UP = "Lifeboat has failed several times to use the Zigbee radio and has stopped trying."
 CLOSED = "Last reason: The Zigbee radio at 192.0.2.9 has closed the connection: something else may be using it."
 IN_USE = "Something else may be using it."
 BEFORE_RETRY = 'Make sure that the main server is really down, then press "Try again".'

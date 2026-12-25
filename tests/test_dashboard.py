@@ -819,7 +819,7 @@ async def test_the_warning_once_it_has_given_up(hass: HomeAssistant, standby: Mo
     stopped = ZigbeeView(holding=False, warning=reason, given_up=True, made=at("2026-12-23 14:05"))
     card, button = under_the_alert(build(hass, [], "noir", status=Status.DOWN, zigbee=stopped))
     assert alert(hass, card, "warning") == (
-        f"Lifeboat has lost the Zigbee radio several times and has stopped trying. {last} "
+        f"Lifeboat has failed several times to use the Zigbee radio and has stopped trying. {last} "
         'Make sure that the main server is really down, then press "Try again".'
     )
     assert button == {

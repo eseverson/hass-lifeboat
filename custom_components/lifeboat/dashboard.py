@@ -34,10 +34,14 @@ EMPTY = 'Nothing is set up yet. On the main server, give your devices the label 
 TOGGLED = {"fan", "light", "switch"}
 PRESSED = {"button", "input_button"}
 ZIGBEE = "zha"
+NOT_AVAILABLE_YET = "Not available yet"
+NOT_AVAILABLE = "Not available"
 # Also true while the standby waits to be sure that the primary is away, and between two attempts.
 TAKING_OVER = "The standby is trying to take over the Zigbee radio. That can take a few minutes."
 NOT_IN_COPY = "These devices are not in the standby's copy of the Zigbee network."
-STOPPED_TRYING = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
+# ZHA may never have started.
+STOPPED_TRYING = "Lifeboat has failed several times to use the Zigbee radio and has stopped trying."
+LAST_REASON = "Last reason:"
 IN_USE = "Something else may be using it."
 BEFORE_RETRY = 'Make sure that the main server is really down, then press "Try again".'
 RETRY = f"{DOMAIN}.{RETRY_ZIGBEE_TAKEOVER}"
@@ -153,7 +157,7 @@ def _zigbee_cards(view: ZigbeeView, shown: bool) -> list[dict[str, Any]]:
     cards = []
     if view.given_up:
         # After a restart the reason is not known any more.
-        reason = f"Last reason: {_literal(view.warning)}." if view.warning else IN_USE
+        reason = f"{LAST_REASON} {_literal(view.warning)}." if view.warning else IN_USE
         cards.append(_alert("warning", f"{STOPPED_TRYING} {reason} {BEFORE_RETRY}"))
         cards.append({"type": "button", "name": "Try again", "icon": "mdi:refresh", "tap_action": {"action": "perform-action", "perform_action": RETRY}, "grid_options": FULL_WIDTH})
     elif view.warning:
@@ -172,10 +176,10 @@ def _waiting_cards(hass: HomeAssistant, devices: list[tuple[er.RegistryEntry, st
     if status is not Status.DOWN:
         return [{"type": "heading", "heading": f"Also available while {primary_name or 'the main server'} is down"}, names]
     if view and not (view.holding or view.warning or view.given_up):
-        return [{"type": "heading", "heading": "Not available yet"}, _text(TAKING_OVER), names]
+        return [{"type": "heading", "heading": NOT_AVAILABLE_YET}, _text(TAKING_OVER), names]
     # ZHA runs here without them. If it does have one of them, that is not why.
     are_missing = view and view.holding and all(async_is_missing(hass, entry) for entry, _, _ in devices)
-    return [{"type": "heading", "heading": "Not available"}, *([_text(NOT_IN_COPY)] if are_missing else []), names]
+    return [{"type": "heading", "heading": NOT_AVAILABLE}, *([_text(NOT_IN_COPY)] if are_missing else []), names]
 
 
 def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: Status = Status.UNKNOWN, since: float | None = None, zigbee: ZigbeeView | None = None) -> dict[str, Any]:

@@ -243,7 +243,7 @@
     },
     "retry_zigbee_takeover": {
       "name": "Retry Zigbee takeover",
-      "description": "Run this on the standby. It tries again at once to take over the Zigbee radio in an outage, even if it has stopped trying because it kept losing the radio. It fails while the standby sees the main server running, or gets no answer from the router. If the main server is running where the standby cannot see it, each attempt can interrupt its Zigbee devices for a moment."
+      "description": "Run this on the standby. It tries again at once to take over the Zigbee radio in an outage, even if it has stopped trying after several failures. It fails while the standby sees the main server running, or gets no answer from the router. If the main server is running where the standby cannot see it, each attempt can interrupt its Zigbee devices for a moment."
     },
     "send_test_alert": {
       "name": "Send test alert",

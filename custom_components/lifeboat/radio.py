@@ -281,12 +281,12 @@ class Radio:
 
     @callback
     def _note_obstacle(self, probe: Probe | None) -> None:
-        """Note what keeps the standby from trying to get the radio while the primary is down. It counts once two looks in a row agree, because a router can miss an answer."""
+        """Note what keeps the standby from trying to get the radio while the primary is down. It counts once two looks in a row agree, because a router can miss an answer. An attempt that is under way looks for the router itself, before ZHA is enabled."""
         found = None
         if self._is_wanted() and probe is not None:
             if probe.primary_port_open:
                 found = _PORT_OPEN
-            elif not probe.router_ok:
+            elif not probe.router_ok and not _running(self._attempt):
                 found = _NO_ROUTER
             elif async_is_stopping(self.hass):
                 found = _STILL_STOPPING

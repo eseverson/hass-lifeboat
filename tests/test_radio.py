@@ -364,6 +364,28 @@ async def test_with_the_radio_the_router_does_not_matter(scene: Scene, world: Wo
     assert scene.runner.holding and scene.runner.warning is None
 
 
+async def test_during_an_attempt_the_router_does_not_matter(scene: Scene, world: World) -> None:
+    """The primary was seen to be away right before ZHA was enabled, and nothing stops ZHA after that."""
+    scene.zha.loads = 60
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.zha.starts, 300)
+    world.open_hosts.discard("router.test")
+    for _ in range(11):
+        await scene.clock.advance(5)
+        assert (scene.runner.warning, scene.runner.holding) == (None, False)
+    await scene.clock.until(lambda: scene.runner.holding, 30)
+    assert scene.zha.starts == 1
+
+
+async def test_during_an_attempt_the_port_does(scene: Scene, world: World) -> None:
+    scene.zha.loads = 60
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.zha.starts, 300)
+    world.open_hosts.add("primary.test")
+    await scene.clock.advance(11)
+    assert scene.is_off and scene.runner.warning == PORT_OPEN
+
+
 async def test_one_look_alone_changes_nothing_that_is_said(scene: Scene) -> None:
     """A router can miss an answer."""
     scene.radio.probed = ConnectionRefusedError()
