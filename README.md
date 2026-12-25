@@ -12,7 +12,7 @@ You run a second, small Home Assistant (the *standby*) on separate hardware, suc
 </p>
 
 > [!NOTE]
-> Lifeboat is at an early stage. It passes end-to-end tests with simulated devices, and its method of pairing Matter devices has been tried with a real light and a real door lock. The Zigbee takeover has only been tried with a simulated radio. Lifeboat has not yet been through a real outage.
+> Lifeboat is at an early stage. It passes end-to-end tests with simulated devices, and its method of pairing Matter devices has been tried with a real light and a real door lock. The Zigbee takeover has been tried with a real radio (SMLIGHT SLZB-06M) while the main server was shut down for 17 minutes. Lifeboat has not yet been through a crash or a power cut of the main server.
 
 ## What happens in an outage
 
