@@ -3,14 +3,17 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
-from homeassistant.core import CoreState, HomeAssistant, ServiceCall
+from homeassistant.core import CoreState, HomeAssistant, ServiceCall, callback
+from homeassistant.helpers.entity_platform import EntityPlatform, async_get_platforms
 from homeassistant.setup import async_set_domains_to_be_loaded, async_setup_component
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -20,7 +23,7 @@ from custom_components.lifeboat.watch import Watcher
 from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, async_prepare, pack, store
 
 from .conftest import World
-from .fake_zigbee import SECONDS, Clock, FakePrimary, FakeRadio, Second, StandbyZHA
+from .fake_zigbee import SECONDS, Clock, FakePrimary, FakeRadio, Hosts, Second, StandbyZHA
 from .test_zigbee import DATA, ENTRY_ID, db, network
 
 STORE = "lifeboat.standby"
@@ -102,6 +105,20 @@ class Scene:
         assert await self.clock.run(self.hass.config_entries.async_reload(self.lifeboat.entry_id))
 
 
+@contextmanager
+def without_power(world: World) -> Iterator[None]:
+    """A computer that is off refuses nothing, it just does not answer, and that takes a while to find out."""
+
+    async def tcp_open(host: str, port: int, timeout: float = 5) -> bool:
+        if host not in world.open_hosts:
+            await asyncio.sleep(timeout)
+            return False
+        return True
+
+    with patch("custom_components.lifeboat.watch.tcp_open", tcp_open), patch("custom_components.lifeboat.outbox.tcp_open", tcp_open):
+        yield
+
+
 @pytest.fixture
 async def stage(hass: HomeAssistant, world: World, second: Second) -> AsyncIterator[Scene]:
     """The house before anything has happened. Lifeboat is not running on the standby yet."""
@@ -117,6 +134,7 @@ async def stage(hass: HomeAssistant, world: World, second: Second) -> AsyncItera
     world.open_hosts.discard("primary.test")
     with Clock(hass, world) as clock:
         radio = FakeRadio(second, lambda: clock.now)
+        world.open_hosts = Hosts(world.open_hosts, radio)
         zha = StandbyZHA(radio)
         scene = Scene(hass, clock, radio, zha, lifeboat, phone)
         scene.primary = FakePrimary(world, radio, lambda: scene.watcher)
@@ -261,15 +279,8 @@ async def test_only_one_attempt_at_a_time(scene: Scene) -> None:
 
 @pytest.mark.parametrize("after", [0, 1, 2, 3, 4])
 async def test_looks_that_overlap(scene: Scene, world: World, after: int) -> None:
-    """A server without power refuses nothing, it just does not answer. That takes as long to find out as there is between two looks."""
-
-    async def tcp_open(host: str, port: int, timeout: float = 5) -> bool:
-        if host not in world.open_hosts:
-            await asyncio.sleep(timeout)
-            return False
-        return True
-
-    with patch("custom_components.lifeboat.watch.tcp_open", tcp_open):
+    """To find out that a server has no power takes as long as there is between two looks."""
+    with without_power(world):
         await scene.outage()
         await scene.clock.advance(HOUR + after)
         assert (scene.zha.starts, len(scene.radio.probes)) == (1, 1)
@@ -326,6 +337,8 @@ async def test_a_zha_of_the_users_is_left_alone(scene: Scene, database: Path, co
 async def test_no_zigbee_no_radio(stage: Scene) -> None:
     """Most standbys have nothing to do with Zigbee."""
     assert await stage.hass.config_entries.async_setup(stage.lifeboat.entry_id)
+    # There is not even a primary yet.
+    await stage.runner.async_try_again()
     stage.primary.boot()
     await stage.clock.advance(60)
     stage.primary.crash()
@@ -359,7 +372,7 @@ async def test_a_lost_radio_is_not_reconnected(scene: Scene) -> None:
     assert (scene.zha.starts, len(scene.radio.probes)) == (3, 3)
 
 
-@pytest.mark.parametrize("probed", [ConnectionRefusedError(), OSError("No route to host"), TimeoutError(), 0.0, 0.4], ids=["refused", "unreachable", "no answer", "closed at once", "closed after 0.4 s"])
+@pytest.mark.parametrize("probed", [ConnectionRefusedError(), OSError("No route to host"), TimeoutError(), 0.0, 0.41, 0.7], ids=["refused", "unreachable", "no answer", "closed at once", "closed by the gate with the radio off", "the same on a busy computer"])
 async def test_a_refusal_or_an_immediate_close_is_no_loss(scene: Scene, probed: OSError | float) -> None:
     scene.radio.probed = probed
     scene.primary.crash()
@@ -374,7 +387,7 @@ async def test_a_refusal_or_an_immediate_close_is_no_loss(scene: Scene, probed: 
     assert scene.runner.warning is None
 
 
-@pytest.mark.parametrize("probed", [0.6, 1.9])
+@pytest.mark.parametrize("probed", [0.9, 1.9])
 async def test_a_later_close_is_a_loss(scene: Scene, probed: float) -> None:
     """A radio that drops its first client for a second one does that to the probe when the first one is back."""
     scene.radio.probed = probed
@@ -385,13 +398,17 @@ async def test_a_later_close_is_a_loss(scene: Scene, probed: float) -> None:
     assert scene.runner.given_up and scene.watcher.zigbee.losses == 3
 
 
-async def test_a_slow_zha_is_not_cut_off_while_it_creates_its_entities(scene: Scene) -> None:
+@pytest.mark.parametrize("again", [False, True])
+async def test_a_slow_zha_is_not_cut_off_while_it_creates_its_entities(scene: Scene, again: bool) -> None:
     """It could not start again until Home Assistant restarts."""
+    if again:
+        await scene.outage()
+        assert await scene.clock.run(scene.runner.async_let_go())
     scene.zha.loads = 110
     scene.zha.creates = 20
     scene.primary.crash()
     await scene.clock.until(lambda: scene.runner.holding, 400)
-    assert scene.zha.starts == 1 and scene.watcher.zigbee.losses == 0
+    assert scene.zha.starts == 1 + again and scene.watcher.zigbee.losses == 0
 
 
 async def test_a_zha_that_does_not_start_is_a_loss(scene: Scene) -> None:
@@ -459,6 +476,46 @@ async def test_the_count_survives_a_restart(scene: Scene) -> None:
     assert scene.zha.starts == starts
 
 
+async def test_whoever_shows_this_sees_each_change(scene: Scene, world: World) -> None:
+    """The page is updated when the runner saves, so by then everything has to be as it stays."""
+    seen: list[tuple[bool, str | None, bool]] = []
+    save = Radio._save
+
+    def shown(runner: Radio) -> None:
+        save(runner)
+        seen.append((runner.holding, runner.warning, runner.given_up))
+
+    with patch.object(Radio, "_save", shown):
+        await scene.outage()
+        assert seen[-1] == (True, None, False)
+        for losses in (1, 2, 3):
+            scene.radio.open[0].drop()
+            await scene.clock.advance(1)
+            assert seen[-1] == (False, scene.runner.warning, losses == 3)
+            if losses < 3:
+                await scene.clock.until(lambda: scene.runner.holding, 90)
+                assert seen[-1] == (True, None, False)
+        assert scene.runner.warning is not None
+        await scene.runner.async_try_again()
+        assert seen[-1] == (False, None, False)
+        await scene.clock.until(lambda: scene.runner.holding, 90)
+        assert seen[-1] == (True, None, False)
+        world.open_hosts.add("primary.test")
+        await scene.clock.advance(6)
+        assert seen[-1] == (False, None, False)
+
+
+async def test_a_loss_is_no_longer_holding_while_it_is_looked_into(scene: Scene, world: World) -> None:
+    """A primary without power leaves that open for seconds."""
+    await scene.outage()
+    with without_power(world):
+        scene.radio.open[0].drop()
+        await scene.clock.advance(1)
+        assert scene.is_off and not scene.runner.holding
+        await scene.clock.advance(5)
+    assert not scene.runner.holding and scene.watcher.zigbee.losses == 1
+
+
 async def test_try_again(scene: Scene) -> None:
     scene.radio.probed = 1.0
     scene.primary.crash()
@@ -494,6 +551,41 @@ async def test_try_again_does_not_take_it_from_a_primary_that_is_there(scene: Sc
     await scene.runner.async_try_again()
     await scene.clock.advance(HOUR)
     assert scene.zha.starts == 0 and scene.radio.probes == []
+
+
+@pytest.mark.parametrize("when", ["it is up", "it boots", "it speaks meanwhile", "the router is away"])
+async def test_try_again_only_counts_while_the_primary_is_seen_to_be_away(scene: Scene, world: World, when: str) -> None:
+    """Otherwise the standby would not wait for 3 quiet minutes the next time, whenever that is."""
+    await scene.outage()
+    scene.radio.open[0].drop()
+    await scene.clock.advance(1)
+    if when == "it is up":
+        await scene.primary.beat()
+    # Without heartbeats, it is declared down as soon as its port closes.
+    scene.primary.speaks_after = None
+    if when in ("it is up", "it boots"):
+        scene.primary.boot()
+        await scene.clock.advance(20)
+        assert scene.watcher.status is (Status.UP if when == "it is up" else Status.DOWN)
+        await scene.runner.async_try_again()
+    else:
+        if when == "the router is away":
+            world.open_hosts.discard("router.test")
+        with without_power(world):
+            asked = asyncio.ensure_future(scene.runner.async_try_again())
+            await scene.clock.advance(2)
+            if when == "it speaks meanwhile":
+                await scene.primary.beat()
+            await scene.clock.until(asked.done)
+        scene.primary.boot()
+    assert scene.watcher.zigbee.losses == (0 if when in ("it is up", "it speaks meanwhile") else 1)
+    await scene.clock.advance(300)
+    world.open_hosts.add("router.test")
+    await scene.clock.advance(20)
+    scene.primary.crash()
+    probes = len(scene.radio.probes)
+    waited = await scene.clock.until(lambda: len(scene.radio.probes) > probes, 400)
+    assert waited >= 180
 
 
 # Letting go of it.
@@ -554,6 +646,138 @@ async def test_letting_go_waits_for_a_zha_that_is_stopping_already(scene: Scene)
     assert letting_go.done() and scene.is_off
 
 
+async def test_letting_go_waits_for_a_zha_that_somebody_else_stops(scene: Scene) -> None:
+    """Somebody presses "Disable" for it a moment before the primary asks for the radio."""
+    await scene.outage()
+    scene.zha.unloads = 7
+    scene.hass.async_create_task(scene.hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER))
+    await scene.clock.advance(0.1)
+    letting_go = asyncio.ensure_future(scene.runner.async_let_go())
+    await scene.clock.advance(6)
+    assert not letting_go.done()
+    await scene.clock.advance(2)
+    assert letting_go.result() is True and scene.is_off
+
+
+async def test_letting_go_waits_for_the_silent_probe(scene: Scene) -> None:
+    """The gate serves one at a time, so the primary would not get in as long as that is connected."""
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.radio.probes, 300)
+    assert scene.radio.open != []
+    assert await scene.runner.async_let_go() is True
+    assert scene.radio.open == []
+
+
+async def test_letting_go_says_whether_zha_has_stopped(scene: Scene) -> None:
+    """The primary gets this for an answer, and takes the radio back on the strength of it."""
+    assert await scene.runner.async_let_go() is True
+    await scene.outage()
+    assert await scene.clock.run(scene.runner.async_let_go()) is True
+    await scene.hass.config_entries.async_remove(ENTRY_ID)
+    assert await scene.runner.async_let_go() is True
+
+
+@pytest.mark.parametrize("after", [0.5, 3, 6.9])
+@pytest.mark.parametrize("lost", [False, True])
+async def test_somebody_enables_zha_while_it_stops(scene: Scene, lost: bool, after: float) -> None:
+    """Home Assistant then starts it again as part of the same reload."""
+    await scene.outage()
+    scene.zha.unloads = 7
+    if lost:
+        scene.radio.open[0].lost.set()
+        await scene.clock.settle()
+    letting_go = asyncio.ensure_future(scene.runner.async_let_go()) if not lost else None
+    await scene.clock.advance(after)
+    assert scene.entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS
+    await scene.enable()
+    if letting_go is None:
+        # Long enough to start it once more in between, but no later than the next attempt.
+        await scene.clock.until(lambda: scene.is_off, 50)
+        # Nobody has taken it for a ZHA that somebody wants to run.
+        assert (scene.watcher.zigbee.losses, len(scene.radio.probes)) == (1, 1)
+    else:
+        await scene.clock.until(letting_go.done)
+        assert letting_go.result() is True
+        assert scene.watcher.zigbee.losses == 0
+    assert scene.is_off and scene.radio.users == []
+
+
+async def test_somebody_enables_zha_again_and_again(scene: Scene, world: World, caplog: pytest.LogCaptureFixture) -> None:
+    """An automation may do that. The primary has to get an answer, and it must not be that the radio is free."""
+    await scene.outage()
+
+    @callback
+    def enable() -> None:
+        if scene.entry.disabled_by is not None:
+            scene.hass.async_create_task(scene.hass.config_entries.async_set_disabled_by(ENTRY_ID, None))
+
+    world.open_hosts.add("primary.test")
+    for times in (1, 2):
+        stop = scene.entry.async_on_state_change(enable)
+        await scene.enable()
+        assert await scene.clock.run(scene.runner.async_let_go(), 200) is False
+        await scene.clock.advance(600)
+        # Not each time that Lifeboat tries, but again if it has worked in between.
+        assert len([record for record in caplog.records if "enabled again" in record.getMessage()]) == times
+        stop()
+        await scene.clock.advance(20)
+        assert scene.is_off
+
+
+@pytest.mark.parametrize("creates", [0.5, 20])
+async def test_the_entry_is_disabled_before_anything_is_waited_for(scene: Scene, world: World, creates: float) -> None:
+    """If the standby crashes meanwhile, it would start with ZHA enabled. Its entities are being created, so it cannot be cut off."""
+    scene.zha.creates = creates
+    scene.primary.crash()
+    await scene.clock.until(lambda: async_get_platforms(scene.hass, "zha"), 300)
+    letting_go = asyncio.ensure_future(scene.runner.async_let_go())
+    await scene.clock.settle()
+    assert scene.entry.state is ConfigEntryState.SETUP_IN_PROGRESS and scene.entry.disabled_by is ConfigEntryDisabler.USER
+    await scene.clock.until(letting_go.done)
+    assert letting_go.result() is True and scene.is_off
+
+
+async def test_what_is_left_of_an_earlier_zha_does_not_keep_this_one(scene: Scene) -> None:
+    """A platform that Home Assistant has kept says nothing about whether this ZHA creates its entities."""
+    EntityPlatform(hass=scene.hass, logger=logging.getLogger(__name__), domain="sensor", platform_name="zha", platform=None, scan_interval=timedelta(seconds=30), entity_namespace=None).async_prepare()
+    scene.zha.hangs = True
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.radio.users == ["standby"], 300)
+    scene.primary.boot()
+    await scene.clock.advance(8)
+    assert scene.is_off and scene.radio.users == []
+
+
+@pytest.mark.parametrize("after", [step / 2 for step in range(10)])
+async def test_an_open_port_is_enough(scene: Scene, world: World, after: float) -> None:
+    """The primary's ZHA starts 8 s after it, and a router that is away takes long to say nothing."""
+    await scene.outage()
+    with without_power(world):
+        world.open_hosts.discard("router.test")
+        await scene.clock.advance(60 + after)
+        assert scene.runner.holding
+        world.open_hosts.add("primary.test")
+        await scene.clock.advance(5 + scene.zha.unloads)
+        assert scene.is_off and scene.radio.users == []
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_the_next_outage_needs_3_quiet_minutes_of_its_own(scene: Scene, lost: bool) -> None:
+    """Whatever happened in this one: a primary whose Lifeboat is silent is declared down as soon as its port closes."""
+    await scene.outage()
+    if lost:
+        scene.radio.open[0].drop()
+        await scene.clock.advance(1)
+    await scene.primary.beat()
+    scene.primary.speaks_after = None
+    scene.primary.boot()
+    await scene.clock.advance(300)
+    assert scene.watcher.status is Status.UP and scene.primary.has_radio
+    probes = len(scene.radio.probes)
+    scene.primary.crash()
+    assert await scene.clock.until(lambda: len(scene.radio.probes) > probes, 400) >= 180
+
+
 async def test_after_letting_go_it_takes_a_new_outage(scene: Scene, world: World) -> None:
     await scene.outage()
     world.open_hosts.add("primary.test")
@@ -599,6 +823,9 @@ async def test_a_zha_that_cannot_be_stopped(scene: Scene, world: World, caplog: 
         world.open_hosts.add("primary.test")
         await scene.clock.advance(10)
     assert scene.entry.state is ConfigEntryState.FAILED_UNLOAD and scene.entry.disabled_by is ConfigEntryDisabler.USER
+    # Whoever asks is told, as often as they ask, but the log says it once.
+    for _ in range(2):
+        assert await scene.clock.run(scene.runner.async_let_go()) is False
     [error] = [record.getMessage() for record in caplog.records if record.name.endswith("lifeboat.radio") and record.levelno == logging.ERROR]
     assert "restart" in error
     world.open_hosts.discard("primary.test")
@@ -606,9 +833,25 @@ async def test_a_zha_that_cannot_be_stopped(scene: Scene, world: World, caplog: 
     assert scene.zha.starts == 1 and "restart" in scene.runner.warning
 
 
+async def test_a_zha_that_goes_on_although_its_entry_is_disabled(scene: Scene, caplog: pytest.LogCaptureFixture) -> None:
+    """Home Assistant sets the flag first and stops ZHA last, and something in between can fail."""
+    await scene.outage()
+    with patch.object(scene.hass.config_entries, "async_reload", side_effect=ValueError):
+        assert await scene.runner.async_let_go() is False
+    assert scene.entry.disabled_by is ConfigEntryDisabler.USER and scene.radio.users == ["standby"]
+    assert await scene.runner.async_let_go() is False
+    [*_, error] = [record.getMessage() for record in caplog.records if record.name.endswith("lifeboat.radio") and record.levelno >= logging.WARNING]
+    assert "restart" in error and "enabled again" not in caplog.text
+    await scene.clock.run(scene.hass.config_entries.async_unload(ENTRY_ID))
+
+
+@pytest.mark.parametrize("second", ["accept_both", "gate"])
 @pytest.mark.parametrize("after", [step / 2 for step in range(30)])
-async def test_the_primary_returns_at_any_moment_of_a_takeover(scene: Scene, after: float) -> None:
+async def test_the_primary_returns_at_any_moment_of_a_takeover(scene: Scene, second: Second, after: float) -> None:
     """From the first look at the radio to a ZHA that has just started. Whatever that cuts off has to leave the radio alone, and work the next time."""
+    if second == "gate":
+        # Its Lifeboat would make up for what was wrongly taken for a loss.
+        scene.primary.speaks_after = None
     scene.primary.crash()
     await scene.clock.until(lambda: scene.radio.probes, 300)
     await scene.clock.advance(after)
@@ -655,6 +898,18 @@ async def test_an_entry_enabled_by_hand_in_an_outage_counts_like_a_takeover(scen
     scene.radio.open[0].drop()
     await scene.clock.advance(1)
     assert scene.is_off and scene.watcher.zigbee.losses == 1
+
+
+@pytest.mark.parametrize(("second", "loads", "after"), [("accept_both", 3, 0.5), ("accept_both", 3, 1.5), ("accept_both", 3, 2.8), ("drop_first", 0.5, 0.1), ("drop_first", 1, 0.5), ("gate", 3, 1.5)])
+async def test_an_entry_enabled_by_hand_during_the_probe(scene: Scene, second: Second, loads: float, after: float) -> None:
+    """That ZHA starts normally, even if the radio drops the probe for it."""
+    scene.zha.loads = loads
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.radio.probes, 300)
+    await scene.clock.advance(after)
+    await scene.enable()
+    await scene.clock.until(lambda: scene.runner.holding, 20)
+    assert (scene.zha.starts, scene.watcher.zigbee.losses, scene.radio.users) == (1, 0, ["standby"])
 
 
 async def test_after_giving_up_nobody_else_starts_it_either(scene: Scene) -> None:
@@ -830,13 +1085,14 @@ async def test_a_live_primary_that_cannot_be_seen_loses_the_radio_at_most_3_time
     scene.primary.vanish()
     await scene.clock.advance(24 * HOUR)
     # With a radio that refuses the standby, or lets it wait, the primary notices nothing.
-    assert scene.primary.losses == {"refuse": 0, "drop_first": 3, "accept_both": 3, "silent": 0}[second]
+    assert scene.primary.losses == {"refuse": 0, "drop_first": 3, "accept_both": 3, "silent": 0, "gate": 0}[second]
     assert scene.primary.has_radio and scene.is_off
     # Where it disturbs nobody, it goes on, for the time when the primary is really down.
-    assert scene.runner.given_up is (second != "refuse")
+    refused = second in ("refuse", "gate")
+    assert scene.runner.given_up is not refused
     assert scene.runner.warning is not None
     attempts = len(scene.radio.probes)
-    assert (attempts > 90) if second == "refuse" else (attempts == 3)
+    assert (attempts > 90) if refused else (attempts == 3)
     # It is not over for good.
     scene.primary.seen = True
     await scene.primary.greet()
@@ -861,6 +1117,53 @@ async def test_takeover_and_return(scene: Scene, second: Second, speaks_after: f
         assert scene.radio.users == ["primary"] and scene.primary.losses == 0
         assert scene.radio.since(returned) == 0
         assert scene.is_off and scene.watcher.zigbee.losses == 0
+
+
+@pytest.mark.parametrize("notices", [0.5, 1, 2])
+@pytest.mark.parametrize("second", SECONDS)
+async def test_a_primary_that_restarts_again_and_again(scene: Scene, second: Second, notices: float) -> None:
+    """Its web port opens for a moment, it crashes, and its Lifeboat never gets to say anything. The standby has done nothing wrong, so it has to be there once the primary is gone for good."""
+    scene.radio.notices = notices
+    scene.primary.speaks_after = None
+    await scene.outage()
+    for _ in range(8):
+        scene.primary.boot()
+        await scene.clock.advance(20)
+        assert scene.is_off
+        scene.primary.crash()
+        await scene.clock.advance(100)
+    # The port was never closed for long enough.
+    assert (scene.zha.starts, len(scene.radio.probes)) == (1, 1)
+    assert (scene.watcher.zigbee.losses, scene.runner.warning, scene.primary.losses) == (0, None, 0)
+    await scene.clock.until(lambda: scene.runner.holding, 120)
+
+
+@pytest.mark.parametrize("second", SECONDS)
+async def test_a_primary_that_is_back_for_a_moment_after_a_loss(scene: Scene, second: Second) -> None:
+    """There is nothing to let go of then, but it may be about to come back for good all the same."""
+    await scene.outage()
+    scene.radio.open[0].drop()
+    await scene.clock.advance(5)
+    assert scene.is_off and scene.watcher.zigbee.losses == 1
+    scene.primary.speaks_after = None
+    scene.primary.boot()
+    await scene.clock.advance(20)
+    scene.primary.crash()
+    await scene.clock.advance(175)
+    assert (scene.zha.starts, len(scene.radio.probes)) == (1, 1)
+    await scene.clock.until(lambda: scene.runner.holding, 30)
+
+
+@pytest.mark.parametrize("second", ["gate"])
+async def test_a_loss_behind_the_gate_while_the_primary_is_away_counts(scene: Scene, second: Second) -> None:
+    """The gate is no reason to try for ever."""
+    await scene.outage()
+    for losses in (1, 2, 3):
+        scene.radio.open[0].drop()
+        await scene.clock.advance(1)
+        assert scene.is_off and scene.watcher.zigbee.losses == losses
+        await scene.clock.advance(90)
+    assert scene.runner.given_up and scene.zha.starts == 3
 
 
 @pytest.mark.parametrize("second", SECONDS)

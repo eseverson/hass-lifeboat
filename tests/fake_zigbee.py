@@ -17,9 +17,9 @@ if TYPE_CHECKING:
 RADIO = "192.0.2.9"
 PORT = 6638
 
-# What a radio does with a second connection.
-type Second = Literal["refuse", "drop_first", "accept_both", "silent"]
-SECONDS: tuple[Second, ...] = ("refuse", "drop_first", "accept_both", "silent")
+# What a radio does with a second connection. The last one is no radio but a gate in front of one, as the owner's router has it.
+type Second = Literal["refuse", "drop_first", "accept_both", "silent", "gate"]
+SECONDS: tuple[Second, ...] = ("refuse", "drop_first", "accept_both", "silent", "gate")
 
 
 class Clock:
@@ -141,7 +141,10 @@ class Connection:
 
 
 class FakeRadio:
-    """A network radio that serves one controller, and does one of four things with a second one."""
+    """A network radio that serves one controller, and does one of several things with a second one.
+
+    The gate accepts a second connection and closes it before anything reaches the radio, whoever that is from. It also watches the primary's web port: when that opens after an outage, it drops the standby.
+    """
 
     def __init__(self, second: Second, now: Callable[[], float]) -> None:
         self.second = second
@@ -155,6 +158,10 @@ class FakeRadio:
         self.takes = 2.0
         # Replaces what it does with a probe: how long until it closes the connection, or an error instead of one.
         self.probed: float | OSError | None = None
+        # How long the gate needs to notice that the primary's web port has opened. It looks every 2 s, and takes the port for closed after three looks in vain.
+        self.notices = 1.0
+        self._closed_at: float | None = None
+        self._noticing: asyncio.TimerHandle | None = None
 
     @property
     def users(self) -> list[str]:
@@ -165,6 +172,25 @@ class FakeRadio:
         """How often a controller has connected since then."""
         return len([when for when, connected in self.connections if connected == who and when >= time])
 
+    @property
+    def forgets_after(self) -> float:
+        """How long it keeps the connection of a controller that has lost its power."""
+        return 27 if self.second == "gate" else 60
+
+    def port_changed(self, is_open: bool) -> None:
+        """The primary's web port has opened or closed."""
+        if not is_open:
+            self._closed_at = self._now()
+            if self._noticing is not None:
+                self._noticing.cancel()
+        elif self.second == "gate" and self._closed_at is not None and self._now() - self._closed_at >= 6:
+            self._noticing = asyncio.get_running_loop().call_later(self.notices, self._drop_standby)
+
+    def _drop_standby(self) -> None:
+        for connection in list(self.open):
+            if connection.who != "primary":
+                connection.drop()
+
     def connect(self, who: str) -> Connection:
         """Connect as the TCP server of the radio has it."""
         if self.open and self.second == "refuse":
@@ -173,7 +199,10 @@ class FakeRadio:
             for other in list(self.open):
                 other.drop()
         connection = Connection(self, who)
-        self.open.append(connection)
+        if self.open and self.second == "gate":
+            connection.drop()
+        else:
+            self.open.append(connection)
         return connection
 
     def reset(self, connection: Connection) -> bool:
@@ -200,6 +229,9 @@ class FakeRadio:
             for other in list(self.open):
                 other.drop()
         probe = _Probe(self)
+        if self.open and self.second == "gate":
+            probe.drop()
+            return probe.reader, probe
         self.open.append(probe)
         if self.probed is not None:
             asyncio.get_running_loop().call_later(self.probed, probe.drop)
@@ -219,6 +251,24 @@ class _Probe(Connection):
 
     async def wait_closed(self) -> None:
         pass
+
+
+class Hosts(set[str]):
+    """The hosts that answer. The gate has to know when the primary is among them."""
+
+    def __init__(self, hosts: set[str], radio: FakeRadio) -> None:
+        super().__init__(hosts)
+        self._radio = radio
+
+    def add(self, host: str) -> None:
+        if host == "primary.test" and host not in self:
+            self._radio.port_changed(True)
+        super().add(host)
+
+    def discard(self, host: str) -> None:
+        if host == "primary.test" and host in self:
+            self._radio.port_changed(False)
+        super().discard(host)
 
 
 class StandbyZHA:
@@ -310,7 +360,7 @@ class FakePrimary:
         self.stop()
         self._world.open_hosts.discard("primary.test")
         if self._connection is not None:
-            asyncio.get_running_loop().call_later(60, self._connection.close)
+            asyncio.get_running_loop().call_later(self._radio.forgets_after, self._connection.close)
 
     def vanish(self) -> None:
         """It keeps running, with the radio, but the standby does not see it any more, for example because it has another address."""

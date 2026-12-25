@@ -277,18 +277,19 @@ class Watcher:
     async def _async_tick(self, _now: datetime | None) -> None:
         if (primary := self.primary) is None:
             return
-        probe = await self.async_look(primary)
+        port_open, router_ok = await asyncio.gather(self.async_port_open(primary), self.async_router_ok(primary))
         # The entry may have been unloaded, or the primary moved, while we were probing.
         if self._stopped or primary != self.primary:
             return
-        self._probe = probe
+        self._probe = Probe(port_open, router_ok)
         await self._async_apply(self._detector.evaluate(monotonic(), self._probe))
 
-    async def async_look(self, primary: Primary) -> Probe:
-        """See what of the network can be reached from here right now."""
-        return Probe(*await asyncio.gather(tcp_open(primary.host, primary.port), self._async_router_ok(primary)))
+    async def async_port_open(self, primary: Primary) -> bool:
+        """Whether the web port of the primary's Home Assistant answers right now."""
+        return await tcp_open(primary.host, primary.port)
 
-    async def _async_router_ok(self, primary: Primary) -> bool:
+    async def async_router_ok(self, primary: Primary) -> bool:
+        """Whether the router answers right now. Without it, a primary that does not answer may be fine."""
         return not primary.router_host or await async_router_answers(primary.router_host)
 
     async def _async_apply(self, event: Event | None) -> None:
