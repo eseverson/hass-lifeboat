@@ -1416,7 +1416,8 @@ async def test_the_primary_takes_its_radio_back_at_once_if_it_can(house: Househo
     with failing:
         test = await radio.under_way()
         if trouble == "reconnects":
-            await until(lambda: not house.keeper.link.connected)
+            # The pause until the next attempt, not the one between two heartbeats, which the lost connection is about to end.
+            await until(lambda: not house.keeper.link.connected and house.pauses.lengths[-1:] == [5])
             assert not radio.is_back
             await house.pauses.end()
         with failed(reason):
