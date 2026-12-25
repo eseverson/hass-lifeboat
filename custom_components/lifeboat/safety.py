@@ -15,7 +15,7 @@ from .const import SAFETY_CLASSES, SAFETY_CLEAR_AFTER
 from .naming import async_name
 from .outage import Status
 from .outbox import Outbox, compose
-from .plan import effective_class
+from .plan import Kind, effective_class
 
 if TYPE_CHECKING:
     from .watch import LifeboatConfigEntry, Watcher
@@ -46,6 +46,8 @@ class SafetyWatch:
     """Follow the safety sensors on the page all the time, and announce in an outage which of them have turned on since the primary was last heard from.
 
     The alarms are in the watcher, which stores them: noted while it is not known yet that the primary is down, and then announced.
+
+    Zigbee sensors reach the standby only while it has the radio. What they were before that is known from the copy of the network, until ZHA here has said something else.
     """
 
     def __init__(self, hass: HomeAssistant, entry: LifeboatConfigEntry, watcher: Watcher, outbox: Outbox) -> None:
@@ -53,7 +55,7 @@ class SafetyWatch:
         self.entry = entry
         self._watcher = watcher
         self._outbox = outbox
-        # What each sensor said last. It stays through a time in which the sensor is unavailable.
+        # What each sensor said last here. It stays through a time in which the sensor is unavailable.
         self._on: dict[str, bool] = {}
         # Since when each sensor has been off, on the monotonic clock. Only looked at while it has an alarm, which it gets by turning on.
         self._off_since: dict[str, float] = {}
@@ -91,6 +93,20 @@ class SafetyWatch:
             self._watcher.set_alarms([entity_id for entity_id in noted if entity_id in shown], [entity_id for entity_id in announced if entity_id in shown])
 
     @callback
+    def new_copy(self) -> None:
+        """Forget what the Zigbee sensors said in an earlier outage: the primary has heard them since, and the new copy of the network has what they told it."""
+        entities = er.async_get(self.hass)
+        self._on = {entity_id: on for entity_id, on in self._on.items() if (entry := entities.async_get(entity_id)) is not None and entry.platform != Kind.ZHA}
+
+    @callback
+    def _alarm_in_copy(self, entity_id: str) -> str | None:
+        """The unique ID of a Zigbee sensor that was on in the copy of the network, or None. Looked up each time, because the copy arrives before its sensors are registered."""
+        record, entry = self._watcher.zigbee, er.async_get(self.hass).async_get(entity_id)
+        if record is None or entry is None or (entry.domain, entry.platform) != (Platform.BINARY_SENSOR, Kind.ZHA):
+            return None
+        return entry.unique_id if entry.unique_id in record.alarms else None
+
+    @callback
     def _concerns(self, data: EventStateChangedData) -> bool:
         return data["entity_id"] in self._watcher.shown
 
@@ -102,12 +118,18 @@ class SafetyWatch:
     @callback
     def _note(self, entity_id: str) -> None:
         """Compare what a sensor says with what it said last. If that is not known, on is news: an alert too many is better than one too few."""
-        if (on := _is_on(self.hass.states.get(entity_id))) is None or on is self._on.get(entity_id):
+        if (on := _is_on(self.hass.states.get(entity_id))) is None or on is (before := self._on.get(entity_id)):
             return
         self._on[entity_id] = on
         now = monotonic()
+        alarm_in_copy = self._alarm_in_copy(entity_id)
         if not on:
             self._off_since[entity_id] = now
+            if alarm_in_copy is not None:
+                self._watcher.end_alarm_in_copy(alarm_in_copy)
+            return
+        if before is None and alarm_in_copy is not None:
+            # The primary was there to report it.
             return
         off_for = now - self._off_since.pop(entity_id, now)
         noted, announced = self._watcher.noted, self._watcher.announced

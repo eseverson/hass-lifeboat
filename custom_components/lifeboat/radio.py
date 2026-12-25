@@ -237,7 +237,6 @@ class Radio:
             await self._async_adopt(entry)
         else:
             await self._async_ask(entry)
-            # Up to here, none of ZHA's entities has a state. What has to be known before they get one, as which sensors were on in the copy, belongs here.
             await self._async_enable(entry)
         if entry.state is not ConfigEntryState.LOADED:
             raise _Lost("ZHA could not start with the Zigbee radio" + (f": {entry.reason}" if entry.reason else ""))

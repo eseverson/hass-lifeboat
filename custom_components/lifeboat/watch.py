@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from time import monotonic
 from time import time as wall_time
@@ -68,7 +68,7 @@ class ZigbeeRecord:
     entry_id: str
     # Wall-clock time at which the copy was made. 0 while the first one is being stored.
     made: float
-    # The unique IDs of the safety sensors that were on then.
+    # The unique IDs of the safety sensors that were on then, except those that have turned off since while the standby had the radio.
     alarms: list[str] = field(default_factory=list)
     # When a takeover last worked, by device, on the wall clock.
     proven: dict[str, float] = field(default_factory=dict)
@@ -261,7 +261,10 @@ class Watcher:
         await self._async_save()
 
     async def async_set_zigbee(self, record: ZigbeeRecord | None) -> None:
+        is_new_copy = (record and record.made) != (self.zigbee and self.zigbee.made)
         self.zigbee = record
+        if is_new_copy:
+            self._safely(self.safety.new_copy)
         self.zigbee_changed()
         await self._async_save()
 
@@ -282,6 +285,12 @@ class Watcher:
     def set_alarms(self, noted: list[str], announced: list[str]) -> None:
         """Remember the alarms, and save them along with the messages about them."""
         self.noted, self.announced = noted, announced
+        self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
+
+    @callback
+    def end_alarm_in_copy(self, unique_id: str) -> None:
+        """Remember, also after a restart, that a Zigbee sensor that was on in the copy has turned off here."""
+        self.zigbee = replace(self.zigbee, alarms=[alarm for alarm in self.zigbee.alarms if alarm != unique_id])
         self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
 
     async def async_heartbeat(self) -> None:
