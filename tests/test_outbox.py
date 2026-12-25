@@ -19,6 +19,10 @@ from .conftest import World
 from .fake_standby import until
 from .test_watch import Push, add_phone, notify_through, titles
 
+PLAIN = {"title": "on", "message": "text", "data": {"url": "/lifeboat"}}
+URGENT = {"priority": "high"}
+WITH_URGENT = {**PLAIN, "data": {"url": "/lifeboat", "priority": "high"}}
+
 
 @pytest.fixture
 def outbox(standby: MockConfigEntry) -> Outbox:
@@ -30,9 +34,10 @@ def message(title: str) -> dict[str, Any]:
 
 
 class Slow:
-    """A notify action that takes its time: a call lasts until the test lets it go."""
+    """A notify action that takes its time: a call lasts until the test lets it go. If it is canceled, it can raise another error instead."""
 
-    def __init__(self, hass: HomeAssistant, name: str) -> None:
+    def __init__(self, hass: HomeAssistant, name: str, error: Exception | None = None) -> None:
+        self.error = error
         self.calls = 0
         self.canceled = 0
         self.accepted: list[str] = []
@@ -45,6 +50,8 @@ class Slow:
             await self.go.wait()
         except asyncio.CancelledError:
             self.canceled += 1
+            if self.error:
+                raise self.error from None
             raise
         self.accepted.append(call.data["title"])
 
@@ -113,22 +120,63 @@ async def test_an_action_gets_no_second_alarm_before_it_has_accepted_the_first(h
     assert phone.accepted == ["on", "off", "on"]
 
 
-async def test_an_alarm_whose_delivery_has_died_goes_out_with_the_next_one(hass: HomeAssistant, outbox: Outbox, world: World) -> None:
-    received: list[str] = []
-
-    async def canceled_at_first(call: ServiceCall) -> None:
-        received.append(call.data["title"])
-        if len(received) == 1:
-            raise asyncio.CancelledError
-
-    hass.services.async_register("notify", "phone", canceled_at_first)
+async def test_an_alarm_whose_delivery_has_ended_goes_out_with_the_next_one(hass: HomeAssistant, outbox: Outbox) -> None:
+    push = Push(hass, "phone")
     outbox.send("sink", message("on"), unless_pending=True)
-    await world.advance(hass, 60)
-    assert received == ["on"]
+    outbox.stop()
+    await asyncio.sleep(0)
+    push.reachable = True
     outbox.send("sink", message("on"), unless_pending=True)
     await hass.async_block_till_done()
-    assert received == ["on", "on"]
+    assert push.delivered == ["on"]
     assert outbox.stored()["pending_by_slot"] == {}
+
+
+async def test_an_action_that_cancels_its_own_call_is_tried_again_like_any_other(hass: HomeAssistant, outbox: Outbox, world: World, caplog: pytest.LogCaptureFixture) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def cancels(call: ServiceCall) -> None:
+        calls.append(dict(call.data))
+        if len(calls) < 4:
+            raise asyncio.CancelledError
+
+    hass.services.async_register("notify", "phone", cancels)
+    outbox.send("sink", PLAIN, urgent=URGENT)
+    for count in (1, 2, 3, 4, 4):
+        await hass.async_block_till_done()
+        assert calls == [WITH_URGENT] * count
+        await world.advance(hass, 60)
+    assert outbox.stored()["pending_by_slot"] == {}
+    assert len(warnings(caplog)) == 1 and "CancelledError" in warnings(caplog)[0]
+
+
+# What a notify action makes of being canceled from outside.
+AS_IT_IS_OR_AS_AN_ERROR = pytest.mark.parametrize("error", [None, HomeAssistantError("canceled")], ids=["as it is", "as another error"])
+
+
+@AS_IT_IS_OR_AS_AN_ERROR
+async def test_unloading_ends_a_call_and_its_delivery(hass: HomeAssistant, standby: MockConfigEntry, outbox: Outbox, world: World, error: Exception | None) -> None:
+    phone = Slow(hass, "phone", error)
+    outbox.send(OUTAGE, message("down"), replace=True)
+    outbox.send("sink", PLAIN, urgent=URGENT)
+    assert await hass.config_entries.async_unload(standby.entry_id)
+    assert (phone.calls, phone.canceled) == (2, 2)
+    assert not [task for task in asyncio.all_tasks() if task.get_name().startswith("lifeboat notify.")]
+    phone.go.set()
+    await world.advance(hass, 60)
+    assert (phone.calls, phone.accepted) == (2, [])
+
+
+@AS_IT_IS_OR_AS_AN_ERROR
+async def test_a_replaced_call_is_not_tried_again(hass: HomeAssistant, outbox: Outbox, world: World, error: Exception | None) -> None:
+    phone = Slow(hass, "phone", error)
+    outbox.send(OUTAGE, message("down"), replace=True)
+    outbox.send(OUTAGE, message("back"), replace=True)
+    await asyncio.sleep(0)
+    phone.go.set()
+    await until(lambda: phone.accepted)
+    await world.advance(hass, 60)
+    assert (phone.calls, phone.accepted) == (2, ["back"])
 
 
 async def test_a_replaced_call_that_cannot_be_cancelled_sends_nothing_more(hass: HomeAssistant, outbox: Outbox, world: World) -> None:
@@ -198,11 +246,6 @@ async def test_what_is_resumed_first_does_not_cost_the_rest_its_record(hass: Hom
     push.reachable = True
     await world.advance(hass, 60)
     assert push.delivered == ["down"]
-
-
-PLAIN = {"title": "on", "message": "text", "data": {"url": "/lifeboat"}}
-URGENT = {"priority": "high"}
-WITH_URGENT = {**PLAIN, "data": {"url": "/lifeboat", "priority": "high"}}
 
 
 class Picky:
@@ -317,8 +360,9 @@ async def test_the_message_goes_without_the_urgent_data_only_if_that_may_be_the_
     assert calls == [WITH_URGENT, PLAIN if rejection else WITH_URGENT]
 
 
-async def test_after_a_timeout_there_is_no_second_try_right_away(hass: HomeAssistant, outbox: Outbox, world: World) -> None:
-    phone = Slow(hass, "phone")
+@AS_IT_IS_OR_AS_AN_ERROR
+async def test_after_a_timeout_there_is_no_second_try_right_away(hass: HomeAssistant, outbox: Outbox, world: World, error: Exception | None) -> None:
+    phone = Slow(hass, "phone", error)
     outbox.send("sink", PLAIN, urgent=URGENT)
     # Past the limit on the call.
     await world.advance(hass, 60)

@@ -79,8 +79,8 @@ async def _async_notify(hass: HomeAssistant, action: str, payload: dict[str, Any
                 await hass.services.async_call(domain, service, {**payload, "data": {**payload.get("data", {}), **urgent}}, blocking=True)
                 return
             except Exception as err:
-                # Neither of these is about the data, and after a timeout the message may even have arrived.
-                if isinstance(err, TimeoutError) or _has_not_connected(err):
+                # None of these is about the data, and after a timeout the message may even have arrived. The first is the limit above or the end of the delivery, which an action can turn into an error of its own.
+                if asyncio.current_task().cancelling() or isinstance(err, TimeoutError) or _has_not_connected(err):
                     raise
                 _LOGGER.debug("Could not notify through %s with urgent data, trying without: %s", action, str(err) or type(err).__name__)
         await hass.services.async_call(domain, service, payload, blocking=True)
@@ -112,7 +112,7 @@ class Outbox:
             actions = [action for action in actions if not self._still_to_come(slot, payload, action)]
         if actions:
             self._pending.setdefault(slot, []).append(_Message(payload, actions, urgent or {}))
-        # Also if nothing was added: an action that cancels its own call ends the delivery, and what it was to send is still there.
+        # Also if nothing was added: whatever has ended a delivery, what it was to send is still there.
         if slot in self._pending:
             self._deliver(slot)
 
@@ -193,8 +193,11 @@ class Outbox:
             try:
                 await _async_notify(self.hass, action, message.payload, message.urgent)
                 break
-            # Whatever went wrong, the alert must still get out.
-            except Exception as err:  # noqa: BLE001
+            # Whatever went wrong, the alert must still get out. An action can also cancel its own call.
+            except (Exception, asyncio.CancelledError) as err:  # noqa: BLE001
+                # But if it was canceled from here, it ends, whatever the action has made of that.
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError from err
                 _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, str(err) or type(err).__name__)
                 level = logging.DEBUG
             await asyncio.sleep(NOTIFY_RETRY)

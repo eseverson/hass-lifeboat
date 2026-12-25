@@ -454,27 +454,22 @@ async def test_a_sensor_that_turned_off_while_it_was_not_labeled(hass: HomeAssis
     assert titles(phone) == ["noir is down", DETECTED]
 
 
-async def test_an_action_that_cancels_a_call_gets_the_next_alarm(hass: HomeAssistant, sink: Sensors, world: World) -> None:
+@pytest.mark.parametrize("canceled", ["noir is down", DETECTED])
+async def test_an_alert_whose_call_the_action_cancels_arrives_with_the_next_attempt(hass: HomeAssistant, sink: Sensors, world: World, canceled: str) -> None:
     received: list[str] = []
 
-    async def canceled_at_first(call: ServiceCall) -> None:
+    async def cancels_once(call: ServiceCall) -> None:
         received.append(call.data["title"])
-        if call.data["title"] == DETECTED and received.count(DETECTED) == 1:
+        if received.count(canceled) == 1 and received[-1] == canceled:
             raise asyncio.CancelledError
 
+    hass.services.async_register("notify", "phone", cancels_once)
     await go_down(hass, world)
-    hass.services.async_register("notify", "phone", canceled_at_first)
+    # It stays on, so nothing else happens that could bring the alert up again.
     await sink.turn("on")
-    # It dries while nothing is announced, and gets wet again.
-    world.open_hosts.add("primary.test")
-    await world.advance(hass, 1)
-    await world.advance(hass, 900)
-    await sink.turn("off")
     await world.advance(hass, 60)
-    await sink.turn("on")
-    assert received.count(DETECTED) == 1
-    await go_down(hass, world, 15)
-    assert received.count(DETECTED) == 2
+    await world.advance(hass, 60)
+    assert sorted(received) == sorted(["noir is down", DETECTED, canceled])
 
 
 async def test_what_was_known_of_a_sensor_is_forgotten_when_it_is_taken_off_the_page(hass: HomeAssistant, sink: Sensors, primary, world: World, phone) -> None:
