@@ -68,8 +68,6 @@ class ZigbeeRecord:
     entry_id: str
     # Wall-clock time at which the copy was made. 0 while the first one is being stored.
     made: float
-    # The unique IDs of the safety sensors that were on then.
-    alarms: list[str] = field(default_factory=list)
     # When a takeover last worked, by device, on the wall clock.
     proven: dict[str, float] = field(default_factory=dict)
     # How often the radio was lost in this outage, and whether the standby has given up on it.
@@ -83,7 +81,6 @@ _ZIGBEE = vol.Schema(
     {
         vol.Required("entry_id"): str,
         vol.Required("made"): vol.Coerce(float),
-        vol.Optional("alarms"): [str],
         vol.Optional("proven"): {str: vol.Coerce(float)},
         vol.Optional("losses"): int,
         vol.Optional("given_up"): bool,

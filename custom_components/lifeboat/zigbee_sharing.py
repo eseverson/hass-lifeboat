@@ -208,7 +208,7 @@ class ZigbeeSharing(ABC):
 
     @callback
     def _alarms(self) -> list[str]:
-        """The unique IDs of the safety sensors that are on. In an outage, they are no news to the user."""
+        """The unique IDs of the safety sensors that are on. If that changes, the standby gets a new copy soon, because its page shows their states from there."""
         return sorted(unique_id for entity_id, unique_id in self._safety_sensors.items() if _is_on(self.hass.states.get(entity_id)))
 
     # Sharing and releasing.
@@ -298,7 +298,7 @@ class ZigbeeSharing(ABC):
         if self._fingerprint is None:
             self._fingerprint = async_fingerprint(self.hass) or ""
         alarms = self._alarms()
-        shared = await async_make_copy(self.hass, alarms)
+        shared = await async_make_copy(self.hass)
         if len(shared.token) > ZIGBEE_COPY_MAX:
             raise Refused(REASON_TOO_LARGE)
         before = self._network

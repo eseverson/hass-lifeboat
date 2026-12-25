@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -925,13 +925,13 @@ async def test_after_giving_up_nobody_else_starts_it_either(scene: Scene) -> Non
 # A start of the standby.
 
 
-async def start(stage: Scene, hass_storage: dict[str, Any], tmp_path: Path, *, status: str = "down", enabled: bool = True, record: bool = True, zha_first: bool = True, config: dict[str, Any] | None = None, **zigbee: Any) -> None:
+async def start(stage: Scene, hass_storage: dict[str, Any], tmp_path: Path, *, status: str = "down", enabled: bool = True, record: bool = True, zha_first: bool = True, config: dict[str, Any] | None = None, shown: Sequence[str] = (), **zigbee: Any) -> None:
     """Start the standby's Home Assistant with this on its disk. By default, it crashed while it had the radio."""
     database = Path(stage.hass.config.path("zigbee.db"))
     store(pack(db(tmp_path / "primary")), database, 17)
     copy = {"entry_id": ENTRY_ID, "made": 5.0, "copies": [str(database)], **zigbee}
     primary = {"name": "noir", "host": "primary.test", "port": 8123, "router_host": "router.test"}
-    data = {"status": status, "down_since": 1.0 if status == "down" else None, "since": 1.0, "primary": primary, "pending": None, "zigbee": copy if record else None}
+    data = {"status": status, "down_since": 1.0 if status == "down" else None, "since": 1.0, "primary": primary, "pending": None, "shown": list(shown), "zigbee": copy if record else None}
     hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": data}
     disabled_by = None if enabled else ConfigEntryDisabler.USER
     MockConfigEntry(domain="zha", source="lifeboat", data=DATA, entry_id=ENTRY_ID, version=5, minor_version=2, disabled_by=disabled_by).add_to_hass(stage.hass)
