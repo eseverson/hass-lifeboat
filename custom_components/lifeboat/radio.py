@@ -25,6 +25,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from .const import (
     DOMAIN,
     RADIO_CHECK_INTERVAL,
+    RADIO_FREED_WITHIN,
     RADIO_PAUSE,
     RADIO_PROBE,
     RADIO_REFUSED_WITHIN,
@@ -83,6 +84,10 @@ class _NotAdmitted(Exception):
     def __init__(self, reason: str, *, lasting: bool = True) -> None:
         super().__init__(reason)
         self.lasting = lasting
+
+
+class _Closed(_NotAdmitted):
+    """The connection was closed at once."""
 
 
 class _Lost(Exception):
@@ -550,7 +555,7 @@ class Radio:
         """Make sure that the radio lets the standby in, and that the primary is still away right before ZHA is enabled."""
         if entry.state is not ConfigEntryState.NOT_LOADED:
             raise _NotAdmitted(REASON_STUCK)
-        await self._async_probe(entry)
+        await self._async_be_let_in(entry)
         await asyncio.sleep(RADIO_PAUSE)
         if self._testing:
             # The primary is up, but its ZHA is not running.
@@ -559,6 +564,20 @@ class Radio:
         probe = await self._async_look(primary) if self._is_wanted() else None
         if probe is None or probe.primary_port_open or not probe.router_ok or not self._is_wanted() or primary != self._watcher.primary:
             raise _CalledOff
+
+    async def _async_be_let_in(self, entry: ConfigEntry) -> None:
+        """See whether the radio lets the standby in. In a test, a gate can still take the primary for connected, so the standby goes on trying for a few seconds."""
+        began = monotonic()
+        # If somebody enables ZHA meanwhile, the radio could drop that for the next probe.
+        while entry.disabled_by is not None:
+            try:
+                await self._async_probe(entry)
+            except _Closed:
+                if not self._testing or monotonic() - began >= RADIO_FREED_WITHIN:
+                    raise
+                await asyncio.sleep(RADIO_PAUSE)
+            else:
+                return
 
     async def _async_probe(self, entry: ConfigEntry) -> None:
         """See whether the radio lets the standby in, with a connection that sends nothing and so disturbs nobody."""
@@ -572,7 +591,7 @@ class Radio:
         if closed_after is None:
             return
         if closed_after <= RADIO_REFUSED_WITHIN:
-            raise _NotAdmitted(f"The Zigbee radio at {address.hostname} closes a connection from the standby at once: it may be in use, or not allow the standby's address", lasting=False)
+            raise _Closed(f"The Zigbee radio at {address.hostname} closes a connection from the standby at once: it may be in use, or not allow the standby's address", lasting=False)
         # A radio that drops its first client for a second one lets the standby in, until the primary, which had the radio, connects again.
         raise _Lost(f"The Zigbee radio at {address.hostname} has closed the connection: something else may be using it")
 

@@ -38,6 +38,7 @@ from .const import (
     ZIGBEE_COPY_PAUSE,
     ZIGBEE_LOOK_INTERVAL,
     ZIGBEE_TEST_LIMIT,
+    ZIGBEE_TEST_MARGIN,
 )
 from .entry_sharing import REASON_NOT_CONNECTED
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
@@ -289,6 +290,11 @@ class ZigbeeSharing(ABC):
         self._copy_due = True
         if not await self._describe_and_copy(targets, []):
             return self._network_problem or REASON_UNEXPECTED
+        try:
+            # The standby refuses the test over any connection but that of the last hello, which can have been another one: that of the form where the user enters the standby.
+            await self.link.refresh()
+        except (StandbyUnavailable, StandbyError) as err:
+            return describe_error(err)
         return self._why_no_test(targets) or await self._hand_over([target for target in targets if target.kind is Kind.ZHA])
 
     async def _hand_over(self, targets: list[Target]) -> dict[str, Any] | str:
@@ -304,8 +310,8 @@ class ZigbeeSharing(ABC):
             async with self._command():
                 if paused.is_over:
                     raise _NotNow(_NOT_BEGUN)
-                # The standby still has to stop its ZHA before the one here starts.
-                if (limit := paused.left - RADIO_FREE_LIMIT) < RADIO_TAKE_LIMIT:
+                # The standby still has to stop its ZHA, and to say so, before the one here starts.
+                if (limit := paused.left - RADIO_FREE_LIMIT - ZIGBEE_TEST_MARGIN) < RADIO_TAKE_LIMIT:
                     raise _NotNow(_TOO_LATE)
                 reply = await self.link.call("lifeboat/test_zigbee_takeover", timeout=paused.left, entities=wanted, limit=limit)
         except _NotNow as err:

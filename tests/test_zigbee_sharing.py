@@ -1224,7 +1224,12 @@ async def radio(house: Household, zigbee: Zigbee) -> AsyncIterator[Stage]:
     zigbee.device("Lamp", LAMP)
     zigbee.leak_sensor(on=True)
     stage = Stage(house, zigbee)
-    with patch("homeassistant.components.zha.async_setup_entry", stage.setup_entry), patch("homeassistant.components.zha.async_unload_entry", stage.unload_entry):
+    with (
+        patch("homeassistant.components.zha.async_setup_entry", stage.setup_entry),
+        patch("homeassistant.components.zha.async_unload_entry", stage.unload_entry),
+        # Nobody else is at this radio, and the time is real here.
+        patch("custom_components.lifeboat.zigbee.RADIO_PAUSE", 0),
+    ):
         await house.start()
         await until(lambda: stage.steps.count("coverage") == 2)
         yield stage
@@ -1241,8 +1246,8 @@ async def test_the_takeover_test(house: Household, zigbee: Zigbee, radio: Stage)
     # If this server restarts now, it starts ZHA as usual.
     assert zigbee.entry.disabled_by is None
     [asked] = house.sent("test_zigbee_takeover")
-    # What is left of the 5 minutes, less the minute that the standby has for stopping its ZHA.
-    assert 235 < asked["limit"] < 240
+    # What is left of the 5 minutes, less the minute that the standby has for stopping its ZHA, and 10 seconds for the answer.
+    assert 225 < asked["limit"] < 230
     assert sorted((entity["entity_id"], entity["key"]) for entity in asked["entities"]) == [("binary_sensor.sink", f"{SINK}-1-1280"), ("light.lamp", f"{LAMP}-1")]
     # Meanwhile the standby still hears from this server, but there is no run, no copy and no other test.
     beats = len(house.sent("heartbeat"))
@@ -1488,6 +1493,15 @@ async def test_no_test_without_a_connection_or_during_another(house: Household, 
         answer.set_result({"results": {}})
         await other
         assert radio.is_back
+
+
+@pytest.mark.parametrize("trouble", ["refuses", "disappears"])
+async def test_no_test_if_the_standby_does_not_say_hello(house: Household, zigbee: Zigbee, radio: Stage, trouble: str) -> None:
+    """It would refuse the test, or never hear of it, and Zigbee would be away for nothing."""
+    house.server.replies["lifeboat/hello"] = "not_standby" if trouble == "refuses" else lambda _message: house.server.drop()
+    with failed("refused: not_standby" if trouble == "refuses" else "The connection to the standby was lost"):
+        await radio.begin()
+    assert radio.before_coverage == ["copy"] and radio.is_back
 
 
 async def test_a_zha_that_stops_during_the_copy(house: Household, zigbee: Zigbee, radio: Stage) -> None:

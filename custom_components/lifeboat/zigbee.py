@@ -30,7 +30,7 @@ from homeassistant.requirements import async_get_integration_with_requirements
 from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
 
-from .const import CONF_ADDRESS, DOMAIN, RADIO_FREE_LIMIT, RADIO_TAKE_LIMIT, SETUP_TIMEOUT
+from .const import CONF_ADDRESS, DOMAIN, RADIO_FREE_LIMIT, RADIO_PAUSE, RADIO_TAKE_LIMIT, SETUP_TIMEOUT
 from .watch import Watcher, ZigbeeRecord, async_get_watcher
 
 # ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
@@ -483,6 +483,8 @@ class PausedZHA:
 
     def __init__(self, hass: HomeAssistant, limit: float) -> None:
         """Start the clock. ZHA has to be running."""
+        # The pause before it starts again is part of the limit.
+        limit -= RADIO_PAUSE
         self._hass = hass
         self._entry = _running_entry(hass)
         self._until = hass.loop.time() + limit
@@ -511,26 +513,37 @@ class PausedZHA:
             self._hass.async_create_task(self._async_start(), f"{DOMAIN} start ZHA")
 
     async def _async_start(self) -> None:
-        entry = self._entry
         try:
             # It may not have stopped yet.
+            async with self._entry.setup_lock:
+                pass
+            # A gate in front of the radio can still take the standby for connected.
+            await asyncio.sleep(RADIO_PAUSE)
+        finally:
+            # Also if the wait was cut off, because nobody else would start ZHA.
+            try:
+                await self._async_set_up()
+            finally:
+                self._is_back.set()
+
+    async def _async_set_up(self) -> None:
+        entry = self._entry
+        # The user may be starting it at this moment.
+        async with entry.setup_lock:
+            pass
+        is_there = self._hass.config_entries.async_get_entry(entry.entry_id) is entry
+        # The user may have deleted it in the meantime, or started it already. If it is disabled by now, Home Assistant leaves it alone.
+        if is_there and entry.state is ConfigEntryState.NOT_LOADED and self._hass.is_running:
+            await self._hass.config_entries.async_setup(entry.entry_id)
+        elif self._hass.is_running and async_reload_if_waiting(self._hass):
+            # The radio has refused it as long as the standby had it.
             async with entry.setup_lock:
                 pass
-            is_there = self._hass.config_entries.async_get_entry(entry.entry_id) is entry
-            # The user may have deleted it in the meantime, or started it already. If it is disabled by now, Home Assistant leaves it alone.
-            if is_there and entry.state is ConfigEntryState.NOT_LOADED and self._hass.is_running:
-                await self._hass.config_entries.async_setup(entry.entry_id)
-            elif self._hass.is_running and async_reload_if_waiting(self._hass):
-                # The radio has refused it as long as the standby had it.
-                async with entry.setup_lock:
-                    pass
-        finally:
-            self._is_back.set()
 
     async def async_wait(self) -> bool:
         """Wait until ZHA has started again, or has at least tried, and return whether it runs."""
         with suppress(TimeoutError):
-            async with asyncio.timeout(self.left + RADIO_TAKE_LIMIT):
+            async with asyncio.timeout(self.left + RADIO_PAUSE + RADIO_TAKE_LIMIT):
                 await self._is_back.wait()
         return _running_entry(self._hass) is not None
 

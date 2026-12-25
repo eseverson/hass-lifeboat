@@ -112,6 +112,7 @@ class Connection:
         """The client hangs up."""
         if self in self.radio.open:
             self.radio.open.remove(self)
+            self.radio.somebody_left()
 
     def drop(self) -> None:
         """The radio hangs up."""
@@ -143,7 +144,7 @@ class Connection:
 class FakeRadio:
     """A network radio that serves one controller, and does one of several things with a second one.
 
-    The gate accepts a second connection and closes it before anything reaches the radio, whoever that is from. It also watches the primary's web port: when that opens after an outage, it drops the standby.
+    The gate accepts a second connection and closes it before anything reaches the radio, whoever that is from. The place of a client that has left stays taken for a moment. It also watches the primary's web port: when that opens after an outage, it drops the standby.
     """
 
     def __init__(self, second: Second, now: Callable[[], float]) -> None:
@@ -162,6 +163,9 @@ class FakeRadio:
         self.probed: float | OSError | None = None
         # How long the gate needs to notice that the primary's web port has opened. It looks every 2 s, and takes the port for closed after three looks in vain.
         self.notices = 1.0
+        # How long the gate keeps the place of a client that has left.
+        self.holds = 0.5
+        self._left_at: float | None = None
         self._closed_at: float | None = None
         self._noticing: asyncio.TimerHandle | None = None
 
@@ -173,6 +177,14 @@ class FakeRadio:
     def since(self, time: float, who: str = "standby") -> int:
         """How often a controller has connected since then."""
         return len([when for when, connected in self.connections if connected == who and when >= time])
+
+    def somebody_left(self) -> None:
+        self._left_at = self._now()
+
+    @property
+    def is_taken(self) -> bool:
+        """Whether the gate has no place for another client."""
+        return self.second == "gate" and (bool(self.open) or (self._left_at is not None and self._now() - self._left_at < self.holds))
 
     @property
     def forgets_after(self) -> float:
@@ -202,7 +214,7 @@ class FakeRadio:
             for other in list(self.open):
                 other.drop()
         connection = Connection(self, who)
-        if self.open and self.second == "gate":
+        if self.is_taken:
             connection.drop()
         else:
             self.open.append(connection)
@@ -233,7 +245,7 @@ class FakeRadio:
             for other in list(self.open):
                 other.drop()
         probe = _Probe(self)
-        if self.open and self.second == "gate":
+        if self.is_taken:
             probe.drop()
             return probe.reader, probe
         self.open.append(probe)

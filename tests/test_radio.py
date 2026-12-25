@@ -145,7 +145,11 @@ class Scene:
     async def connect(self) -> None:
         """The primary has a new connection, and says hello."""
         self.line = Line()
-        assert "code" not in await self.ask("lifeboat/hello", protocol=PROTOCOL, primary_name="noir", primary_host="primary.test", primary_port=8123, router_host="router.test")
+        await self.greet(self.line)
+
+    async def greet(self, line: Line) -> None:
+        """The primary says hello over this connection."""
+        assert "code" not in await self.ask("lifeboat/hello", line=line, protocol=PROTOCOL, primary_name="noir", primary_host="primary.test", primary_port=8123, router_host="router.test")
 
 
 @dataclass
@@ -194,7 +198,7 @@ async def main_server(scene: Scene, config_dir: str | None = None) -> AsyncItera
             lifeboat = MockConfigEntry(domain="lifeboat", data={"role": "primary", "label": "critical"})
             for added in (entry, lifeboat):
                 added.add_to_hass(hass)
-            keeper = Keeper(hass, lifeboat, SimpleNamespace(connected=True, info=None, call=call))
+            keeper = Keeper(hass, lifeboat, SimpleNamespace(connected=True, info=None, call=call, refresh=lambda: scene.greet(scene.line)))
             try:
                 yield MainServer(keeper, entry, hass, zha)
             finally:

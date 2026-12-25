@@ -29,7 +29,7 @@ from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, async_prepare
 
 from .conftest import World
 from .fake_zigbee import SECONDS, Second
-from .test_radio import HOUR, MainServer, Scene, database, hass_config_dir, main_server, scene, second, stage, usb
+from .test_radio import HOUR, Line, MainServer, Scene, database, hass_config_dir, main_server, scene, second, stage, usb
 from .test_zigbee import DATA, ENTRY_ID, db, network
 from .test_zigbee_sharing import failed
 
@@ -721,6 +721,47 @@ async def test_why_the_standby_does_not_get_the_radio(scene: Scene, zigbee: Netw
     assert scene.clock.now - began < 220
 
 
+async def test_the_primary_has_only_just_left_the_radio(scene: Scene, zigbee: Network) -> None:
+    """Whatever keeps its place may do that for a moment longer. The standby tries again until it is let in."""
+    scene.radio.probed = 0.0
+    test = zigbee.begin()
+    await scene.clock.advance(4.5)
+    scene.radio.probed = None
+    assert set((await scene.clock.run(test))["results"].values()) == {None}
+    assert (len(scene.radio.probes), scene.zha.starts) == (6, 1)
+
+
+@pytest.mark.parametrize(
+    ("probed", "reason", "probes", "lasts"),
+    [
+        (0.0, "closes a connection from the standby at once: it may be in use, or not allow the standby's address", 6, 5),
+        (0.4, "closes a connection from the standby at once: it may be in use, or not allow the standby's address", 5, 6),
+        (1.5, "has closed the connection: something else may be using it", 1, 1.5),
+        (ConnectionRefusedError(), "does not accept a connection from the standby", 1, 0),
+    ],
+    ids=["closed at once", "closed by a gate", "closed later", "refused"],
+)
+async def test_how_long_a_test_waits_for_the_radio(scene: Scene, zigbee: Network, probed: float | OSError, reason: str, probes: int, lasts: float) -> None:
+    """If it still closes the connection after 5 seconds, that is not because of the primary."""
+    scene.radio.probed = probed
+    began = scene.clock.now
+    test = zigbee.begin()
+    await scene.clock.until(test.done)
+    assert set(test.result()["results"].values()) == {f"The Zigbee radio at 192.0.2.9 {reason}"}
+    assert len(scene.radio.probes) == probes and scene.zha.starts == 0
+    assert scene.clock.now - began == pytest.approx(lasts, abs=0.3)
+
+
+async def test_a_zha_enabled_by_hand_is_not_probed(scene: Scene, zigbee: Network) -> None:
+    """A radio could drop it for the next probe."""
+    scene.radio.probed = 0.0
+    test = zigbee.begin()
+    await scene.clock.advance(0.5)
+    await scene.enable()
+    assert set((await scene.clock.run(test))["results"].values()) == {None}
+    assert (len(scene.radio.probes), scene.zha.starts) == (1, 1)
+
+
 async def test_a_zha_that_cannot_be_stopped_after_a_test(scene: Scene, zigbee: Network) -> None:
     """The primary may not get its radio back until the standby has restarted, so that is what the user has to know."""
     test = zigbee.begin()
@@ -851,6 +892,8 @@ async def test_the_radio_is_never_shared_during_a_test(scene: Scene, zigbee: Net
     """Whatever the radio does with a second controller, there is none: each server lets go before the other one connects."""
     copied = database.stat().st_mtime_ns
     async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        # It has run before, so it connects without having to load anything first.
+        main.fake.loads = 0
         began, clashes = scene.clock.now, scene.radio.clashes
         assert await scene.clock.run(main.keeper.async_test_takeover(), 120) == {"devices": [{"name": name, "ok": True, "reason": None} for name in ("Hall", "Sink", "Stove")]}
         assert main.zha.state is ConfigEntryState.LOADED and scene.is_off and scene.radio.users == ["primary"]
@@ -880,6 +923,17 @@ async def test_a_standby_that_does_not_let_go_costs_5_minutes(scene: Scene, zigb
         assert scene.radio.since(began) == 0 and main.zha.state is ConfigEntryState.LOADED
 
 
+async def test_the_standby_can_say_that_it_does_not_let_go(scene: Scene, zigbee: Network, world: World, tmp_path: Path) -> None:
+    """Its last word arrives while the primary still waits for it, also if the test has taken all of its time."""
+    zigbee.stove.answers = False
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        scene.zha.unloads = 1000
+        with failed("ZHA, Home Assistant's Zigbee integration, has not stopped on the standby within 60 seconds"):
+            await scene.clock.run(main.keeper.async_test_takeover(), 400)
+        assert main.zha.state is ConfigEntryState.LOADED
+        await scene.clock.advance(1000)
+
+
 async def test_servers_that_stop_slowly_do_not_meet(scene: Scene, zigbee: Network, world: World, tmp_path: Path) -> None:
     """The time for the test is what is left after the stop here, less what the stop there can take."""
     zigbee.stove.answers = False
@@ -891,6 +945,14 @@ async def test_servers_that_stop_slowly_do_not_meet(scene: Scene, zigbee: Networ
         assert scene.clock.now - began < 320
         assert main.zha.state is ConfigEntryState.LOADED and scene.is_off
         assert scene.radio.clashes == clashes and scene.radio.since(began, "primary") == 1
+
+
+async def test_a_hello_from_another_connection_costs_no_test(scene: Scene, zigbee: Network, world: World, tmp_path: Path) -> None:
+    """The form in which the user enters the standby has a connection of its own. If the answer to that is lost, only the standby knows of it."""
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        await scene.greet(Line())
+        report = await scene.clock.run(main.keeper.async_test_takeover(), 120)
+        assert [device["ok"] for device in report["devices"]] == [True, True, True]
 
 
 async def test_a_primary_that_has_no_time_left_for_a_test(scene: Scene, zigbee: Network, world: World, tmp_path: Path) -> None:
@@ -915,6 +977,44 @@ async def test_a_zha_that_the_user_starts_during_a_test(scene: Scene, zigbee: Ne
         report = await scene.clock.run(test, 300)
         assert "warning" not in report
         assert main.zha.state is ConfigEntryState.LOADED and scene.is_off and scene.radio.users == ["primary"]
+
+
+@pytest.mark.parametrize("event", ["canceled", "stopping", "deleted", "disabled", "started by the user"])
+async def test_what_happens_right_before_zha_starts_again(scene: Scene, zigbee: Network, world: World, tmp_path: Path, event: str) -> None:
+    """The primary waits for a moment after the standby has let go. ZHA comes back all the same, once, unless the user or a stopping Home Assistant is against it."""
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        test = asyncio.create_task(main.keeper.async_test_takeover())
+        await scene.clock.until(lambda: scene.radio.users == ["standby"])
+        await scene.clock.until(lambda: scene.is_off)
+        await scene.clock.settle()
+        starts = main.fake.starts
+        [starting] = [task for task in asyncio.all_tasks() if task.get_name() == "lifeboat start ZHA"]
+        assert main.zha.state is ConfigEntryState.NOT_LOADED
+        entries, expected = main.hass.config_entries, 1
+        match event:
+            case "canceled":
+                starting.cancel()
+            case "stopping":
+                await scene.clock.run(main.hass.async_stop(force=True))
+                expected = 0
+            case "deleted":
+                await entries.async_remove(ENTRY_ID)
+                expected = 0
+            case "disabled":
+                await entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER)
+                expected = 0
+            case "started by the user":
+                main.hass.async_create_task(entries.async_setup(ENTRY_ID))
+        await scene.clock.advance(15)
+        assert main.fake.starts - starts == expected
+        assert main.zha.state is (ConfigEntryState.LOADED if expected else ConfigEntryState.NOT_LOADED)
+        # Home Assistant starts it after a restart.
+        assert (main.zha.disabled_by is None) is (event != "disabled")
+        if event != "stopping":
+            assert ("warning" in test.result()) is (expected == 0)
+        else:
+            with pytest.raises(HomeAssistantError):
+                test.result()
 
 
 @pytest.mark.parametrize("second", SECONDS)

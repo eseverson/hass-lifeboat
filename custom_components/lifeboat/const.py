@@ -134,6 +134,8 @@ QUIET_BEFORE_RETAKE: Final = 180
 RADIO_PROBE: Final = 2
 RADIO_PAUSE: Final = 1
 RADIO_REFUSED_WITHIN: Final = 0.8
+# In a takeover test, the primary has only just let go of the radio. How long the standby goes on trying if its connection is closed at once, because a gate or the radio may not have noticed yet.
+RADIO_FREED_WITHIN: Final = 5
 # How long ZHA can take to start. On a small computer that is much longer than the 7 s it takes on a large one.
 RADIO_TAKE_LIMIT: Final = 120
 # How long Lifeboat waits for ZHA to stop when it is unloaded itself.
@@ -147,6 +149,8 @@ RADIO_RELOAD_WITHIN: Final = 120
 # The takeover test, in seconds. The standby ends it before the primary gives up.
 ZIGBEE_TEST_LIMIT: Final = 300
 ZIGBEE_TEST_STANDBY_LIMIT: Final = 240
+# How long the standby's answer can take to arrive before the primary starts its ZHA by itself.
+ZIGBEE_TEST_MARGIN: Final = 10
 # How often the standby looks who has answered, and how often it asks the devices that have not. The first time, ZHA has asked most of them by itself.
 ZIGBEE_TEST_LOOK: Final = 1
 ZIGBEE_TEST_ASK: Final = 10
