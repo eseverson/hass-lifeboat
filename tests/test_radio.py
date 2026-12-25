@@ -905,7 +905,7 @@ async def test_a_zha_that_cannot_be_stopped(scene: Scene, world: World, caplog: 
     # Whoever asks is told, as often as they ask, but the log says it once.
     for _ in range(2):
         assert await scene.clock.run(scene.runner.async_let_go()) is False
-    [error] = [record.getMessage() for record in caplog.records if record.name.endswith("lifeboat.radio") and record.levelno == logging.ERROR]
+    [error] = [record.getMessage() for record in caplog.records if record.name.endswith("lifeboat.zigbee") and record.levelno == logging.ERROR]
     assert "restart" in error
     world.open_hosts.discard("primary.test")
     await scene.clock.advance(HOUR)
@@ -919,7 +919,7 @@ async def test_a_zha_that_goes_on_although_its_entry_is_disabled(scene: Scene, c
         assert await scene.runner.async_let_go() is False
     assert scene.entry.disabled_by is ConfigEntryDisabler.USER and scene.radio.users == ["standby"]
     assert await scene.runner.async_let_go() is False
-    [*_, error] = [record.getMessage() for record in caplog.records if record.name.endswith("lifeboat.radio") and record.levelno >= logging.WARNING]
+    [*_, error] = [record.getMessage() for record in caplog.records if record.name.endswith("lifeboat.zigbee") and record.levelno >= logging.WARNING]
     assert "restart" in error and "enabled again" not in caplog.text
     await scene.clock.run(scene.hass.config_entries.async_unload(ENTRY_ID))
 
@@ -1322,13 +1322,52 @@ async def test_the_watch_starts_without_the_radio(stage: Scene) -> None:
     assert await stage.ask() == {"held": False}
 
 
-async def test_a_crashed_standby_without_the_runner_does_not_call_the_radio_free(stage: Scene, hass_storage: dict[str, Any], tmp_path: Path) -> None:
-    """Home Assistant has started ZHA there, and nothing of Lifeboat's stops it."""
+@pytest.mark.parametrize("trouble", [None, "it stops slowly", "it is being stopped already", "it does not stop in time", "it fails to stop"])
+async def test_a_crashed_standby_without_the_runner_gives_the_radio_back_too(stage: Scene, hass_storage: dict[str, Any], tmp_path: Path, trouble: str | None) -> None:
+    """Home Assistant has started ZHA there, would do so again after every restart, and nothing else of Lifeboat's stops it."""
     with patch.object(Radio, "async_start", side_effect=ValueError("broken")):
         await start(stage, hass_storage, tmp_path)
-    assert stage.radio.users == ["standby"]
-    assert (await stage.ask())["code"] == "radio_in_use"
-    await stage.clock.run(stage.hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER))
+    assert stage.radio.users == ["standby"] and stage.watcher.radio is None
+    stage.zha.unloads = {None: 0.5, "it fails to stop": 0.5, "it does not stop in time": 100}.get(trouble, 40)
+    if trouble == "it is being stopped already":
+        stage.hass.async_create_task(stage.hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER))
+        await stage.clock.advance(1)
+        assert stage.entry.disabled_by is ConfigEntryDisabler.USER
+    error = ValueError if trouble == "it fails to stop" else None
+    with patch.object(stage.hass.config_entries, "async_unload_platforms_or_raise", wraps=stage.hass.config_entries.async_unload_platforms_or_raise, side_effect=error):
+        reply = await stage.clock.run(stage.ask(), RADIO_FREE_LIMIT + 1)
+    assert stage.entry.disabled_by is ConfigEntryDisabler.USER
+    match trouble:
+        case "it fails to stop":
+            # Also when it is asked again, with the entry disabled by now.
+            assert reply["code"] == "radio_in_use"
+            assert (await stage.ask())["code"] == "radio_in_use"
+        case "it does not stop in time":
+            assert reply["code"] == "radio_in_use" and "60 seconds" in reply["message"]
+            # It goes on after that.
+            assert await stage.clock.run(stage.ask(), 41) == {"held": True}
+            assert stage.is_off and stage.radio.users == []
+        case _:
+            assert reply == {"held": True}
+            assert stage.is_off and stage.radio.users == []
+            assert await stage.ask() == {"held": False}
+
+
+@pytest.mark.parametrize("runs", [True, False])
+async def test_a_zha_of_the_users_goes_on_when_the_primary_asks(stage: Scene, runs: bool) -> None:
+    """It may have a radio of its own, and Lifeboat has nothing to do with it, whether or not it could start what takes over the primary's."""
+    with patch.object(Radio, "async_start", autospec=True, side_effect=None if runs else ValueError("broken")):
+        assert await stage.hass.config_entries.async_setup(stage.lifeboat.entry_id)
+    assert (stage.watcher.radio is not None) is runs
+    theirs = MockConfigEntry(domain="zha", data=DATA, version=5, minor_version=2)
+    theirs.add_to_hass(stage.hass)
+    assert await stage.clock.run(stage.hass.config_entries.async_setup(theirs.entry_id))
+    await stage.primary.greet()
+    assert await stage.clock.run(stage.ask()) == {"held": False}
+    await stage.clock.advance(60)
+    assert theirs.state is ConfigEntryState.LOADED and theirs.disabled_by is None
+    assert stage.radio.users == ["standby"] and stage.zha.starts == 1
+    await stage.clock.run(stage.hass.config_entries.async_unload(theirs.entry_id))
 
 
 # Removing Lifeboat from the standby.

@@ -20,7 +20,7 @@ from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node,
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
 from .watch import AlertNotAccepted, Primary, Watcher, async_get_watcher
-from .zigbee import NetworkInUse, SharedNetwork, ZigbeeFailed, async_prepare, async_prepared_entry, async_release_network, async_zha_entries
+from .zigbee import NetworkInUse, SharedNetwork, ZigbeeFailed, async_prepare, async_prepared_entry, async_release_network, async_stop_zha, async_uses_radio
 
 # Why a device would not work here in an outage, for the user of the primary.
 REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
@@ -281,18 +281,16 @@ async def ws_free_radio(hass: HomeAssistant, connection: websocket_api.ActiveCon
     """Let go of the Zigbee radio, because the primary is about to start its ZHA. A result means that ZHA has stopped here and stays off; whether the radio was in use until now is only for the log there."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
-    if (radio := watcher.radio) is None:
-        # Lifeboat could not start what takes the radio, but Home Assistant starts ZHA by itself if the standby crashed with it enabled.
-        entry, _ = async_zha_entries(hass)
-        was_busy, reason = False, REASON_ZHA_RUNS if entry is not None and entry.disabled_by is None else None
-    else:
-        was_busy = radio.is_busy
-        try:
-            async with asyncio.timeout(RADIO_FREE_LIMIT):
-                reason = None if await radio.async_let_go() else REASON_ZHA_RUNS
-        except TimeoutError:
-            # Letting go goes on without this.
-            reason = REASON_ZHA_SLOW
+    # If Lifeboat could not start what takes the radio, ZHA can run all the same: Home Assistant starts it by itself if the standby has crashed with the radio.
+    radio = watcher.radio
+    was_busy = radio.is_busy if radio else async_uses_radio(hass)
+    try:
+        async with asyncio.timeout(RADIO_FREE_LIMIT):
+            is_free = await (radio.async_let_go() if radio else asyncio.shield(async_stop_zha(hass)))
+        reason = None if is_free else REASON_ZHA_RUNS
+    except TimeoutError:
+        # It goes on without this.
+        reason = REASON_ZHA_SLOW
     if reason is not None:
         connection.send_error(msg["id"], "radio_in_use", reason)
         return

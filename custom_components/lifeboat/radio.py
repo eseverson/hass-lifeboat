@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler, ConfigEntryState, UnknownEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.helpers.event import async_track_time_interval
@@ -22,23 +22,16 @@ from .network import tcp_closed_after
 from .outage import Probe, Status
 from .takeover import Takeover
 from .watch import LifeboatConfigEntry, Primary, Watcher
-from .zigbee import REASON_OWN_ZHA, ZHA, ZigbeeFailed, async_load_zha, async_release_network, async_why_unusable, async_zha_entries
+from .zigbee import REASON_OWN_ZHA, REASON_STUCK, ZHA, ZigbeeFailed, async_is_stopping, async_load_zha, async_release_network, async_stop_zha, async_why_unusable, async_zha_entries
 
 _LOGGER = logging.getLogger(__name__)
 
 # Why the standby does not have the radio, for the user.
 _NO_ENTRY: Final = "The standby has no ZHA entry for the Zigbee network. The main server creates it with the next copy"
 _NO_ADDRESS: Final = "The address of the Zigbee radio cannot be read from the ZHA entry on the standby"
-_STUCK: Final = "ZHA could not be stopped on the standby, and may still be using the Zigbee radio: restart Home Assistant there"
 _LOST: Final = "The connection to the Zigbee radio was lost"
 _TOO_SLOW: Final = f"ZHA did not start on the standby within {RADIO_TAKE_LIMIT // 60} minutes"
 _FAILED: Final = "The standby could not take over the Zigbee radio: see the log there"
-
-# The states of an entry in which ZHA may use the radio.
-_MAY_USE_RADIO: Final = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.FAILED_UNLOAD)
-
-# How often ZHA is disabled in a row, if something enables it again each time while it stops.
-_STOP_TRIES: Final = 5
 
 
 class _NotAdmitted(Exception):
@@ -76,14 +69,12 @@ class Radio:
         # Getting the radio, or finding out why it was lost.
         self._attempt: asyncio.Task[None] | None = None
         self._letting_go: asyncio.Task[bool] | None = None
-        self._disabling: asyncio.Task[bool] | None = None
         # The radio is lost, but it is not known yet whether that was the primary. Only then the state machine learns of it.
         self._losing = False
         self._stopped = False
-        # The reason that is in the log already, whether an error of the checks is, and whether it says that something enables ZHA again and again.
+        # The reason that is in the log already, and whether an error of the checks is.
         self._logged: str | None = None
         self._failing = False
-        self._enabled_again = False
 
     @property
     def holding(self) -> bool:
@@ -93,7 +84,7 @@ class Radio:
     @property
     def is_busy(self) -> bool:
         """Whether ZHA may be using the radio here: it has it, is getting it, or has not stopped yet."""
-        return self.holding or _running(self._attempt) or _running(self._letting_go) or self._is_stopping()
+        return self.holding or _running(self._attempt) or _running(self._letting_go) or async_is_stopping(self.hass)
 
     @property
     def warning(self) -> str | None:
@@ -190,11 +181,6 @@ class Radio:
         entry, _ = async_zha_entries(self.hass)
         return entry is not None and entry.disabled_by is None
 
-    @callback
-    def _is_stopping(self) -> bool:
-        """Whether ZHA may not have stopped yet, because Lifeboat lets go of the radio or has just lost it."""
-        return _running(self._disabling)
-
     async def _async_check(self) -> None:
         """Look at the network, and act on it."""
         primary, probe = self._watcher.primary, self._watcher.probe
@@ -217,7 +203,7 @@ class Radio:
         if enabled or _running(self._attempt):
             if not wanted or probe is None or probe.primary_port_open:
                 self._let_go()
-            elif not self.holding and not _running(self._attempt) and not self._is_stopping():
+            elif not self.holding and not _running(self._attempt) and not async_is_stopping(self.hass):
                 # Somebody has enabled it by hand, or the standby crashed while it had the radio.
                 if probe.router_ok and not self.given_up:
                     self._try()
@@ -230,7 +216,7 @@ class Radio:
             # Also if there is nothing to let go of: a primary that restarts again and again has to be gone for a while first, each time.
             self._takeover.let_go(monotonic())
         # Asked in any case, because this is how it learns of the primary's port and of the time.
-        may = self._takeover.may_take(monotonic(), down=wanted and not self._is_stopping(), port_open=probe.primary_port_open, router_ok=probe.router_ok)
+        may = self._takeover.may_take(monotonic(), down=wanted and not async_is_stopping(self.hass), port_open=probe.primary_port_open, router_ok=probe.router_ok)
         self._save()
         if may:
             self._try()
@@ -246,7 +232,7 @@ class Radio:
         except _CalledOff:
             self._takeover.let_go(monotonic())
         except _NotAdmitted as err:
-            self._disable()
+            async_stop_zha(self.hass)
             self._failed(self._takeover.not_admitted, str(err))
         except _Lost as err:
             await self._async_lose(str(err))
@@ -325,7 +311,7 @@ class Radio:
     async def _async_ask(self, entry: ConfigEntry) -> None:
         """Make sure that the radio lets the standby in, and that the primary is still away right before ZHA is enabled."""
         if entry.state is not ConfigEntryState.NOT_LOADED:
-            raise _NotAdmitted(_STUCK)
+            raise _NotAdmitted(REASON_STUCK)
         await self._async_probe(entry)
         await asyncio.sleep(RADIO_PAUSE)
         primary = self._watcher.primary
@@ -353,7 +339,7 @@ class Radio:
         """ZHA has lost the radio, or could not start with it. Keep it from trying again, and note that as a loss, unless the primary is back: a gate drops the standby for it, often before the next look at its port."""
         self._losing = True
         try:
-            self._disable()
+            async_stop_zha(self.hass)
             is_back = not self._is_wanted() or await self._watcher.async_port_open(self._watcher.primary)
         except Exception:
             _LOGGER.exception("Could not look whether the main server is back after the Zigbee radio was lost")
@@ -405,46 +391,10 @@ class Radio:
         if _running(attempt):
             attempt.cancel()
         # Before anything is waited for, because the standby can crash meanwhile, and would start with ZHA enabled.
-        disabling = self._disable()
+        stopping = async_stop_zha(self.hass)
         if attempt is not None:
             await asyncio.wait([attempt])
-        return await disabling
-
-    @callback
-    def _disable(self) -> asyncio.Task[bool]:
-        """Begin to stop ZHA for good, unless that is going on already. Nothing that ends an attempt may end this."""
-        if not _running(self._disabling):
-            self._disabling = self.hass.async_create_task(self._async_disable(), f"{DOMAIN} disable ZHA")
-        return self._disabling
-
-    async def _async_disable(self) -> bool:
-        """Disable the entry, and return whether ZHA has stopped. If somebody enables it while it stops, Home Assistant starts it again as part of the same reload, so one try may not be enough."""
-        for _ in range(_STOP_TRIES):
-            entry, _ = async_zha_entries(self.hass)
-            if entry is None:
-                return True
-            was_enabled = entry.disabled_by is None
-            try:
-                await self.hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
-                if entry.disabled_by is not None:
-                    # If something else had just disabled it, that returned at once, but ZHA may still be stopping.
-                    async with entry.setup_lock:
-                        pass
-            except UnknownEntry:
-                # Deleted in the meantime.
-                continue
-            except Exception:
-                _LOGGER.exception("Could not disable ZHA")
-            if entry.disabled_by is not None:
-                self._enabled_again = False
-                is_stuck = entry.state in _MAY_USE_RADIO
-                if is_stuck and was_enabled:
-                    _LOGGER.error(_STUCK)
-                return not is_stuck
-        if not self._enabled_again:
-            _LOGGER.warning("ZHA is enabled again each time that Lifeboat disables it, so it may still be using the Zigbee radio")
-        self._enabled_again = True
-        return False
+        return await stopping
 
     @callback
     def _save(self) -> None:

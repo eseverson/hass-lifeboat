@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryDisabler, ConfigEntryState
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryDisabler, ConfigEntryState, UnknownEntry
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
@@ -37,6 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 ZHA: Final = "zha"
 
 REASON_OWN_ZHA: Final = "The standby has a Zigbee integration of its own, which Lifeboat leaves alone"
+REASON_STUCK: Final = "ZHA could not be stopped on the standby, and may still be using the Zigbee radio: restart Home Assistant there"
 
 # Why the primary cannot share its network.
 _PLUGGED_IN: Final = "The Zigbee radio is plugged into this server, where the standby cannot reach it"
@@ -68,12 +69,21 @@ _OWN_NAMES: Final = ("localhost", "core-silabs-multiprotocol")
 # What SQLite keeps next to a database.
 _LOGS: Final = ("-wal", "-shm")
 
+# The states of an entry in which ZHA may use the radio.
+_MAY_USE_RADIO: Final = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.FAILED_UNLOAD)
+
+# How often ZHA is disabled in a row, if something enables it again each time while it stops.
+_STOP_TRIES: Final = 5
+
 # Held while this standby reads or changes its copy or its entry.
 _LOCK: HassKey[asyncio.Lock] = HassKey("lifeboat_zigbee")
 # How often the primary has released its network since Home Assistant started.
 _RELEASES: HassKey[int] = HassKey("lifeboat_zigbee_releases")
 # Whether the log already says why ZHA cannot be loaded.
 _REPORTED: HassKey[bool] = HassKey("lifeboat_zigbee_reported")
+# What last stopped ZHA, or still does, and whether the log already says that something enables it again and again.
+_STOPPING: HassKey[asyncio.Task[bool]] = HassKey("lifeboat_zigbee_stopping")
+_ENABLED_AGAIN: HassKey[bool] = HassKey("lifeboat_zigbee_enabled_again")
 
 
 class ZigbeeFailed(Exception):
@@ -507,6 +517,58 @@ def async_zha_entries(hass: HomeAssistant) -> tuple[ConfigEntry | None, bool]:
     entries = hass.config_entries.async_entries(ZHA, include_ignore=False)
     # The ID does not tell: on a standby that was set up from a backup of the primary, the user's entry has the same one.
     return next((entry for entry in entries if entry.source == DOMAIN), None), any(entry.source != DOMAIN for entry in entries)
+
+
+@callback
+def async_uses_radio(hass: HomeAssistant) -> bool:
+    """Whether Lifeboat's ZHA may be using the radio here."""
+    entry, _ = async_zha_entries(hass)
+    return entry is not None and entry.state in _MAY_USE_RADIO
+
+
+@callback
+def async_is_stopping(hass: HomeAssistant) -> bool:
+    """Whether Lifeboat is stopping ZHA here, which can take long."""
+    stopping = hass.data.get(_STOPPING)
+    return stopping is not None and not stopping.done()
+
+
+@callback
+def async_stop_zha(hass: HomeAssistant) -> asyncio.Task[bool]:
+    """Begin to stop Lifeboat's ZHA for good, whoever has started it, unless that is going on already. The result is whether it has stopped, with its entry disabled. Whoever stops waiting for that must not end it. A ZHA of the user's is left alone."""
+    if not async_is_stopping(hass):
+        hass.data[_STOPPING] = hass.async_create_task(_async_stop_zha(hass), f"{DOMAIN} stop ZHA")
+    return hass.data[_STOPPING]
+
+
+async def _async_stop_zha(hass: HomeAssistant) -> bool:
+    """Disable the entry, and return whether ZHA has stopped. If somebody enables it while it stops, Home Assistant starts it again as part of the same reload, so one try may not be enough."""
+    for _ in range(_STOP_TRIES):
+        entry, _ = async_zha_entries(hass)
+        if entry is None:
+            return True
+        was_enabled = entry.disabled_by is None
+        try:
+            await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+            if entry.disabled_by is not None:
+                # If something else had just disabled it, that returned at once, but ZHA may still be stopping.
+                async with entry.setup_lock:
+                    pass
+        except UnknownEntry:
+            # Deleted in the meantime.
+            continue
+        except Exception:
+            _LOGGER.exception("Could not disable ZHA")
+        if entry.disabled_by is not None:
+            hass.data[_ENABLED_AGAIN] = False
+            is_stuck = entry.state in _MAY_USE_RADIO
+            if is_stuck and was_enabled:
+                _LOGGER.error(REASON_STUCK)
+            return not is_stuck
+    if not hass.data.get(_ENABLED_AGAIN):
+        _LOGGER.warning("ZHA is enabled again each time that Lifeboat disables it, so it may still be using the Zigbee radio")
+    hass.data[_ENABLED_AGAIN] = True
+    return False
 
 
 @callback
