@@ -201,6 +201,12 @@
     "not_primary": {
       "message": "Lifeboat is not running as the primary on this Home Assistant instance."
     },
+    "not_standby": {
+      "message": "Lifeboat is not running as the standby on this Home Assistant instance."
+    },
+    "no_takeover": {
+      "message": "Lifeboat could not start what takes over the Zigbee radio. The log says why."
+    },
     "no_pairing": {
       "message": "Lifeboat has no pairing of the standby on record for {device}."
     },
@@ -221,6 +227,10 @@
           "description": "The Matter device to remove the pairing from."
         }
       }
+    },
+    "retry_zigbee_takeover": {
+      "name": "Retry Zigbee takeover",
+      "description": "Run this on the standby. It tries again at once to take over the Zigbee radio in an outage, even if it has stopped trying because it kept losing the radio. It does nothing while the standby sees the main server running. If the main server is running where the standby cannot see it, each attempt can interrupt its Zigbee devices for a moment."
     },
     "send_test_alert": {
       "name": "Send test alert",

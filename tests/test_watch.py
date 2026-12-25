@@ -7,10 +7,11 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
+from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import CoreState, HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed, async_mock_service
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events, async_fire_time_changed, async_mock_service
 
 from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.watch import tcp_open
@@ -49,6 +50,14 @@ async def test_sensor_is_unknown_until_the_first_heartbeat(hass: HomeAssistant, 
     assert hass.states.get(SENSOR).state == "unknown"
     await go_down(hass, world, 99999)
     assert not phone
+
+
+async def test_the_first_heartbeat_changes_the_sensor_once(hass: HomeAssistant, primary) -> None:
+    """Never on without since when, although the takeover hears of the heartbeat first."""
+    await primary(HELLO)
+    changes = async_capture_events(hass, EVENT_STATE_CHANGED)
+    await primary("lifeboat/heartbeat")
+    assert [set(event.data["new_state"].attributes) >= {"since"} for event in changes if event.data["entity_id"] == SENSOR] == [True]
 
 
 async def test_down_and_back(hass: HomeAssistant, paired, world: World, phone) -> None:

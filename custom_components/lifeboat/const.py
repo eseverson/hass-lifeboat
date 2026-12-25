@@ -9,6 +9,8 @@ DASHBOARD_PATH: Final = "/lifeboat"
 PRIMARY_SENSOR: Final = "binary_sensor.lifeboat_primary"
 # On the primary.
 COVERAGE_SENSOR: Final = "sensor.lifeboat_coverage"
+# The action behind the page's "Try again" button.
+RETRY_ZIGBEE_TAKEOVER: Final = "retry_zigbee_takeover"
 
 # Both instances speak this; they may be months apart, so it only changes on an incompatible change.
 PROTOCOL: Final = 1

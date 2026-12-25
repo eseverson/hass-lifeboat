@@ -228,7 +228,7 @@ class Watcher:
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
-        """Call the listener after every change of status, of the primary or of what is shown."""
+        """Call the listener after every change of status, of the primary, of what is shown, or of what the page says about Zigbee."""
         self._listeners.add(listener)
         return lambda: self._listeners.discard(listener)
 
@@ -253,7 +253,13 @@ class Watcher:
 
     async def async_set_zigbee(self, record: ZigbeeRecord | None) -> None:
         self.zigbee = record
+        self.zigbee_changed()
         await self._async_save()
+
+    @callback
+    def zigbee_changed(self) -> None:
+        """Tell the listeners if the radio has changed hands, or anything else that the page says about Zigbee. The takeover must not depend on them."""
+        self._safely(self._notify, "The page may be out of date about Zigbee")
 
     @callback
     def set_alarms(self, noted: list[str], announced: list[str]) -> None:
@@ -262,9 +268,10 @@ class Watcher:
         self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
 
     async def async_heartbeat(self) -> None:
-        self._heard = monotonic()
         self._safely(self.safety.heard)
+        # First, because it can call the listeners, which are to hear of a new status together with its time.
         self._radio_heard()
+        self._heard = monotonic()
         await self._async_apply(self._detector.heartbeat(self._heard))
 
     @callback
@@ -324,7 +331,8 @@ class Watcher:
             self._safely(self.radio.heard, "The Zigbee takeover does not work")
 
     def _listened_to(self) -> tuple[Any, ...]:
-        return self.status, self.visible_status, self.since, self.primary, tuple(self.shown)
+        radio = (self.radio.holding, self.radio.warning, self.radio.given_up) if self.radio else None
+        return self.status, self.visible_status, self.since, self.primary, tuple(self.shown), radio, self.zigbee and self.zigbee.made
 
     @callback
     def _notify(self) -> None:
