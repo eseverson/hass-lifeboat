@@ -177,6 +177,10 @@
         }
       }
     },
+    "zigbee_not_released": {
+      "title": "The standby may still have a copy of the Zigbee network",
+      "description": "No Zigbee device has the label any more, so the standby is to delete its copy of the Zigbee network. That has not worked yet: {reason}.\n\nA copy contains the network key. Whoever has it can join the network and control its devices.\n\nLifeboat keeps trying, and this message goes away once no copy is left there."
+    },
     "standby_replaced": {
       "title": "The standby was replaced",
       "fix_flow": {

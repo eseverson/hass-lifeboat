@@ -55,6 +55,7 @@ async def test_pairing_stores_the_node_and_the_new_index(house: Household, hass_
         "last_slot": [],
         "label": {"configured": "critical", "label_id": "critical", "created_at": lr.async_get(house.hass).async_get_label("critical").created_at.isoformat()},
         "carriers": {lock: [lock]},
+        "zigbee": None,
     }
 
     # Neither another run nor a restart pairs it again.

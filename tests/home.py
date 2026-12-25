@@ -21,9 +21,10 @@ class Home:
         self.label = lr.async_get(hass).async_create("critical").label_id
         self._entries: dict[str, MockConfigEntry] = {}
 
-    def entry(self, domain: str) -> MockConfigEntry:
+    def entry(self, domain: str, **fields: Any) -> MockConfigEntry:
+        """The config entry of an integration, created the first time with these fields."""
         if domain not in self._entries:
-            self._entries[domain] = MockConfigEntry(domain=domain)
+            self._entries[domain] = MockConfigEntry(domain=domain, **fields)
             self._entries[domain].add_to_hass(self.hass)
         return self._entries[domain]
 

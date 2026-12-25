@@ -19,7 +19,7 @@ from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node,
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
 from .watch import AlertNotAccepted, Primary, Watcher
-from .zigbee import NetworkInUse, SharedNetwork, ZigbeeFailed, async_prepare, async_release_network
+from .zigbee import NetworkInUse, SharedNetwork, ZigbeeFailed, async_prepare, async_prepared_entry, async_release_network
 
 # Why a device would not work here in an outage, for the user of the primary.
 REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
@@ -289,7 +289,7 @@ async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConne
     """Take over the names and areas of the primary, and show what it shares. What it only holds on to stays shown if it was. This is all the primary holds, so what else Lifeboat has set up here is let go of."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
-    shown, missing, unchecked = async_apply(hass, msg["devices"], watcher.shown)
+    shown, missing, unchecked = async_apply(hass, msg["devices"], watcher.shown, async_prepared_entry(hass, watcher))
     shown += async_still_shown(hass, msg["held"], [entity_id for entity_id in watcher.shown if entity_id not in shown])
     await watcher.async_set_shown(shown)
     connection.send_result(msg["id"], {"missing": missing, "unchecked": unchecked})

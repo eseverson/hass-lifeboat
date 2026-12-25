@@ -40,7 +40,11 @@ class Household:
         # What the standby's page shows, with the device each entity belongs to there, and which entities the standby does not have. By the primary's IDs.
         self.page: dict[str, tuple[str, list[str]]] = {}
         self.absent: set[str] = set()
-        commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "describe": self._describe, "test": self._test}
+        # Whether the standby has a copy of the Zigbee network, and with it the entry that its devices are registered for.
+        self.has_zigbee = False
+        # How much time has passed with later(), in seconds, for a test that gives the code a clock.
+        self.passed = 0.0
+        commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "prepare_zigbee": self._prepare_zigbee, "release_zigbee": self._release_zigbee, "describe": self._describe, "test": self._test}
         server.replies.update({f"lifeboat/{command}": reply for command, reply in commands.items()})
 
     @property
@@ -102,6 +106,7 @@ class Household:
 
     async def later(self, seconds: float) -> None:
         """Let time pass, and give what was due then a moment to finish."""
+        self.passed += seconds
         async_fire_time_changed(self.hass, dt_util.utcnow() + timedelta(seconds=seconds))
         await self.hass.async_block_till_done()
         await asyncio.sleep(0.05)
@@ -154,6 +159,14 @@ class Household:
         found = [node_id for node_id, (device, _) in self.nodes.items() if device.info.uniqueID == message["unique_id"]]
         return self._answer(found[0] if len(found) == 1 else None)
 
+    def _prepare_zigbee(self, _message: dict[str, Any]) -> dict[str, Any]:
+        self.has_zigbee = True
+        return {}
+
+    def _release_zigbee(self, _message: dict[str, Any]) -> dict[str, Any]:
+        self.has_zigbee = False
+        return {}
+
     @property
     def _matter_runs(self) -> bool:
         return self.server.replies["lifeboat/hello"]["matter_fabric"] is not None
@@ -168,7 +181,7 @@ class Household:
                 entity_id = entity["entity_id"]
                 if item["kind"] == Kind.MATTER and not self._matter_runs and entity_id in self.page:
                     unchecked.append(entity_id)
-                elif entity_id in self.absent or (item["kind"] == Kind.MATTER and not self._matter_runs):
+                elif entity_id in self.absent or (item["kind"] == Kind.MATTER and not self._matter_runs) or (item["kind"] == Kind.ZHA and not self.has_zigbee):
                     missing.append(entity_id)
                     continue
                 if entity["show"]:

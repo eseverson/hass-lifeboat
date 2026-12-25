@@ -33,6 +33,27 @@ def test_labeled_device_yields_its_controllable_entities(home: Home) -> None:
     assert home.targets() == [Target(device, Kind.MQTT, expected, None)]
 
 
+@pytest.mark.parametrize("platform", [kind.value for kind in Kind if kind is not Kind.UNSUPPORTED])
+def test_a_labeled_device_includes_its_safety_sensors(home: Home, platform: str) -> None:
+    device = home.device(platform, "sink", labeled=True)
+    for device_class in ("moisture", "smoke", "gas", "carbon_monoxide", "heat"):
+        home.entity(f"binary_sensor.{device_class}", platform, device, original_device_class=device_class)
+    # What the user says about a sensor counts before what its integration says.
+    for name, says, is_shown_as in (("cable", "problem", "moisture"), ("window", "smoke", "window")):
+        home.entity(f"binary_sensor.{name}", platform, device, original_device_class=says)
+        home.entities.async_update_entity(f"binary_sensor.{name}", device_class=is_shown_as)
+    home.entity("binary_sensor.door", platform, device, original_device_class="door")
+    home.entity("binary_sensor.battery", platform, device, original_device_class="battery")
+    home.entity("binary_sensor.overheating", platform, device, original_device_class="heat", entity_category=EntityCategory.DIAGNOSTIC)
+    home.entity("binary_sensor.other", platform, device)
+    home.entity("sensor.temperature", platform, device, original_device_class="temperature")
+    home.entity("sensor.gas", platform, device, original_device_class="gas")
+
+    [target] = home.targets()
+    assert (target.device_id, target.kind.value) == (device, platform)
+    assert [entity_id.removeprefix("binary_sensor.") for entity_id in target.entity_ids] == ["cable", "carbon_monoxide", "gas", "heat", "moisture", "smoke"]
+
+
 def test_labeled_entity_yields_only_itself(home: Home) -> None:
     device = home.device("mqtt", "plug")
     home.entity("switch.plug", "mqtt", device)
@@ -84,10 +105,11 @@ def test_targets_are_sorted_by_device_id(home: Home) -> None:
 @pytest.mark.parametrize(
     ("platforms", "kind"),
     [
-        (("esphome", "wled", "mqtt", "matter"), Kind.MATTER),
+        (("zha", "esphome", "wled", "mqtt", "matter"), Kind.MATTER),
         (("esphome", "wled", "mqtt"), Kind.MQTT),
         (("esphome", "wled"), Kind.WLED),
-        (("esphome",), Kind.ESPHOME),
+        (("zha", "esphome"), Kind.ESPHOME),
+        (("zha",), Kind.ZHA),
     ],
 )
 def test_kind_priority(home: Home, platforms: tuple[str, ...], kind: Kind) -> None:
@@ -137,6 +159,17 @@ def test_labeled_entity_without_a_counterpart_is_unsupported(home: Home) -> None
     home.entity("switch.tplink", "tplink", device, labeled=True)
 
     assert home.targets() == [Target("switch.tplink", Kind.UNSUPPORTED, ("switch.tplink",), "No counterpart on the standby: it gets this device through Matter, which has no such entity")]
+
+
+def test_only_a_sensor_of_the_same_danger_is_a_counterpart(home: Home) -> None:
+    """A label on something that is no safety sensor must not put one on the standby's page in its place."""
+    device = home.device("matter", "sink", identifier=f"{NODE}-MatterNodeDevice")
+    home.entity("binary_sensor.leak", "matter", device, original_device_class="moisture")
+    home.entity("binary_sensor.leak_2", "tplink", device, labeled=True, original_device_class="moisture")
+    door = home.entity("binary_sensor.door", "tplink", device, labeled=True, original_device_class="door")
+    unsupported, matter = sorted(home.targets(), key=lambda target: target.kind is Kind.MATTER)
+    assert (matter.device_id, matter.entity_ids) == (device, ("binary_sensor.leak",))
+    assert (unsupported.device_id, unsupported.kind) == (door, Kind.UNSUPPORTED)
 
 
 def test_a_labeled_entity_of_a_supported_platform_without_a_counterpart(home: Home) -> None:
