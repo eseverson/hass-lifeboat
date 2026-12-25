@@ -101,6 +101,7 @@ FAST = {
     "RETRY_AFTER": 60,
     "MISSING_RETRY": 10,
     "NOTIFY_RETRY": 10,
+    "SAFETY_CLEAR_AFTER": 10,
     # For the tests behind the coverage sensor: the daily one, the later retries of a failed one, and the wait until a loss is reported.
     "RUN_INTERVAL": 60,
     "TEST_FAILED_RETRY": 90,
@@ -134,19 +135,20 @@ notify:
     resource: http://127.0.0.1:{port}/notify
     title_param_name: title
     data_template:
-      url: "{{{{ data.url }}}}"
-      clickAction: "{{{{ data.clickAction }}}}"
+      # As text, because each value here is a template of its own.
+      data: "{{{{ data | to_json }}}}"
 """
 
 # What the test calls things on the primary; the standby has to end up with the same.
 LIGHT = {"entity_id": "light.porch_lamp", "name": "Porch lamp", "area": "Porch"}
 LOCK = {"entity_id": "lock.side_entrance", "name": "Side door", "area": "Hallway"}
 BUTTON = {"entity_id": "button.feed_the_cat", "name": "Cat feeder", "area": "Kitchen"}
+LEAK = {"entity_id": "binary_sensor.sink_water", "name": "Sink water", "area": "Kitchen"}
 RELAY = {"entity_id": "switch.garage_relay", "name": "Garage relay", "area": "Garage"}
 SERIAL = {"entity_id": "switch.cellar_serial", "name": "Cellar serial", "area": "Cellar"}
 KEYLESS = {"entity_id": "switch.attic_fan", "name": "Attic fan", "area": "Attic"}
 # By name, how the coverage sensor on the primary has to say each was tested.
-EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored", RELAY["name"]: "live"}
+EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored", LEAK["name"]: "mirrored", RELAY["name"]: "live"}
 NO_ANSWER = "The standby got no answer from the device"
 REFUSED = {
     SERIAL["name"]: "Serial adapter: a second connection could take it away from this server",
@@ -164,7 +166,13 @@ MQTT_DEVICES = {
         "state_unlocked": "UNLOCKED",
     },
     "button": {"name": None, "command_topic": "e2e/button/set", "payload_press": "PRESS"},
+    "binary_sensor": {"name": None, "state_topic": "e2e/leak/state", "device_class": "moisture"},
 }
+
+# What every alert has in its data, and what those about a danger have in addition.
+OPENS_PAGE = {"url": "/lifeboat", "clickAction": "/lifeboat"}
+URGENT = {**OPENS_PAGE, "priority": "high", "channel": "Lifeboat safety", "importance": "high", "push": {"interruption-level": "time-sensitive"}}
+WET, DRY = f"Water detected: {LEAK['name']}", f"No more water: {LEAK['name']}"
 
 
 class Abort(Exception):
@@ -342,7 +350,7 @@ class Notifications:
             "utc": datetime.now(UTC).isoformat(),
             "title": body.pop("title", None),
             "message": body.pop("message", None),
-            "data": body,
+            "data": json.loads(body["data"]),
         }
         self.received.append(entry)
         log(f"NOTIFICATION {entry['title']!r}: {entry['message']!r} {entry['data']}")
@@ -351,16 +359,20 @@ class Notifications:
     def titles(self, since: int = 0) -> list[str]:
         return [entry["title"] for entry in self.received[since:]]
 
+    def find(self, title: str, since: int = 0) -> dict | None:
+        return next((entry for entry in self.received[since:] if entry["title"] == title), None)
+
 
 # The MQTT devices.
 
 
 class Devices:
-    """A lock and a button that exist only in MQTT discovery."""
+    """A lock, a button and a leak sensor that exist only in MQTT discovery."""
 
     def __init__(self, port: int) -> None:
         self.port = port
         self.commands: list[tuple[str, str]] = []
+        self.leak = "OFF"
         self._ready = asyncio.Event()
         self.task: asyncio.Task | None = None
 
@@ -385,6 +397,7 @@ class Devices:
                         await client.publish(f"homeassistant/{domain}/{identifier}/config", json.dumps(payload), qos=1, retain=True)
                     if not self.commands:
                         await client.publish("e2e/lock/state", "LOCKED", qos=1, retain=True)
+                    await client.publish("e2e/leak/state", self.leak, qos=1, retain=True)
                     self._ready.set()
                     async for message in client.messages:
                         topic, payload = str(message.topic), message.payload.decode()
@@ -397,6 +410,12 @@ class Devices:
                                 check(False, "the lock is sent only LOCK or UNLOCK", payload)
             except aiomqtt.MqttError:
                 await asyncio.sleep(2)
+
+    async def turn_leak(self, state: str) -> None:
+        """Make the leak sensor wet, which is ON, or dry."""
+        self.leak = state
+        async with aiomqtt.Client("127.0.0.1", self.port) as client:
+            await client.publish("e2e/leak/state", state, qos=1, retain=True)
 
     def presses(self) -> int:
         return self.commands.count(("e2e/button/set", "PRESS"))
@@ -580,14 +599,14 @@ async def lose_the_light(host: Host, primary: HomeAssistant, standby: HomeAssist
         # Any other reason could come from what the standby remembers, with the read itself still answered from a cache.
         require(entry["reason"] == NO_ANSWER, "because the standby's read got no answer", entry["reason"])
         check(here["state"] != "unavailable", "while the standby's light entity does not yet show anything wrong", here["state"])
-        check((entry["count"], entry["total"], entry["evidence"]) == ("2", 3, "live"), "coverage reads 2 of 3, from a live test", entry)
+        check((entry["count"], entry["total"], entry["evidence"]) == ("3", 4, "live"), "coverage reads 3 of 4, from a live test", entry)
         sent = ANSI.sub("", await host.logs("ha-standby", since))
         check(re.search(rf'Sending .*"ok":false,"evidence":"live","reason":"{NO_ANSWER}"', sent), "the standby's own test of the light failed for that reason")
         check(await until(reported, 240, 5), "and the loss is reported as a repair issue")
     finally:
         await host.arun(f"docker unpause {PREFIX}-light")
     back = time.monotonic()
-    await coverage(primary, [LIGHT, LOCK, BUTTON], 300, "with the light back")
+    await coverage(primary, [LIGHT, LOCK, BUTTON, LEAK], 300, "with the light back")
     log(f"      after {time.monotonic() - back:.0f} s")
 
     async def cleared():
@@ -635,7 +654,7 @@ async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssis
     for device_id in ids.values():
         await primary.add_label(device_id, ["critical"])
     require(await mirrored(standby, "esphome", "switch", RELAY, 180), "the relay reached the standby")
-    await coverage(primary, [LOCK, BUTTON, RELAY], 180, "with the ESPHome devices labeled", refused=(SERIAL, KEYLESS))
+    await coverage(primary, [LOCK, BUTTON, LEAK, RELAY], 180, "with the ESPHome devices labeled", refused=(SERIAL, KEYLESS))
     found = await entries(standby)
     check([(entry["title"], entry["state"]) for entry in found] == [("E2E switch", "loaded")], "the standby has its own entry for the relay, and none for the others", found)
 
@@ -673,7 +692,7 @@ async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssis
         return await entries(standby) == [] and not any(entry["platform"] == "esphome" for entry in entities)
 
     check(await until(released, 300, 5), "the standby's entry and entities are gone", await entries(standby))
-    await coverage(primary, [LOCK, BUTTON], 180, "after unlabeling the ESPHome devices")
+    await coverage(primary, [LOCK, BUTTON, LEAK], 180, "after unlabeling the ESPHome devices")
     # A new connection, which the device only accepts with the key it had.
     async with primary.session.post(f"{primary.url}/api/config/config_entries/entry/{mine['entry_id']}/reload", headers=primary._headers) as response:
         check(response.status == 200, "the primary reloads its own entry", response.status)
@@ -756,7 +775,7 @@ async def send_test_alert(primary: HomeAssistant, notifications: Notifications, 
     check([entry["title"] for entry in received] == ["Lifeboat test alert"], "the phone gets the test alert exactly once", notifications.titles(count))
     if received:
         check(received[0]["message"].startswith("This is only a test.") and received[0]["message"].endswith(AWAY_HINT), "and it says that it is only a test", received[0]["message"])
-        check(received[0]["data"] == {"url": "/lifeboat", "clickAction": "/lifeboat"}, "and opens /lifeboat", received[0]["data"])
+        check(received[0]["data"] == OPENS_PAGE, "and opens /lifeboat", received[0]["data"])
 
 
 async def alerts(args: argparse.Namespace, primary: HomeAssistant, standby: HomeAssistant, notifications: Notifications) -> None:
@@ -803,7 +822,7 @@ async def pair_again_as_new(host: Host, primary: HomeAssistant, standby: HomeAss
         {"next_step_id": "primary"},
         {"url": f"http://127.0.0.1:{STANDBY_PORT}", "token": standby.token, "label": "critical", "address": f"http://127.0.0.1:{PRIMARY_PORT}", "router_host": ""},
     )
-    await coverage(primary, [LIGHT, LOCK, BUTTON], 180, "with the records made anew")
+    await coverage(primary, [LIGHT, LOCK, BUTTON, LEAK], 180, "with the records made anew")
     sent = ANSI.sub("", await host.logs("ha-standby", since))
     check("'type': 'lifeboat/find_matter'" in sent and "'type': 'lifeboat/adopt_matter'" not in sent, "the standby was asked for the light, not paired with it again")
     check(await fabrics(primary, light_id) == ["Home", "Lifeboat"], "the light has the one pairing of the standby", await fabrics(primary, light_id))
@@ -887,6 +906,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     light_id = await name_on_primary(primary, "matter", "light", LIGHT)
     lock_id = await name_on_primary(primary, "mqtt", "lock", LOCK)
     button_id = await name_on_primary(primary, "mqtt", "button", BUTTON)
+    leak_id = await name_on_primary(primary, "mqtt", "binary_sensor", LEAK)
     check(await fabrics(primary, light_id) == ["Home"], "light is paired with the primary alone", await fabrics(primary, light_id))
     if page:
         await page.shot("empty")
@@ -917,18 +937,19 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     await switch_light("on", watch_primary=True)
     await switch_light("off", watch_primary=True)
 
-    log("--- Labeling the lock and the button")
-    await primary.add_label(lock_id, ["critical"])
-    await primary.add_label(button_id, ["critical"])
+    log("--- Labeling the lock, the button and the leak sensor")
+    for device_id in (lock_id, button_id, leak_id):
+        await primary.add_label(device_id, ["critical"])
     await mirrored(standby, "mqtt", "lock", LOCK, 120)
     await mirrored(standby, "mqtt", "button", BUTTON, 120)
+    await mirrored(standby, "mqtt", "binary_sensor", LEAK, 120)
 
     async def page_lists_all():
         content = await standby.page()
-        return all(item["entity_id"] in content for item in (LIGHT, LOCK, BUTTON))
+        return all(item["entity_id"] in content for item in (LIGHT, LOCK, BUTTON, LEAK))
 
-    check(await until(page_lists_all, 60), "the standby's page lists the light, the lock and the button")
-    await coverage(primary, [LIGHT, LOCK, BUTTON], 180, "with all three labeled")
+    check(await until(page_lists_all, 60), "the standby's page lists the light, the lock, the button and the leak sensor")
+    await coverage(primary, [LIGHT, LOCK, BUTTON, LEAK], 180, "with all four labeled")
 
     async def switch_lock(action: str, wanted: str, watch_primary: bool) -> None:
         await standby.call(f"lock.{action}", LOCK["entity_id"])
@@ -992,10 +1013,15 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
     async def alerted(title: str, since: int):
         return title in notifications.titles(since)
 
+    log("--- Water at the leak sensor")
+    await devices.turn_leak("ON")
+    check(await standby.state_is(LEAK["entity_id"], "on", 10), "the standby sees it")
+    check(notifications.titles(count) == [], "but says nothing before it takes the primary to be down", notifications.titles(count))
+
     check(await until(lambda: alerted("Home is down", count), 300), "one 'down' alert arrives within 5 minutes", notifications.titles(count))
-    if received := notifications.received[count:]:
+    if down := notifications.find("Home is down", count):
         # By the host's clock, which the standby's log is written by.
-        alerted_at = datetime.fromisoformat(received[0]["utc"]) + ahead
+        alerted_at = datetime.fromisoformat(down["utc"]) + ahead
         heartbeat = last_heartbeat(await host.logs("ha-standby"), before=alerted_at)
         require(heartbeat, "the standby's log has the heartbeats it received")
         silence, since_kill = (alerted_at - heartbeat).total_seconds(), (alerted_at - killed_at).total_seconds()
@@ -1005,13 +1031,18 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         check(earliest <= silence <= latest, f"it comes {earliest} to {latest} s after the last heartbeat, as without the test alert", f"{silence:.1f} s")
         early = down_after - timing.get("HEARTBEAT_INTERVAL", 30) - 5
         check(since_kill >= early, f"and not before {early} s after the kill", f"{since_kill:.1f} s")
+        check(down["data"] == OPENS_PAGE, "the alert opens /lifeboat", down["data"])
+    check(await until(lambda: alerted(WET, count), 15), "the alert about the water arrives on top of it", notifications.titles(count))
+    if wet := notifications.find(WET, count):
+        check(wet["message"] == f"{LEAK['area']}. Noticed by the standby while Home is down.", "with the area and who noticed it", wet["message"])
+        check(wet["data"] == URGENT, "and the data that make a phone wake up for it", wet["data"])
     check(await standby.state_is("binary_sensor.lifeboat_primary", "off", 10), "standby shows the primary as down")
     await switch_light("on", watch_primary=False)
     await switch_light("off", watch_primary=False)
     await switch_lock("unlock", "unlocked", watch_primary=False)
     await switch_lock("lock", "locked", watch_primary=False)
     if page:
-        since = re.search(r"since (\d\d:\d\d)", notifications.received[count]["message"] if len(notifications.received) > count else "")
+        since = re.search(r"since (\d\d:\d\d)", down["message"] if down else "")
         outage = f"Home has been down since {since[1] if since else '??'}. These controls still work without it."
         await page.shows("ha-alert", outage, "the open page turns to the alert by itself, with the time of the notification")
         await page.shot("down")
@@ -1023,10 +1054,13 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         require(await standby.state_is("binary_sensor.lifeboat_primary", "off", 300), "the restarted standby still has the primary down")
         await page.open()
         await page.shows("ha-alert", outage, "and the page still gives the start of the outage")
+    check(notifications.titles(count).count(WET) == 1, "still wet, still one alert about it", notifications.titles(count))
+    await devices.turn_leak("OFF")
+    # Longer than SAFETY_CLEAR_AFTER, with and without --fast.
     await asyncio.sleep(max(30, down_after / 2))
-    check(notifications.titles(count) == ["Home is down"], "exactly one alert while down", notifications.titles(count))
-    if received := notifications.received[count:]:
-        check(received[0]["data"] == {"url": "/lifeboat", "clickAction": "/lifeboat"}, "the alert opens /lifeboat", received[0]["data"])
+    # The first two go out at the same moment, so either can arrive first.
+    first, then = notifications.titles(count)[:2], notifications.titles(count)[2:]
+    check((sorted(first), then) == (["Home is down", WET], [DRY]), "one alert that the primary is down, one about the water, and one that it is gone", notifications.titles(count))
 
     log("--- Starting the primary again")
     count = len(notifications.received)
@@ -1076,7 +1110,7 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         return LIGHT["entity_id"] not in content and LOCK["entity_id"] in content
 
     check(await until(page_dropped, 60), "the page drops the light and keeps the lock")
-    await coverage(primary, [LOCK, BUTTON], 180, "after unlabeling the light")
+    await coverage(primary, [LOCK, BUTTON, LEAK], 180, "after unlabeling the light")
     check(await mirrored(standby, "mqtt", "lock", LOCK, 5), "the lock is as before")
     if page:
         await page.shot("after-unlabel")
@@ -1093,9 +1127,9 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
         check(errors == [], f"{instance.label}: Lifeboat logged no warnings or errors", errors[:3])
     check(len(complaints(UNEXPECTED)) == 1, "which a failure nobody asked for would have broken")
     # Every message of the whole run, so that one that came late, twice or out of turn is noticed wherever it came from.
-    outage = ["Home is down", "Home is back"]
-    expected = ["Lifeboat test alert"] * 3 + outage + (outage if key else [])
-    check(notifications.titles() == expected, f"the phone got {len(expected)} messages in all, and these", notifications.titles())
+    tests, outage = ["Lifeboat test alert"] * 3, ["Home is down", "Home is back"]
+    wanted = [[*tests, *first, DRY, "Home is back", *(outage if key else [])] for first in (("Home is down", WET), (WET, "Home is down"))]
+    check(notifications.titles() in wanted, f"the phone got {len(wanted[0])} messages in all, and these", notifications.titles())
 
 
 # The page, in a browser.
