@@ -20,6 +20,7 @@ from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DOMAIN, DOWN_AFTER, EVAL
 from .network import tcp_open
 from .outage import Event, OutageDetector, Probe, Status
 from .outbox import OUTAGE, Outbox, compose
+from .safety import SafetyWatch
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -93,6 +94,8 @@ class Watcher:
         self.shown: list[str] = []
         # The config entries that Lifeboat created here. Only these are deleted when the primary takes a device back.
         self.created: list[str] = []
+        # The safety sensors of which was said in this outage that they have turned on, and not yet that they are off again.
+        self.announced: list[str] = []
         # Wall-clock time of the last change between reachable and down.
         self.since: float | None = None
         # Wall-clock copy of the detector's down_since, which is on the monotonic clock.
@@ -102,6 +105,7 @@ class Watcher:
         self._heard: float | None = None
         self._store = standby_store(hass)
         self.outbox = Outbox(hass, entry, self._async_save)
+        self.safety = SafetyWatch(hass, entry, self, self.outbox)
         self._saved: dict[str, Any] | None = None
         # What the last look at the network found. None until this primary has been looked for.
         self._probe: Probe | None = None
@@ -148,6 +152,7 @@ class Watcher:
             self.since = data["since"]
             self.shown = data.get("shown", [])
             self.created = data.get("created", [])
+            self.announced = data.get("announced", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), _status(data["status"]), self._down_since)
         self._notified = self._listened_to()
@@ -155,6 +160,7 @@ class Watcher:
         self.entry.async_on_unload(self._stop)
         if data:
             self.outbox.resume(data)
+        self.safety.start()
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -166,6 +172,7 @@ class Watcher:
         if primary != self.primary:
             self._probe = None
         self.primary = primary
+        self.safety.heard()
         self._notify()
         await self._async_save()
 
@@ -178,14 +185,22 @@ class Watcher:
         self.created = list(created)
         await self._async_save()
 
+    @callback
+    def set_announced(self, announced: list[str]) -> None:
+        """Remember these sensors, and save them along with the messages about them."""
+        self.announced = announced
+        self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
+
     async def async_heartbeat(self) -> None:
         self._heard = monotonic()
+        self.safety.heard()
         await self._async_apply(self._detector.heartbeat(self._heard))
 
     @callback
     def async_goodbye(self) -> None:
         self._detector.goodbye(monotonic())
         self._heard = None
+        self.safety.heard()
         self._notify()
 
     async def _async_tick(self, _now: datetime | None) -> None:
@@ -214,6 +229,8 @@ class Watcher:
         # Alert before any await, so a change that arrives meanwhile cannot be announced first and then overtaken by this one.
         if event is not None:
             self._announce(event, outage_started, now)
+        if event is Event.WENT_DOWN:
+            self.safety.went_down()
         self._notify()
         await self._async_save()
 
@@ -237,6 +254,7 @@ class Watcher:
             "primary": asdict(self.primary) if self.primary else None,
             "shown": self.shown,
             "created": self.created,
+            "announced": self.announced,
             **self.outbox.stored(),
         }
         if data != self._saved:
