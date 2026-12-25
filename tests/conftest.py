@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from aiohomekit.exceptions import AuthenticationError
+from homeassistant.components.homekit_controller.const import KNOWN_DEVICES
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
@@ -199,6 +202,11 @@ async def accessories(hass: HomeAssistant, socket_enabled: None, mock_async_zero
     ):
         yield start
         await _unload(hass, "homekit_controller")
+        # When it stops, Home Assistant also disconnects what it could not set up. That raises the error once more if the accessory has rejected the key.
+        for device in (devices := hass.data.get(KNOWN_DEVICES, {})).values():
+            with suppress(AuthenticationError):
+                await device.pairing.shutdown()
+        devices.clear()
         for accessory in started:
             await accessory.stop()
 

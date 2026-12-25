@@ -39,8 +39,10 @@ async def test_a_dropped_controller_is_locked_out(hass: HomeAssistant, accessory
     entry = await set_up_entry(hass, regular)
     accessory.drop(regular["iOSPairingId"])
     assert accessory.controllers() == {admin["iOSPairingId"]: "admin"}
-    await until(lambda: not is_connected(hass, entry))
-    await hass.config_entries.async_reload(entry.entry_id)
+    assert not accessory.driver.http_server.connections
+    # Before Home Assistant can try to connect again: once its key has been rejected, unloading the entry fails with that same error.
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.config_entries.async_setup(entry.entry_id)
     assert entry.state is ConfigEntryState.SETUP_ERROR
     # Nobody can be left without an admin.
     accessory.pair(admin=False)
