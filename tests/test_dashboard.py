@@ -21,7 +21,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events, async_fire_time_changed, async_mock_service
 
 from custom_components.lifeboat.const import DOMAIN
-from custom_components.lifeboat.dashboard import LifeboatDashboard, build
+from custom_components.lifeboat.dashboard import LifeboatDashboard, ZigbeeView, build
 from custom_components.lifeboat.outage import Status
 
 from .conftest import HELLO, World
@@ -534,3 +534,142 @@ async def test_the_alert_does_not_need_the_page(hass: HomeAssistant, world: Worl
     await world.advance(hass, 200)
     assert [call.data["title"] for call in phone] == ["noir is down"]
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+ALSO = {"type": "heading", "heading": "Also available while noir is down"}
+
+
+def zigbee(hass: HomeAssistant, entity_id: str, device: str | None = None, *, area: str | None = None, state: str | None = None) -> str:
+    """Register an entity of ZHA, which has a state only while the standby has the radio."""
+    domain, object_id = entity_id.split(".")
+    device_id = None
+    if device:
+        entry = next(iter(hass.config_entries.async_entries("zha")), None)
+        if entry is None:
+            entry = MockConfigEntry(domain="zha")
+            entry.add_to_hass(hass)
+        device_id = dr.async_get(hass).async_get_or_create(config_entry_id=entry.entry_id, identifiers={("zha", device)}, name=device).id
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(domain, "zha", object_id, original_name=object_id, device_id=device_id).entity_id
+    # With a device the ID would start with the device's name.
+    registry.async_update_entity(created, new_entity_id=entity_id)
+    if area:
+        areas = ar.async_get(hass)
+        area_id = (areas.async_get_area_by_name(area) or areas.async_create(area)).id
+        registry.async_update_entity(entity_id, area_id=area_id)
+    if state is not None:
+        hass.states.async_set(entity_id, state)
+    return entity_id
+
+
+def muted(hass: HomeAssistant, card: dict[str, Any]) -> str:
+    """What a card of gray text says."""
+    assert (card["type"], card["grid_options"]) == ("markdown", FULL)
+    markup = Markup(Template(card["content"], hass).async_render(parse_result=False))
+    assert markup.tags == [("font", {"color": "gray"})]
+    return markup.text
+
+
+def under_the_alert(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """The cards that follow the alert about the primary."""
+    assert config["views"][0]["sections"][0]["column_span"] == 4
+    return sections(config)[0][1:]
+
+
+async def test_devices_without_a_state_are_in_one_muted_card(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    add(hass, "light.hall", "Hall")
+    shown = [
+        zigbee(hass, "light.cabinet", "Kitchen Cabinet Lights", area="Kitchen"),
+        "light.hall",
+        zigbee(hass, "switch.dining", "Dining Switch"),
+        zigbee(hass, "sensor.cabinet_power", "Kitchen Cabinet Lights"),
+        zigbee(hass, "switch.loose"),
+        zigbee(hass, "light.tree", "lamp 1"),
+        zigbee(hass, "light.sink", "Sink"),
+    ]
+    dr.async_get(hass).async_update_device(er.async_get(hass).async_get("light.tree").device_id, name_by_user="<b>{{ 1 }}</b> [x](y)")
+    hass.states.async_set("switch.loose", "on")
+    hass.states.async_remove("switch.loose")
+
+    result = sections(build(hass, shown, "noir"))[1:]
+
+    assert [cards[0]["heading"] for cards in result] == ["Hall", "Also available while noir is down"]
+    heading, card = result[-1]
+    assert heading == ALSO
+    assert "text_only" not in card
+    assert muted(hass, card) == "Kitchen Cabinet Lights, Dining Switch, loose, <b>{{ 1 }}</b> [x](y), Sink"
+    assert not set(card["content"].removeprefix('<font color="gray">').removesuffix("</font>")) & set("{}<>[]()*_`\\@\n")
+
+    # A page with nothing but these is not empty, and there is nothing to control on it yet.
+    config = build(hass, [shown[0]], "", status=Status.DOWN)
+    (heading, card), = sections(config)[1:]
+    assert heading["heading"] == "Also available while the main server is down"
+    assert muted(hass, card) == "Kitchen Cabinet Lights"
+    assert alert(hass, sections(config)[0][0]) == "The main server is down."
+
+    # Without such devices there is no such card.
+    assert [cards[0]["heading"] for cards in sections(build(hass, ["light.hall"], "noir"))[1:]] == ["Hall"]
+
+
+async def test_with_a_state_they_are_in_their_areas(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    shown = [
+        zigbee(hass, "light.cabinet", "Kitchen Cabinet Lights", area="Kitchen", state="off"),
+        zigbee(hass, "switch.dining", "Dining Switch", state="unavailable"),
+    ]
+    for view in (None, ZigbeeView(holding=True, warning=None, given_up=False, made=at("2026-12-23 14:05"))):
+        result = sections(build(hass, shown, "noir", zigbee=view))[1:]
+        assert [cards[0]["heading"] for cards in result] == ["Kitchen", "Other"]
+        assert [card["entity"] for cards in result for card in cards[1:]] == shown
+
+
+@pytest.mark.parametrize(
+    ("now", "holding", "sensor", "said"),
+    [
+        ("2026-12-23 16:00", True, "binary_sensor.leak", "Sensor states are from 14:05 unless the sensor has reported since."),
+        ("2026-12-23 16:00", True, "sensor.temperature", "Sensor states are from 14:05 unless the sensor has reported since."),
+        ("2026-12-24 14:05", True, "sensor.temperature", "Sensor states are from 14:05 unless the sensor has reported since."),
+        ("2026-12-24 14:06", True, "sensor.temperature", "Sensor states are from 14:05 on December 23 unless the sensor has reported since."),
+        ("2026-12-23 16:00", True, None, None),
+        ("2026-12-24 14:06", True, None, "The copy of the Zigbee network is from 14:05 on December 23."),
+        ("2026-12-24 14:06", False, "sensor.temperature", None),
+    ],
+)
+async def test_the_age_of_sensor_states(hass: HomeAssistant, standby: MockConfigEntry, freezer, now: str, holding: bool, sensor: str | None, said: str | None) -> None:
+    freezer.move_to(dt_util.utc_from_timestamp(at(now)))
+    # Neither a light of ZHA, a sensor of something else nor a sensor without a state is a Zigbee sensor shown.
+    shown = [zigbee(hass, "light.cabinet", "Lights", state="off"), add(hass, "sensor.other"), zigbee(hass, "sensor.asleep", "Asleep")]
+    hass.states.async_set("sensor.other", "1")
+    if sensor:
+        shown.append(zigbee(hass, sensor, "Sensor", state="off"))
+    view = ZigbeeView(holding=holding, warning=None, given_up=False, made=at("2026-12-23 14:05"))
+    cards = under_the_alert(build(hass, shown, "noir", status=Status.DOWN, zigbee=view))
+    assert [muted(hass, card) for card in cards] == ([said] if said else [])
+    assert all(card["text_only"] for card in cards)
+
+
+async def test_the_warning(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    reason = "</ha-alert>{{ 1 }} [x](y): no answer"
+    failing = ZigbeeView(holding=False, warning=reason, given_up=False, made=at("2026-12-23 14:05"))
+    (card,) = under_the_alert(build(hass, [], "noir", status=Status.DOWN, zigbee=failing))
+    assert alert(hass, card, "warning") == f"Zigbee devices cannot be controlled: {reason}."
+
+    stopped = ZigbeeView(holding=False, warning=reason, given_up=True, made=at("2026-12-23 14:05"))
+    card, button = under_the_alert(build(hass, [], "noir", status=Status.DOWN, zigbee=stopped))
+    assert alert(hass, card, "warning") == "Something else is using the Zigbee radio, so Lifeboat has stopped trying."
+    assert button == {
+        "type": "button",
+        "name": "Try again",
+        "icon": "mdi:refresh",
+        "tap_action": {"action": "perform-action", "perform_action": "lifeboat.retry_zigbee_takeover"},
+        "grid_options": FULL,
+    }
+
+
+@pytest.mark.parametrize("status", [Status.UP, Status.UNKNOWN, Status.LINK_BROKEN])
+async def test_none_of_this_while_the_primary_is_up_except_the_card(hass: HomeAssistant, standby: MockConfigEntry, status: Status) -> None:
+    shown = [zigbee(hass, "sensor.temperature", "Sensor", state="20"), zigbee(hass, "light.cabinet", "Lights")]
+    view = ZigbeeView(holding=True, warning="no answer", given_up=True, made=0.0)
+    config = build(hass, shown, "noir", status=status, zigbee=view)
+    assert len(sections(config)[0]) == 1
+    assert sections(config)[0] == sections(build(hass, shown, "noir", status=status))[0]
+    assert sections(config)[-1][0] == ALSO
