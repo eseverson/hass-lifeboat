@@ -21,6 +21,7 @@ from matter_server.common.errors import NodeNotResolving
 from pytest_homeassistant.common import MockConfigEntry, MockUser
 
 from custom_components.lifeboat.const import DOMAIN
+from custom_components.lifeboat.homekit import REASON_TRANSPORT
 from custom_components.lifeboat.plan import Adopted, Kind
 
 from .fake_matter import CODE
@@ -50,7 +51,7 @@ async def test_pairing_stores_the_node_and_the_new_index(house: Household, hass_
     assert len(house.sent("find_matter")) == 1
     assert hass_storage[STORE]["data"] == {
         "matter_fabric": "0000000000000ABC",
-        "adopted": {lock: {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": False}},
+        "adopted": {lock: {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": False, "controller": None}},
         "replaced": {},
         "last_slot": [],
         "label": {"configured": "critical", "label_id": "critical", "created_at": lr.async_get(house.hass).async_get_label("critical").created_at.isoformat()},
@@ -1215,7 +1216,7 @@ async def test_a_standby_on_this_servers_matter_server_is_left_alone(house: Hous
 async def test_no_device_is_taken_back_from_this_servers_matter_server(house: Household, hass_storage: dict[str, Any], fabric: str) -> None:
     lock = house.add()
     house.labels(lock)[2] = "Lifeboat"
-    record = {"kind": "matter", "standby_ref": ["15"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": True}
+    record = {"kind": "matter", "standby_ref": ["15"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": True, "controller": None}
     hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": {"matter_fabric": fabric, "adopted": {lock: record}, "replaced": {}, "last_slot": []}}
     house.hello(matter_fabric=OWN_FABRIC)
     house.nodes[15] = (house.node(lock).device, 3)
@@ -2249,6 +2250,60 @@ async def test_an_error_in_a_listener_keeps_nothing_from_being_shared(house: Hou
     assert heard == []
 
 
+# HomeKit accessories.
+
+
+def homekit_accessory(house: Household, *, connection: str = "IP") -> str:
+    """A labeled thermostat whose integration is running."""
+    house.home.entry("homekit_controller", data={"Connection": connection}).mock_state(house.hass, ConfigEntryState.LOADED)
+    thermostat = house.home.device("homekit_controller", "thermostat", labeled=True)
+    house.home.entity("climate.thermostat", "homekit_controller", thermostat)
+    return thermostat
+
+
+async def test_a_homekit_record_survives_a_restart(house: Household, hass_storage: dict[str, Any]) -> None:
+    """The ID that the accessory is to know the standby by is on record before the standby has anything."""
+    thermostat = homekit_accessory(house)
+    await house.start()
+    unfinished = Adopted(Kind.HOMEKIT, [], controller="c-1")
+    house.keeper.adopted[thermostat] = unfinished
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    stored = hass_storage[STORE]["data"]["adopted"][thermostat]
+    assert (stored["kind"], stored["standby_ref"], stored["controller"]) == ("homekit_controller", [], "c-1")
+    await house.start()
+    assert house.keeper.adopted == {thermostat: unfinished}
+    assert house.keeper.adopted[thermostat].is_unfinished
+
+
+@pytest.mark.parametrize(
+    ("held", "is_unfinished"),
+    [(Adopted(Kind.HOMEKIT, ["entry-1"], controller="c-1"), False), (Adopted(Kind.HOMEKIT, [], controller="c-1", releasing=True), True), (Adopted(Kind.MQTT, []), False)],
+    ids=["finished", "being released", "another kind"],
+)
+def test_only_a_homekit_record_without_an_entry_is_unfinished(held: Adopted, is_unfinished: bool) -> None:
+    assert held.is_unfinished is is_unfinished
+
+
+async def test_records_from_before_have_no_controller(house: Household, hass_storage: dict[str, Any]) -> None:
+    store(hass_storage, {"shelf": {"kind": "wled", "standby_ref": ["entry-1"], "fabric_index": None, "fabric_label": None, "identity": None, "releasing": False}})
+    await house.start()
+    assert house.keeper.adopted == {"shelf": Adopted(Kind.WLED, ["entry-1"], controller=None)}
+
+
+async def test_an_accessory_that_can_no_longer_be_shared_is_kept_and_says_why(house: Household, hass_storage: dict[str, Any]) -> None:
+    thermostat = homekit_accessory(house, connection="CoAP")
+    store(hass_storage, {thermostat: {"kind": "homekit_controller", "standby_ref": ["entry-1"], "controller": "c-1"}})
+    await house.start()
+    assert house.keeper.problems == {thermostat: REASON_TRANSPORT}
+    assert house.keeper.adopted == {thermostat: Adopted(Kind.HOMEKIT, ["entry-1"], controller="c-1")}
+
+
+async def test_an_accessory_is_not_shared_as_wled_and_esphome_devices_are(house: Household) -> None:
+    homekit_accessory(house)
+    await house.start()
+    assert (house.sent("adopt_entry"), house.keeper.adopted, house.keeper.problems) == ([], {}, {})
+
+
 # Records of another version, as after a rollback.
 
 UNREADABLE = "Its record is from a version of Lifeboat that this one cannot read: update Lifeboat on this server"
@@ -2262,7 +2317,7 @@ def stored_lock(house: Household, lock: str, **changes: Any) -> dict[str, Any]:
     """The record of a lock that is paired with the standby, and the pairing itself."""
     house.labels(lock)[2] = "Lifeboat"
     house.nodes[7] = (house.node(lock).device, 2)
-    return {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": False, **changes}
+    return {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": False, "controller": None, **changes}
 
 
 def current_label(house: Household) -> dict[str, str]:

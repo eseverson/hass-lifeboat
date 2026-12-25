@@ -18,6 +18,11 @@ test = [
     "pymicro-vad==1.0.1",
     "pyspeex-noise==1.0.2",
     "wled==1.1.1",
+    # They also run the real HomeKit integration, against accessories that HAP-python simulates. It imports Home Assistant's Thread integration, which needs the last two.
+    "aiohomekit==4.0.1",
+    "HAP-python==5.2.0",
+    "python-otbr-api==3.1.0",
+    "pyroute2==0.9.6",
     # The tests run the real ZHA integration, but never with a radio. It reads the version of zha-quirks when it is imported, and depends on Home Assistant's integrations for USB and for the firmware of radios.
     "aiousbwatcher==1.1.2",
     "ha-silabs-firmware-client==0.4.0",

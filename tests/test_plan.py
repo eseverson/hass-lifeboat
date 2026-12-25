@@ -1,7 +1,7 @@
 """Tests for deciding what to do with each labeled device."""
 
 import pytest
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntryDisabler, ConfigEntryState
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -10,8 +10,9 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import async_get_integration
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.lifeboat.homekit import REASON_TRANSPORT
 from custom_components.lifeboat.matter import Pairings
-from custom_components.lifeboat.plan import Adopted, Changes, Kind, SlotDecision, Target, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots, why_kept
+from custom_components.lifeboat.plan import KEPT_NOT_RUNNING, Adopted, Changes, Kind, SlotDecision, Target, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots, why_kept
 
 from .home import Home
 
@@ -108,7 +109,8 @@ def test_targets_are_sorted_by_device_id(home: Home) -> None:
         (("zha", "esphome", "wled", "mqtt", "matter"), Kind.MATTER),
         (("esphome", "wled", "mqtt"), Kind.MQTT),
         (("esphome", "wled"), Kind.WLED),
-        (("zha", "esphome"), Kind.ESPHOME),
+        (("zha", "homekit_controller", "esphome"), Kind.ESPHOME),
+        (("zha", "homekit_controller"), Kind.HOMEKIT),
         (("zha",), Kind.ZHA),
     ],
 )
@@ -365,7 +367,7 @@ def test_a_known_label_stays_the_one(home: Home) -> None:
     assert not recreated.is_same(None)
 
 
-@pytest.mark.parametrize("domain", ["esphome", "wled"])
+@pytest.mark.parametrize("domain", ["esphome", "wled", "homekit_controller"])
 def test_one_config_entry_is_one_target(home: Home, domain: str) -> None:
     main = home.device(domain, "node")
     sub = home.device(domain, "sub", labeled=True, via_device_id=main)
@@ -383,6 +385,71 @@ def test_bluetooth_proxy_refusal_covers_the_whole_node(home: Home) -> None:
     bluetooth_proxy(home, "esphome")
 
     assert home.targets() == [Target(main, Kind.UNSUPPORTED, ("switch.sub",), PROXY)]
+
+
+# HomeKit accessories.
+
+
+def test_a_homekit_accessory_is_a_target(home: Home) -> None:
+    home.entry("homekit_controller", data={"Connection": "IP"})
+    device = home.device("homekit_controller", "thermostat", labeled=True)
+    home.entity("climate.thermostat", "homekit_controller", device)
+    home.entity("sensor.temperature", "homekit_controller", device)
+
+    assert home.targets() == [Target(device, Kind.HOMEKIT, ("climate.thermostat",), None)]
+
+
+def test_a_label_on_a_bridged_accessory_stands_for_the_bridge(home: Home) -> None:
+    home.entry("homekit_controller", data={"Connection": "IP"})
+    bridge = home.device("homekit_controller", "bridge")
+    lock = home.device("homekit_controller", "lock", labeled=True, via_device_id=bridge)
+    home.entity("lock.door", "homekit_controller", lock)
+    home.entity("switch.plug", "homekit_controller", home.device("homekit_controller", "plug", via_device_id=bridge))
+
+    assert home.targets() == [Target(bridge, Kind.HOMEKIT, ("lock.door",), None)]
+
+
+@pytest.mark.parametrize("connection", ["BLE", "CoAP"])
+def test_other_transports_are_refused(home: Home, connection: str) -> None:
+    home.entry("homekit_controller", data={"Connection": connection})
+    device = home.device("homekit_controller", "thermostat", labeled=True)
+    home.entity("climate.thermostat", "homekit_controller", device)
+
+    assert home.targets() == [Target(device, Kind.UNSUPPORTED, ("climate.thermostat",), REASON_TRANSPORT)]
+
+
+def test_an_entry_without_a_transport_is_on_the_network(home: Home) -> None:
+    """Home Assistant did not store it at first, when there was no other."""
+    home.entry("homekit_controller", data={"AccessoryPairingID": "11:22:33:44:55:66"})
+    device = home.device("homekit_controller", "thermostat", labeled=True)
+    home.entity("climate.thermostat", "homekit_controller", device)
+
+    assert home.targets() == [Target(device, Kind.HOMEKIT, ("climate.thermostat",), None)]
+
+
+def test_the_transport_only_matters_to_what_is_shared_through_homekit(home: Home) -> None:
+    home.entry("homekit_controller", data={"Connection": "BLE"})
+    device = home.device("homekit_controller", "thermostat")
+    home.entity("climate.homekit", "homekit_controller", device)
+    home.entity("climate.mqtt", "mqtt", device, labeled=True)
+
+    assert home.targets() == [Target(device, Kind.MQTT, ("climate.mqtt",), None)]
+
+
+def test_deleting_the_last_accessory_releases_it(hass: HomeAssistant) -> None:
+    assert why_kept(hass, Kind.HOMEKIT, "gone") is None
+    # The entry of any other integration covers many devices, so its absence says nothing about this one.
+    assert why_kept(hass, Kind.MATTER, "gone") == KEPT_NOT_RUNNING
+
+
+def test_an_ignored_discovery_does_not_count_as_an_entry(home: Home) -> None:
+    home.entry("homekit_controller", source=SOURCE_IGNORE)
+    assert why_kept(home.hass, Kind.HOMEKIT, "gone") is None
+
+
+def test_a_disabled_integration_releases_nothing(home: Home) -> None:
+    home.entry("homekit_controller", disabled_by=ConfigEntryDisabler.USER)
+    assert why_kept(home.hass, Kind.HOMEKIT, "gone") == KEPT_NOT_RUNNING
 
 
 def test_mqtt_entity_without_a_device(home: Home) -> None:

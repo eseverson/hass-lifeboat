@@ -19,7 +19,7 @@ from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_ANSWER, REASON_NO_COPY, R
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_stays_disabled, async_still_shown, entity_key
-from .plan import ENTRY_KINDS, Kind
+from .plan import FLOW_KINDS, Kind
 from .watch import AlertNotAccepted, Primary, Watcher, async_get_watcher
 from .zigbee import (
     REASON_OWN_ZHA,
@@ -219,7 +219,7 @@ async def ws_adopt_entry(hass: HomeAssistant, connection: websocket_api.ActiveCo
     """Connect to a WLED or ESPHome device of the primary, in addition to it."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
-    if msg["kind"] not in ENTRY_KINDS:
+    if msg["kind"] not in FLOW_KINDS:
         connection.send_error(msg["id"], "entry_failed", REASON_UPDATE)
         return
     try:

@@ -1,7 +1,7 @@
 {
   "domain": "lifeboat",
   "name": "Lifeboat",
-  "after_dependencies": ["matter", "mqtt", "wled", "esphome"],
+  "after_dependencies": ["matter", "mqtt", "wled", "esphome", "homekit_controller"],
   "codeowners": [],
   "config_flow": true,
   "dependencies": ["http", "frontend", "lovelace", "repairs", "websocket_api"],

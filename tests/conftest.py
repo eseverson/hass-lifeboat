@@ -5,6 +5,7 @@ import logging
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +18,7 @@ from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.lifeboat.const import DOMAIN
 
+from .fake_accessory import PRIVATE_KEY, FakeAccessory
 from .fake_devices import NEW_PSK, NOISE_PSK, ESPHomeNetwork, FakeReconnectLogic, WLEDNetwork
 from .fake_matter import CODE, QR_CODE, FakeMatterClient, FakeMatterHelpers
 from .fake_standby import TOKEN, FakeStandby, Pauses
@@ -105,7 +107,7 @@ async def primary(hass: HomeAssistant, hass_ws_client, standby: MockConfigEntry)
 
 @pytest.fixture
 async def server(socket_enabled: None, caplog: pytest.LogCaptureFixture):
-    """A standby for the primary to connect to. No test may log its token, a pairing code or the key of a device."""
+    """A standby for the primary to connect to. No test may log its token, a pairing code, or the key of a device or of a controller."""
     caplog.set_level(logging.DEBUG, "custom_components.lifeboat")
     caplog.set_level(logging.DEBUG, "homeassistant")
     server = FakeStandby()
@@ -113,7 +115,7 @@ async def server(socket_enabled: None, caplog: pytest.LogCaptureFixture):
     yield server
     await server.close()
     for when in ("setup", "call"):
-        assert not [record for record in caplog.get_records(when) if any(secret in caplog.handler.format(record) for secret in (TOKEN, CODE, QR_CODE, NOISE_PSK, NEW_PSK))]
+        assert not [record for record in caplog.get_records(when) if any(secret in caplog.handler.format(record) for secret in (TOKEN, CODE, QR_CODE, NOISE_PSK, NEW_PSK, PRIVATE_KEY))]
 
 
 @pytest.fixture
@@ -178,6 +180,33 @@ async def esphome(hass: HomeAssistant, mock_bluetooth: None, mock_async_zeroconf
         assert await async_setup_component(hass, "homeassistant", {})
         yield network
         await _unload(hass, "esphome")
+
+
+@pytest.fixture
+async def accessories(hass: HomeAssistant, socket_enabled: None, mock_async_zeroconf: MagicMock, mock_bluetooth: None, tmp_path: Path):
+    """Starts HomeKit accessories in reach of Home Assistant's own integration: an async function that returns another one each time."""
+    started: list[FakeAccessory] = []
+
+    async def start(*, bridge: bool = False) -> FakeAccessory:
+        started.append(await FakeAccessory.start(tmp_path / f"accessory-{len(started)}.state", bridge=bridge))
+        return started[-1]
+
+    with (
+        # The library wants the browser with which Home Assistant discovers accessories.
+        patch("aiohomekit.zeroconf.find_brower_for_hap_type"),
+        # It waits ten seconds for one that is off.
+        patch("aiohomekit.controller.ip.pairing.asyncio_timeout", lambda _: asyncio.timeout(2)),
+    ):
+        yield start
+        await _unload(hass, "homekit_controller")
+        for accessory in started:
+            await accessory.stop()
+
+
+@pytest.fixture
+async def accessory(accessories) -> FakeAccessory:
+    """A HomeKit thermostat."""
+    return await accessories()
 
 
 async def _unload(hass: HomeAssistant, domain: str) -> None:

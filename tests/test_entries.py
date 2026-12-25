@@ -518,8 +518,9 @@ async def test_a_key_set_by_an_entry_that_is_not_announced_is_not_lost(hass: Hom
     assert await stored_key(hass) == desk.psk is not None
 
 
-async def test_an_unknown_kind_needs_an_update(primary) -> None:
-    assert await refused(primary, {**SHELF, "kind": "shelly"}) == REASON_UPDATE
+@pytest.mark.parametrize("kind", ["shelly", "homekit_controller"])
+async def test_a_kind_without_a_known_flow_needs_an_update(primary, kind: str) -> None:
+    assert await refused(primary, {**SHELF, "kind": kind}) == REASON_UPDATE
 
 
 async def test_an_invalid_command_does_not_repeat_the_key(primary) -> None:

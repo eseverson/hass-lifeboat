@@ -33,7 +33,7 @@ from .matter import async_fabric_id
 from .matter_sharing import REASON_OWN_SERVER, REASON_REPLACED, MatterSharing
 from .naming import async_describe, async_name
 from .plan import (
-    ENTRY_KINDS,
+    FLOW_KINDS,
     KEPT_DISABLED,
     KEPT_LABEL_CHANGED,
     KEPT_NO_LABEL,
@@ -82,6 +82,7 @@ _RECORD: Final = vol.Schema(
         vol.Optional("fabric_label"): vol.Any(str, None),
         vol.Optional("identity"): vol.Any(dict, None),
         vol.Optional("releasing"): bool,
+        vol.Optional("controller"): vol.Any(str, None),
     },
     extra=vol.ALLOW_EXTRA,
 )
@@ -405,7 +406,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         begun = [device_id for device_id in changes.release if self.adopted[device_id].releasing]
         unlabeled = [device_id for device_id in changes.release if device_id not in begun and not is_labeled(self.hass, label.label_id, device_id)]
         # Unlike a pairing, an entry on the standby is easy to make again, so what does harm by now does not wait for the user.
-        harmful = [device_id for device_id in changes.release if device_id not in begun and device_id not in unlabeled and self.adopted[device_id].kind in ENTRY_KINDS and async_does_harm(self.hass, device_id)]
+        harmful = [device_id for device_id in changes.release if device_id not in begun and device_id not in unlabeled and self.adopted[device_id].kind in FLOW_KINDS and async_does_harm(self.hass, device_id)]
         # What has the label without being shared is disabled, or cannot be shared any more.
         unsupported = {target.device_id: target.reason for target in targets if target.kind is Kind.UNSUPPORTED}
         kept = {device_id: unsupported.get(device_id) or KEPT_DISABLED for device_id in changes.release if device_id not in (*begun, *harmful, *unlabeled)}

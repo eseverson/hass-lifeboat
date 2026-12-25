@@ -14,6 +14,7 @@ from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integrat
 
 from .const import SAFETY_CLASSES
 from .entries import REASON_BLUETOOTH_PROXY, async_why_exclusive
+from .homekit import async_why_not_shareable
 from .matter import Pairings, async_node_of
 
 
@@ -24,6 +25,7 @@ class Kind(StrEnum):
     MQTT = auto()
     WLED = auto()
     ESPHOME = auto()
+    HOMEKIT = "homekit_controller"
     ZHA = auto()
     UNSUPPORTED = auto()
 
@@ -50,8 +52,15 @@ class Adopted:
     identity: dict[str, Any] | None = None
     # Set before the standby is told to release the device: from then on it may no longer hold it.
     releasing: bool = False
+    # The ID by which a HomeKit accessory knows the standby.
+    controller: str | None = None
     # What a later version has stored about it. It would miss that after a rollback to this one and back.
     unknown: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_unfinished(self) -> bool:
+        """Whether the accessory may know the standby already, while the standby has nothing for it yet."""
+        return self.kind is Kind.HOMEKIT and not self.standby_ref
 
 
 @dataclass(frozen=True)
@@ -99,10 +108,13 @@ KEPT_NO_LABEL: Final = "Still shared with the standby: the label is missing, see
 # The last part of the identifier of a Matter node's own device.
 _MATTER_NODE_PART: Final = "MatterNodeDevice"
 
-_KIND_NAMES: Final = {Kind.MATTER: "Matter", Kind.MQTT: "MQTT", Kind.WLED: "WLED", Kind.ESPHOME: "ESPHome", Kind.ZHA: "Zigbee"}
+_KIND_NAMES: Final = {Kind.MATTER: "Matter", Kind.MQTT: "MQTT", Kind.WLED: "WLED", Kind.ESPHOME: "ESPHome", Kind.HOMEKIT: "HomeKit", Kind.ZHA: "Zigbee"}
 
 # The standby connects to these per config entry, sub-devices and all.
-ENTRY_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED})
+ENTRY_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED, Kind.HOMEKIT})
+
+# Those of them that it sets up with the integration's own flow. For HomeKit, that would take the setup code, and an accessory that nobody is paired with.
+FLOW_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED})
 
 
 def find_label(hass: HomeAssistant, configured: str) -> str | None:
@@ -204,8 +216,9 @@ def find_missing(hass: HomeAssistant, carriers: Iterable[str]) -> set[str]:
 
 
 def why_kept(hass: HomeAssistant, kind: Kind, device_id: str, carriers: Iterable[str] = ()) -> str | None:
-    """Why a missing label does not mean that somebody took it off, given what used to have it. None if it does. Disabling an integration disables its devices and removing it removes them, and neither is a wish to unpair them."""
-    if not hass.config_entries.async_loaded_entries(kind):
+    """Why a missing label does not mean that somebody took it off, given what used to have it. None if it does. Disabling an integration disables its devices and removing it removes them, and neither is a wish to unpair them. HomeKit is different: each accessory is an entry of its own, which unpairs it when it is deleted. So without any entry the user has deleted them all, and the accessories have forgotten the standby too."""
+    entries = hass.config_entries
+    if not entries.async_loaded_entries(kind) and (kind is not Kind.HOMEKIT or entries.async_entries(kind, include_ignore=False)):
         return KEPT_NOT_RUNNING
     entry = er.async_get(hass).async_get(device_id) or dr.async_get(hass).async_get(device_id)
     # Gone as a whole.
@@ -359,6 +372,8 @@ def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEnt
             targets.append(_unsupported(hass, device_id, rest))
     elif kind is Kind.ESPHOME and _is_bluetooth_proxy(hass, list(provided.values())):
         targets.append(Target(device_id, Kind.UNSUPPORTED, _entity_ids(provided.values()), REASON_BLUETOOTH_PROXY))
+    elif kind is Kind.HOMEKIT and (reason := async_why_not_shareable(hass, device_id)) is not None:
+        targets.append(Target(device_id, Kind.UNSUPPORTED, _entity_ids(provided.values()), reason))
     elif (reason := async_why_exclusive(hass, device_id)) is not None:
         targets.append(Target(device_id, Kind.UNSUPPORTED, _entity_ids(provided.values()), reason))
     else:
