@@ -123,6 +123,14 @@ RADIO_LOSSES: Final = 3
 RADIO_SETTLED_AFTER: Final = 1800
 # How long the primary's port has to stay closed before the standby takes the radio again after letting go of it.
 QUIET_BEFORE_RETAKE: Final = 180
+# A silent connection to the radio comes before ZHA's: how long it is held, and how long the radio then has to notice that it is gone. If the radio closes it sooner than the third, or refuses it, nobody was disturbed.
+RADIO_PROBE: Final = 2
+RADIO_PAUSE: Final = 1
+RADIO_REFUSED_WITHIN: Final = 0.5
+# How long ZHA can take to start. On a small computer that is much longer than the 7 s it takes on a large one.
+RADIO_TAKE_LIMIT: Final = 120
+# How long Lifeboat waits for ZHA to stop when it is unloaded itself.
+RADIO_STOP_LIMIT: Final = 30
 # The takeover test, in seconds. The standby ends it before the primary gives up.
 ZIGBEE_TEST_LIMIT: Final = 300
 ZIGBEE_TEST_STANDBY_LIMIT: Final = 240
