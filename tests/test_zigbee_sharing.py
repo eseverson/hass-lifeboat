@@ -1077,15 +1077,30 @@ async def test_the_standby_gives_the_radio_back_before_it_deletes_its_copy(house
     await until(lambda: house.sent("release_zigbee"))
 
 
-async def test_the_radio_is_taken_back_while_home_assistant_starts(house: Household, zigbee: Zigbee, starts: Starts) -> None:
-    """Everything else waits until all integrations are there."""
+@pytest.mark.parametrize("at_once", [True, False])
+async def test_the_radio_is_taken_back_while_home_assistant_starts(house: Household, zigbee: Zigbee, starts: Starts, at_once: bool) -> None:
+    """Everything else waits until all integrations are there, also if the standby lets go of the radio only when it is asked again."""
     zigbee.device("Lamp", LAMP)
     house.hass.set_state(CoreState.starting)
     starts.refused = 1
     await start_zha(zigbee)
+    if not at_once:
+        house.server.replies["lifeboat/free_radio"] = "radio_in_use"
     await begin(house)
+    if not at_once:
+        await until(lambda: house.issue(IN_USE))
+        house.server.replies["lifeboat/free_radio"] = {}
+        zigbee.entry.async_cancel_retry_setup()
+        await house.later(60)
     await until(lambda: zigbee.entry.state is ConfigEntryState.LOADED)
-    assert starts == [False, True] and zigbee.copies() == []
+    await house.later(1)
+    assert starts == [False, True] and house.issue(IN_USE) is None
+    assert zigbee.copies() == house.sent("describe") == []
+    house.hass.set_state(CoreState.running)
+    house.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await until(lambda: len(zigbee.copies()) == 1)
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {}
 
 
 async def test_nothing_is_taken_back_after_lifeboat_has_stopped(house: Household, zigbee: Zigbee, starts: Starts) -> None:

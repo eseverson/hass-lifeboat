@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import probatio as vol
 from homeassistant.const import EVENT_STATE_CHANGED, STATE_ON
-from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, CoreState, Event, EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
@@ -176,7 +176,9 @@ class ZigbeeSharing(ABC):
         self._clear_issue(RADIO_ISSUE)
         if self._radio_problem is not None:
             self._radio_problem = None
-            self._run_in_background(self._copy_again())
+            # Until everything is loaded, a labeled helper looks like the device behind it. The run at the end of the start makes the copy.
+            if self.hass.state is CoreState.running:
+                self._run_in_background(self._copy_again())
 
     @callback
     def _note_radio_in_use(self, reason: str) -> str:
