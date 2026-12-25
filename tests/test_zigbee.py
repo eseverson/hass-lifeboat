@@ -406,7 +406,7 @@ async def test_prepare_creates_a_disabled_entry(hass: HomeAssistant, primary, st
     assert marker(database) == "new"
     assert stat.S_IMODE(database.stat().st_mode) == 0o600
     assert await async_why_unusable(hass) is None
-    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766585100.5, ["aa:bb-1-1280"], {}, 0, False, [str(database)])
+    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766585100.5, ["aa:bb-1-1280"], {}, 0, False, [database.name])
     assert opened_sockets == []
 
 
@@ -441,7 +441,7 @@ async def test_prepare_again_updates_data_and_options(hass: HomeAssistant, prima
     assert (entry.title, entry.unique_id, entry.version, entry.minor_version, entry.data, entry.options) == ("Radio", None, 6, 1, data, {})
     assert entry.disabled_by is ConfigEntryDisabler.USER
     assert marker(database) == "newer"
-    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766588700.0, [], {"aa:bb-1": 5.0}, 2, True, [str(database)])
+    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766588700.0, [], {"aa:bb-1": 5.0}, 2, True, [database.name])
     assert opened_sockets == []
 
 
@@ -545,6 +545,19 @@ async def test_a_database_of_the_users_is_left_alone_under_any_name(hass: HomeAs
 
 
 @pytest.mark.parametrize("command", ["prepare", "release"])
+async def test_the_user_learns_that_their_database_can_have_the_key(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, command: str) -> None:
+    """They set up ZHA where the copy is, and it has gone on with that."""
+    await primary(prepare(tmp_path))
+    await hass.config_entries.async_remove(ENTRY_ID)
+    MockConfigEntry(domain="zha", data=DATA).add_to_hass(hass)
+    for _ in range(2):
+        await primary(prepare(tmp_path) if command == "prepare" else "lifeboat/release_zigbee")
+        assert marker(database) == "new" and standby.runtime_data.zigbee is None
+    [warning] = warnings(caplog)
+    assert str(database) in warning and "network key" in warning
+
+
+@pytest.mark.parametrize("command", ["prepare", "release"])
 async def test_a_database_that_may_be_the_users_is_left_alone(hass: HomeAssistant, primary, standby: MockConfigEntry, tmp_path: Path, hass_storage: dict[str, Any], caplog: pytest.LogCaptureFixture, command: str) -> None:
     """Their ZHA does not start, so nothing tells which database it would use. The user learns what may be in this one."""
     copy = tmp_path / "elsewhere.db"
@@ -567,7 +580,7 @@ async def test_a_copy_that_is_not_the_users_and_cannot_be_deleted_is_not_forgott
     with cannot_delete(database):
         assert (await primary(prepare(tmp_path)))["error"]["message"] == REASON_OWN_ZHA
     assert [str(database) in warning for warning in warnings(caplog)] == [True]
-    assert standby.runtime_data.zigbee.copies == [str(database)]
+    assert standby.runtime_data.zigbee.copies == [database.name]
     assert (await primary(prepare(tmp_path)))["error"]["message"] == REASON_OWN_ZHA
     assert not database.exists() and standby.runtime_data.zigbee is None
 
@@ -710,7 +723,7 @@ async def test_the_users_database_is_only_put_back_if_that_is_safe(hass: HomeAss
     assert not [warning for warning in warnings(caplog) if "back" in warning]
     if reason == "the copy cannot be deleted":
         # It is Lifeboat's, and has the network key in it.
-        assert marker(database) == "new" and standby.runtime_data.zigbee.copies == [str(database)]
+        assert marker(database) == "new" and standby.runtime_data.zigbee.copies == [database.name]
         assert str(database) in warnings(caplog)[-1] and "network key" in warnings(caplog)[-1]
     else:
         assert not database.exists() and standby.runtime_data.zigbee is None
@@ -945,12 +958,12 @@ async def test_a_copy_that_arrives_while_the_standby_starts_goes_there_too(hass:
     assert marker(theirs) == "new" and not database.exists()
 
 
-async def test_a_copy_moves_with_the_database(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
-    """The user names another place in configuration.yaml later. What is there is the user's."""
+async def test_a_copy_moves_with_the_database(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """The user names another place in configuration.yaml later, outside the config folder. What is there is the user's."""
     await primary(prepare(tmp_path))
     for suffix in (*LOGS, ".new"):
         Path(f"{database}{suffix}").write_bytes(b"old")
-    elsewhere = db(tmp_path / "elsewhere", mark="theirs")
+    elsewhere = db(tmp_path_factory.mktemp("elsewhere"), mark="theirs")
     zha_looks_at(hass, elsewhere)
     assert (await primary(prepare(tmp_path, token=pack(db(tmp_path / "primary", mark="newer")))))["success"]
     assert marker(elsewhere) == "newer" and marker(Path(f"{elsewhere}.before_lifeboat")) == "theirs"
@@ -992,11 +1005,11 @@ async def test_a_copy_that_cannot_be_deleted_at_the_old_place_is_not_forgotten(h
     with cannot_delete(database):
         assert (await primary(prepare(tmp_path)))["success"]
     assert marker(elsewhere) == "new" and database.exists()
-    assert set(standby.runtime_data.zigbee.copies) == {str(elsewhere), str(database)}
+    assert set(standby.runtime_data.zigbee.copies) == {elsewhere.name, database.name}
     [warning] = warnings(caplog)
     assert str(database) in warning and "network key" in warning
     assert (await primary(prepare(tmp_path)))["success"]
-    assert not database.exists() and standby.runtime_data.zigbee.copies == [str(elsewhere)]
+    assert not database.exists() and standby.runtime_data.zigbee.copies == [elsewhere.name]
 
 
 async def test_the_record_names_both_places_while_a_copy_moves(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
@@ -1015,6 +1028,33 @@ async def test_the_record_names_both_places_while_a_copy_moves(hass: HomeAssista
     assert database.exists() and elsewhere.exists()
     assert (await primary("lifeboat/release_zigbee"))["success"]
     assert not database.exists() and not elsewhere.exists()
+
+
+async def test_a_copy_is_recognized_after_a_restore_into_another_folder(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
+    """A backup of the standby can be restored on another kind of installation, which has its configuration elsewhere."""
+    await primary(prepare(tmp_path))
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    database.rename(restored / database.name)
+    hass.config.config_dir = str(restored)
+    assert (await primary(prepare(tmp_path, token=pack(db(tmp_path / "primary", mark="newer")))))["success"]
+    assert marker(restored / database.name) == "newer" and leftovers(restored / database.name) == []
+    assert await async_why_unusable(hass) is None
+    assert (await primary("lifeboat/release_zigbee"))["success"]
+    assert not (restored / database.name).exists()
+
+
+async def test_another_database_is_not_taken_for_the_copy(hass: HomeAssistant, primary, standby: MockConfigEntry, tmp_path: Path) -> None:
+    """The user names another place in configuration.yaml, where an old database of theirs is."""
+    await primary(prepare(tmp_path))
+    zha_looks_at(hass, db(tmp_path / "elsewhere", mark="theirs"))
+    assert "is not the copy" in await async_why_unusable(hass)
+    zha_looks_at(hass, tmp_path / "missing.db")
+    assert await async_why_unusable(hass) == "There is no copy of the Zigbee network"
+    zha_looks_at(hass, None)
+    assert await async_why_unusable(hass) is None
+    await standby.runtime_data.async_set_zigbee(None)
+    assert "is not the copy" in await async_why_unusable(hass)
 
 
 async def test_a_copy_that_cannot_be_stored_at_the_new_place_leaves_the_old_one(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
@@ -1181,7 +1221,7 @@ async def test_a_copy_that_cannot_be_deleted(hass: HomeAssistant, primary, stand
             found = warnings(caplog)
             assert len(found) == attempt
             assert f"{kept}:" in found[-1] and "network key" in found[-1]
-            assert kept.exists() and standby.runtime_data.zigbee.copies == [str(database)]
+            assert kept.exists() and standby.runtime_data.zigbee.copies == [database.name]
     assert (await primary("lifeboat/release_zigbee"))["result"] == {}
     assert not database.exists() and leftovers(database) == []
     assert standby.runtime_data.zigbee is None
