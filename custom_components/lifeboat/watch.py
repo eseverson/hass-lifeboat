@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic
 from time import time as wall_time
@@ -68,8 +68,6 @@ class ZigbeeRecord:
     entry_id: str
     # Wall-clock time at which the copy was made. 0 while the first one is being stored.
     made: float
-    # The unique IDs of the safety sensors that were on then, as the primary has them.
-    alarms: list[str] = field(default_factory=list)
     # When a takeover last worked, by device, on the wall clock.
     proven: dict[str, float] = field(default_factory=dict)
     # How often the radio was lost in this outage, and whether the standby has given up on it.
@@ -77,20 +75,16 @@ class ZigbeeRecord:
     given_up: bool = False
     # The paths of all databases here that have the key of the primary's network in them, or may have. None if that is not known.
     copies: list[str] | None = None
-    # The unique IDs of the safety sensors whose last word here was off. After an outage, the primary has a battery sensor as it was before until it reports again, so an on in the copy does not count for these. A copy in which they are off ends that.
-    off_here: list[str] = field(default_factory=list)
 
 
 _ZIGBEE = vol.Schema(
     {
         vol.Required("entry_id"): str,
         vol.Required("made"): vol.Coerce(float),
-        vol.Optional("alarms"): [str],
         vol.Optional("proven"): {str: vol.Coerce(float)},
         vol.Optional("losses"): int,
         vol.Optional("given_up"): bool,
         vol.Optional("copies"): vol.Any([str], None),
-        vol.Optional("off_here"): [str],
     },
     extra=vol.REMOVE_EXTRA,
 )
@@ -285,20 +279,6 @@ class Watcher:
     def set_alarms(self, noted: list[str], announced: list[str]) -> None:
         """Remember the alarms, and save them along with the messages about them."""
         self.noted, self.announced = noted, announced
-        self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
-
-    @callback
-    def is_on_in_copy(self, unique_id: str) -> bool:
-        """Whether the primary has reported that a Zigbee sensor is on, as far as the copy of its network can tell."""
-        return self.zigbee is not None and unique_id in self.zigbee.alarms and unique_id not in self.zigbee.off_here
-
-    @callback
-    def set_off_here(self, unique_id: str, *, off: bool) -> None:
-        """Remember, also after a restart, whether the last word of a Zigbee sensor here was off."""
-        if (record := self.zigbee) is None or (unique_id in record.off_here) is off:
-            return
-        others = [other for other in record.off_here if other != unique_id]
-        self.zigbee = replace(record, off_here=[*others, unique_id] if off else others)
         self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
 
     async def async_heartbeat(self) -> None:

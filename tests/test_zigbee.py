@@ -156,7 +156,7 @@ def faulty(folder: Path, fault: str) -> str:
 
 def network(tmp_path: Path, **changes: Any) -> SharedNetwork:
     """What the primary shares."""
-    fields = {"entry_id": ENTRY_ID, "title": "SLZB-06M", "unique_id": "epid=aa:bb", "version": 5, "minor_version": 2, "data": DATA, "options": OPTIONS, "made": 1766585100.5, "alarms": ["aa:bb-1-1280"]}
+    fields = {"entry_id": ENTRY_ID, "title": "SLZB-06M", "unique_id": "epid=aa:bb", "version": 5, "minor_version": 2, "data": DATA, "options": OPTIONS, "made": 1766585100.5}
     shared = SharedNetwork(**{**fields, "token": pack(db(tmp_path / "primary")), **changes})
     SENT.add(shared.token)
     return shared
@@ -406,7 +406,7 @@ async def test_prepare_creates_a_disabled_entry(hass: HomeAssistant, primary, st
     assert marker(database) == "new"
     assert stat.S_IMODE(database.stat().st_mode) == 0o600
     assert await async_why_unusable(hass) is None
-    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766585100.5, ["aa:bb-1-1280"], {}, 0, False, [database.name])
+    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766585100.5, {}, 0, False, [database.name])
     assert opened_sockets == []
 
 
@@ -435,13 +435,13 @@ async def test_prepare_again_updates_data_and_options(hass: HomeAssistant, prima
     # What the standby has noted in the meantime.
     await standby.runtime_data.async_set_zigbee(replace(standby.runtime_data.zigbee, proven={"aa:bb-1": 5.0}, losses=2, given_up=True))
     data = {**DATA, "device": {**DATA["device"], "path": "socket://192.0.2.10:6638"}}
-    changes = {"title": "Radio", "unique_id": None, "version": 6, "minor_version": 1, "data": data, "options": {}, "made": 1766588700.0, "alarms": []}
+    changes = {"title": "Radio", "unique_id": None, "version": 6, "minor_version": 1, "data": data, "options": {}, "made": 1766588700.0}
     assert (await primary(prepare(tmp_path, **changes, token=pack(db(tmp_path / "primary", mark="newer")))))["success"]
     assert hass.config_entries.async_entries("zha") == [entry]
     assert (entry.title, entry.unique_id, entry.version, entry.minor_version, entry.data, entry.options) == ("Radio", None, 6, 1, data, {})
     assert entry.disabled_by is ConfigEntryDisabler.USER
     assert marker(database) == "newer"
-    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766588700.0, [], {"aa:bb-1": 5.0}, 2, True, [database.name])
+    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766588700.0, {"aa:bb-1": 5.0}, 2, True, [database.name])
     assert opened_sockets == []
 
 
@@ -1109,7 +1109,7 @@ async def start_with_record(hass: HomeAssistant, hass_storage: dict[str, Any], z
 
 
 async def test_a_record_of_another_version_is_read(hass: HomeAssistant, world, hass_storage: dict[str, Any]) -> None:
-    assert await start_with_record(hass, hass_storage, {"entry_id": ENTRY_ID, "made": 5.0, "added_later": 1}) == ZigbeeRecord(ENTRY_ID, 5.0, [], {}, 0, False)
+    assert await start_with_record(hass, hass_storage, {"entry_id": ENTRY_ID, "made": 5.0, "added_later": 1}) == ZigbeeRecord(ENTRY_ID, 5.0, {}, 0, False)
 
 
 @pytest.mark.parametrize("zigbee", [{"made": 5.0}, {"entry_id": 5, "made": 5.0}, {"entry_id": ENTRY_ID, "made": "today"}, {"entry_id": ENTRY_ID, "made": 5.0, "copies": "/config/zigbee.db"}, "zigbee"], ids=["missing field", "another type", "another format", "another list", "another form"])

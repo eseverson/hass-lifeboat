@@ -133,7 +133,7 @@ async def test_a_labeled_zigbee_device_shares_the_network_once(house: Household,
     [copy] = zigbee.copies()
     token = copy.pop("token")
     made = copy.pop("made")
-    assert copy == {"entry_id": ENTRY_ID, "title": "SLZB-06M", "unique_id": "epid=aa:bb", "version": 5, "minor_version": 2, "data": DATA, "alarms": [f"{SINK}-1-1280"]}
+    assert copy == {"entry_id": ENTRY_ID, "title": "SLZB-06M", "unique_id": "epid=aa:bb", "version": 5, "minor_version": 2, "data": DATA}
     assert token["options"] == OPTIONS and NETWORK_KEY.encode() in zlib.decompress(base64.b64decode(token["database"]))
     assert house.keeper.adopted == {lamp: Adopted(Kind.ZHA, [f"{LAMP}-1"]), sink: Adopted(Kind.ZHA, [f"{SINK}-1-1280"])}
     assert house.keeper.zigbee_copied == made
@@ -388,15 +388,15 @@ async def test_a_copy_goes_out_every_hour_and_after_a_change(house: Household, z
     await house.later(15)
     assert (await copied(6))["token"]["options"] == {}
     zigbee.wet(True)
-    assert (await copied(7))["alarms"] == [f"{SINK}-1-1280"]
+    await copied(7)
     zigbee.wet(False)
-    assert (await copied(8))["alarms"] == []
+    await copied(8)
     # Whatever is new, one copy has all of it.
     zigbee.wet(True)
     zigbee.device("New lamp", "00:0d:6f:00:0a:90:69:e9", labeled=False)
     zigbee.network.channel = 25
     await house.later(15)
-    assert (await copied(9))["alarms"] == [f"{SINK}-1-1280"]
+    await copied(9)
 
     # None of this is about the network, or about what the standby has to know.
     house.home.device("mqtt", "plug")
@@ -420,12 +420,11 @@ async def test_a_sensor_that_is_on_when_it_is_labeled_is_told(house: Household, 
     zigbee.device("Lamp", LAMP)
     sink = zigbee.leak_sensor(labeled=False, on=True)
     await house.start()
-    assert zigbee.copies()[-1]["alarms"] == []
+    assert len(zigbee.copies()) == 1
     house.label(sink, True)
     await house.later(10)
     await house.later(40)
     await until(lambda: len(zigbee.copies()) == 2)
-    assert zigbee.copies()[-1]["alarms"] == [f"{SINK}-1-1280"]
 
 
 async def test_a_sensor_that_keeps_changing_does_not_wear_the_standby_out(house: Household, zigbee: Zigbee) -> None:
@@ -448,7 +447,6 @@ async def test_a_sensor_that_keeps_changing_does_not_wear_the_standby_out(house:
     assert len(zigbee.copies()) == 4
     await house.later(480)
     await until(lambda: len(zigbee.copies()) == 5)
-    assert [copy["alarms"] for copy in zigbee.copies()[-2:]] == [[f"{SINK}-1-1280"], []]
     await change(True, 5)
     await house.later(10 * MINUTES)
     await until(lambda: len(zigbee.copies()) == 6)
@@ -471,7 +469,6 @@ async def test_a_change_goes_out_soon_even_if_the_copy_before_it_fails(house: Ho
     await house.keeper.reconcile()
     await house.later(40)
     await until(lambda: len(zigbee.copies()) == 3)
-    assert zigbee.copies()[-1]["alarms"] == [f"{SINK}-1-1280"]
     await house.keeper.reconcile()
     # With that, there is nothing left to try again.
     await house.later(10 * MINUTES)
@@ -516,7 +513,6 @@ async def test_a_change_during_a_copy_is_in_the_next_one(house: Household, zigbe
     house.server.replies["lifeboat/prepare_zigbee"] = {}
     accepted.set_result({})
     await until(lambda: len(zigbee.copies()) == 3)
-    assert [copy["alarms"] for copy in zigbee.copies()] == [[], [], [f"{SINK}-1-1280"]]
 
 
 async def test_the_network_stays_up_to_date_while_the_label_is_missing(house: Household, zigbee: Zigbee) -> None:
@@ -528,7 +524,6 @@ async def test_the_network_stays_up_to_date_while_the_label_is_missing(house: Ho
     zigbee.wet(True)
     await house.later(40)
     await until(lambda: len(zigbee.copies()) == 2)
-    assert zigbee.copies()[-1]["alarms"] == [f"{SINK}-1-1280"]
     await house.later(3600)
     await until(lambda: len(zigbee.copies()) == 3)
     assert lamp in house.keeper.adopted and house.sent("release_zigbee") == []
@@ -623,7 +618,7 @@ async def test_removing_the_last_label_releases_the_network(house: Household, zi
     house.label(sink, True)
     await house.later(10)
     await until(lambda: sink in house.keeper.adopted)
-    assert [copy["alarms"] for copy in zigbee.copies()] == [[], [f"{SINK}-1-1280"]]
+    assert len(zigbee.copies()) == 2
 
 
 async def test_a_release_that_fails_is_shown_until_it_works(house: Household, zigbee: Zigbee, caplog: pytest.LogCaptureFixture) -> None:

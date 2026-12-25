@@ -97,8 +97,6 @@ class SharedNetwork:
     options: dict[str, Any] = field(repr=False)
     # Wall-clock time at which the copy was made.
     made: float
-    # The unique IDs of the safety sensors that were on then.
-    alarms: list[str]
     # The database, as from pack().
     token: str = field(repr=False)
 
@@ -393,8 +391,8 @@ def async_fingerprint(hass: HomeAssistant) -> str | None:
     return hashlib.sha256(json.dumps([entry.entry_id, settings, dict(entry.data), dict(entry.options)], sort_keys=True, default=str).encode()).hexdigest()
 
 
-async def async_make_copy(hass: HomeAssistant, alarms: list[str]) -> SharedNetwork:
-    """The Zigbee network as it is now, with the unique IDs of the safety sensors that are on. Raises ZigbeeFailed."""
+async def async_make_copy(hass: HomeAssistant) -> SharedNetwork:
+    """The Zigbee network as it is now. Raises ZigbeeFailed."""
     if (entry := _running_entry(hass)) is None or (database := _zhas_database(hass)) is None:
         raise ZigbeeFailed(_NOT_RUNNING)
     made = wall_time()
@@ -411,7 +409,6 @@ async def async_make_copy(hass: HomeAssistant, alarms: list[str]) -> SharedNetwo
         data=dict(entry.data),
         options=dict(entry.options),
         made=made,
-        alarms=alarms,
         token=token,
     )
 
@@ -593,12 +590,9 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
     # The YAML configuration has named another place before.
     left = await _async_delete_copies(hass, copies, database)
     # Read again, because it can have changed meanwhile. What it says about another network does not apply to this one.
-    record = watcher.zigbee
-    # These are about the devices, which are the same if ZHA was set up anew.
-    off_here = [unique_id for unique_id in record.off_here if unique_id in shared.alarms] if record else []
-    if record is None or record.entry_id != shared.entry_id:
+    if (record := watcher.zigbee) is None or record.entry_id != shared.entry_id:
         record = ZigbeeRecord(shared.entry_id, shared.made)
-    await watcher.async_set_zigbee(replace(record, made=shared.made, alarms=shared.alarms, copies=_recorded(hass, [database, *left]), off_here=off_here))
+    await watcher.async_set_zigbee(replace(record, made=shared.made, copies=_recorded(hass, [database, *left])))
     if entry is None:
         await hass.config_entries.async_add(
             ConfigEntry(
