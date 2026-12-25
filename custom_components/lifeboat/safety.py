@@ -57,8 +57,10 @@ class SafetyWatch:
         self._outbox = outbox
         # What each sensor said last here. It stays through a time in which the sensor is unavailable.
         self._on: dict[str, bool] = {}
-        # Since when each sensor has been off, on the monotonic clock. Only looked at while it has an alarm, which it gets by turning on.
+        # Since when each sensor has been off, on the monotonic clock, unless that is in doubt. Only looked at while it has an alarm, which it gets by turning on.
         self._off_since: dict[str, float] = {}
+        # The sensors that had an alarm when this started and have not said on since.
+        self._not_on_yet: set[str] = set()
         self._cancel_timer: CALLBACK_TYPE | None = None
 
     @callback
@@ -66,6 +68,7 @@ class SafetyWatch:
         """Go on after a restart."""
         # What is known of the sensors before any of them has said something.
         self._on = dict.fromkeys((*self._watcher.noted, *self._watcher.announced), True)
+        self._not_on_yet = {*self._on}
         self.entry.async_on_unload(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._changed, event_filter=self._concerns))
         self.entry.async_on_unload(self._stop_waiting)
         for entity_id in self._watcher.shown:
@@ -99,6 +102,10 @@ class SafetyWatch:
         self._on = {entity_id: on for entity_id, on in self._on.items() if (entry := entities.async_get(entity_id)) is not None and entry.platform != Kind.ZHA}
 
     @callback
+    def _is_zigbee(self, entity_id: str) -> bool:
+        return (entry := er.async_get(self.hass).async_get(entity_id)) is not None and entry.platform == Kind.ZHA
+
+    @callback
     def _alarm_in_copy(self, entity_id: str) -> str | None:
         """The unique ID of a Zigbee sensor that was on in the copy of the network, or None. Looked up each time, because the copy arrives before its sensors are registered."""
         record, entry = self._watcher.zigbee, er.async_get(self.hass).async_get(entity_id)
@@ -118,13 +125,17 @@ class SafetyWatch:
     @callback
     def _note(self, entity_id: str) -> None:
         """Compare what a sensor says with what it said last. If that is not known, on is news: an alert too many is better than one too few."""
-        if (on := _is_on(self.hass.states.get(entity_id))) is None or on is (before := self._on.get(entity_id)):
+        if on := _is_on(self.hass.states.get(entity_id)):
+            self._not_on_yet.discard(entity_id)
+        if on is None or on is (before := self._on.get(entity_id)):
             return
         self._on[entity_id] = on
         now = monotonic()
         alarm_in_copy = self._alarm_in_copy(entity_id)
         if not on:
-            self._off_since[entity_id] = now
+            # After a power cut, ZHA's database can still have the off from before the alarm. No all-clear is better than a false one.
+            if entity_id not in self._not_on_yet or not self._is_zigbee(entity_id):
+                self._off_since[entity_id] = now
             if alarm_in_copy is not None:
                 self._watcher.end_alarm_in_copy(alarm_in_copy)
             return
