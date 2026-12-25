@@ -27,7 +27,7 @@ from homeassistant.setup import async_set_domains_to_be_loaded, async_setup_comp
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.watch import ZigbeeRecord
-from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, SharedNetwork, ZigbeeFailed, _put_back, async_load_zha, async_why_unusable, pack, store, why_unusable
+from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, SharedNetwork, ZigbeeFailed, _check, _put_back, async_load_zha, async_why_unusable, pack, store, why_unusable
 
 STORE = "lifeboat.standby"
 ENTRY_ID = "01PRIMARYSZHAENTRY"
@@ -470,6 +470,29 @@ async def test_what_the_standby_notes_while_a_copy_is_stored_is_kept(hass: HomeA
     with patch("custom_components.lifeboat.zigbee.store", slowly):
         assert (await primary(prepare(tmp_path, made=5.0)))["success"]
     assert (watcher.zigbee.made, watcher.zigbee.losses) == (5.0, 1)
+
+
+async def test_what_the_standby_notes_while_a_copy_moves_is_kept(hass: HomeAssistant, primary, standby: MockConfigEntry, tmp_path: Path) -> None:
+    """The new place is noted before the copy is there, and that has to leave everything else as it is by then."""
+    await primary(prepare(tmp_path))
+    watcher, elsewhere = standby.runtime_data, tmp_path / "elsewhere.db"
+    zha_looks_at(hass, elsewhere)
+    noted: list[ZigbeeRecord] = []
+
+    def check(*args: Any) -> None:
+        # A takeover has just worked, and then the radio was lost.
+        asyncio.run_coroutine_threadsafe(watcher.async_set_zigbee(replace(watcher.zigbee, proven={"aa:bb": 1.0}, losses=1)), hass.loop).result()
+        _check(*args)
+
+    def look(*args: Any) -> None:
+        noted.append(watcher.zigbee)
+        store(*args)
+
+    with patch("custom_components.lifeboat.zigbee._check", check), patch("custom_components.lifeboat.zigbee.store", look):
+        assert (await primary(prepare(tmp_path, made=5.0)))["success"]
+    assert [(record.proven, record.losses, len(record.copies)) for record in noted] == [({"aa:bb": 1.0}, 1, 2)]
+    assert (watcher.zigbee.made, watcher.zigbee.proven, watcher.zigbee.losses) == (5.0, {"aa:bb": 1.0}, 1)
+    assert watcher.zigbee.copies == [elsewhere.name]
 
 
 async def test_an_entry_deleted_by_hand_is_created_again(hass: HomeAssistant, primary, tmp_path: Path) -> None:

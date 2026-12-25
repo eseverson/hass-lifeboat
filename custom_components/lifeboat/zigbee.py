@@ -773,7 +773,7 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
             await hass.async_add_executor_job(_check, shared.token, newest)
             aside = await _async_set_aside(hass, database)
             # Before there is a file, so that it is always known to be Lifeboat's, and to have the key of the network in it.
-            await watcher.async_set_zigbee(replace(before or ZigbeeRecord(shared.entry_id, 0), copies=_recorded(hass, [*copies, database])))
+            await watcher.async_set_zigbee(replace(watcher.zigbee or ZigbeeRecord(shared.entry_id, 0), copies=_recorded(hass, [*copies, database])))
         try:
             await hass.async_add_executor_job(store, shared.token, database, newest)
         except ZigbeeFailed:
