@@ -745,17 +745,28 @@ async def test_during_the_takeover_the_list_says_that_it_takes_a_while(hass: Hom
         ZigbeeView(holding=False, warning="no answer", given_up=False, made=5.0),
         ZigbeeView(holding=False, warning="no answer", given_up=True, made=5.0),
         ZigbeeView(holding=False, warning=None, given_up=True, made=5.0),
-        # The standby has nothing to take the radio over with.
-        None,
-        ZigbeeView(holding=False, warning=None, given_up=False, made=0),
-        # It has the radio, but ZHA knows nothing of this device.
+        ZigbeeView(holding=False, warning="no copy", given_up=False, made=None),
+        # It has the radio, but ZHA has not made anything of this device.
         ZigbeeView(holding=True, warning=None, given_up=False, made=5.0),
     ],
-    ids=["warning", "given up", "given up before a restart", "no copy or no takeover", "a copy that was never finished", "missing in the copy"],
+    ids=["warning", "given up", "given up before a restart", "no copy", "nothing from ZHA"],
 )
 async def test_without_a_takeover_the_list_promises_nothing(hass: HomeAssistant, standby: MockConfigEntry, view: ZigbeeView | None) -> None:
     heading, names = sections(build(hass, [zigbee(hass, "lock.back", "Back door")], "noir", status=Status.DOWN, zigbee=view))[-1]
     assert (heading, plain(hass, names)) == (NOT_AVAILABLE, "Back door")
+
+
+@pytest.mark.parametrize("missing", [{"back"}, {"back", "side"}])
+@pytest.mark.parametrize(("status", "holding"), [(Status.DOWN, True), (Status.DOWN, False), (Status.UP, True)])
+async def test_devices_that_are_not_in_the_copy(hass: HomeAssistant, standby: MockConfigEntry, status: Status, holding: bool, missing: set[str]) -> None:
+    """That is only said if it is true of all that are listed, and once ZHA runs."""
+    shown = [zigbee(hass, "lock.back", "Back door"), zigbee(hass, "lock.side", "Side door"), zigbee(hass, "light.cabinet", "Cabinet", state="on")]
+    view = ZigbeeView(holding=holding, warning=None, given_up=False, made=5.0)
+    with patch("custom_components.lifeboat.dashboard.async_is_missing", lambda _, entry: entry.unique_id in missing):
+        _, *texts, names = sections(build(hass, shown, "noir", status=status, zigbee=view))[-1]
+    assert plain(hass, names) == "Back door, Side door"
+    is_said = "These devices are not in the standby's copy of the Zigbee network." in [plain(hass, card) for card in texts]
+    assert is_said is (status is Status.DOWN and holding and len(missing) == 2)
 
 
 @pytest.mark.parametrize("entity_id", ["binary_sensor.leak", "sensor.temperature", "lock.back", "light.cabinet"])
@@ -818,6 +829,13 @@ async def test_the_warning_once_it_has_given_up(hass: HomeAssistant, standby: Mo
         "tap_action": {"action": "perform-action", "perform_action": "lifeboat.retry_zigbee_takeover"},
         "grid_options": FULL,
     }
+
+
+async def test_without_a_copy_the_page_only_says_so_if_it_lists_zigbee_devices(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    view = ZigbeeView(holding=False, warning="no copy", given_up=False, made=None)
+    assert under_the_alert(build(hass, [add(hass, "light.hall")], "noir", status=Status.DOWN, zigbee=view)) == []
+    (card,) = under_the_alert(build(hass, [zigbee(hass, "lock.back", "Back door")], "noir", status=Status.DOWN, zigbee=view))
+    assert alert(hass, card, "warning") == "Zigbee devices cannot be controlled: no copy."
 
 
 @pytest.mark.parametrize("status", [Status.UP, Status.UNKNOWN, Status.LINK_BROKEN])

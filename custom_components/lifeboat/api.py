@@ -14,7 +14,7 @@ from homeassistant.core import CoreState, HomeAssistant, State, callback, split_
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
-from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_ANSWER, REASON_NO_MATTER, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR
+from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_ANSWER, REASON_NO_COPY, REASON_NO_MATTER, REASON_NO_RADIO, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_stays_disabled, async_still_shown, entity_key
@@ -43,8 +43,6 @@ REASON_NO_ENTITY = "The standby has no entity of this device"
 REASON_NO_PAGE = f"The standby could not add its page: {DASHBOARD_PATH} is already in use there, or its log says what went wrong"
 REASON_NOT_SHOWN = "The standby's page does not show this device"
 REASON_NOT_LOADED = "The device is set up on the standby but not running there: see Settings > Devices & services there"
-REASON_NO_RADIO = "Lifeboat could not start what takes over the Zigbee radio on the standby: see the log there"
-REASON_NO_COPY = "The standby has no usable copy of the Zigbee network"
 REASON_NOT_PROVEN = "Run the Zigbee takeover test"
 
 # A text would otherwise pass for the list of its letters.

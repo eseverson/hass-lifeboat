@@ -20,8 +20,10 @@ from homeassistant.helpers.json import cached_json_fragment, json_fragment
 from homeassistant.util import dt as dt_util
 
 from .const import DASHBOARD_PATH, DOMAIN, PRIMARY_SENSOR, RETRY_ZIGBEE_TAKEOVER
+from .naming import async_stays_disabled
 from .outage import Status
 from .watch import LifeboatConfigEntry, Watcher
+from .zigbee import async_is_missing
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +36,7 @@ PRESSED = {"button", "input_button"}
 ZIGBEE = "zha"
 # Also true while the standby waits to be sure that the primary is away, and between two attempts.
 TAKING_OVER = "The standby is trying to take over the Zigbee radio. That can take a few minutes."
+NOT_IN_COPY = "These devices are not in the standby's copy of the Zigbee network."
 STOPPED_TRYING = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
 IN_USE = "Something else may be using it."
 BEFORE_RETRY = 'Make sure that the main server is really down, then press "Try again".'
@@ -56,7 +59,7 @@ class ZigbeeView:
     holding: bool
     warning: str | None  # why the radio cannot be used, without a final period
     given_up: bool
-    made: float  # when the copy of the network was made, or 0 if that is not known
+    made: float | None  # when the copy of the network was made, 0 if that is not known, None if there is no copy
 
 
 def _tile(entity_id: str, tap: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -96,11 +99,6 @@ def _name(hass: HomeAssistant, entity_id: str, entry: er.RegistryEntry | None) -
 def _is_restored(state: State | None) -> bool:
     """Whether a state only stands in for one: Home Assistant writes it for an entity that is registered but that its integration has not added, as while ZHA starts."""
     return state is not None and bool(state.attributes.get(ATTR_RESTORED))
-
-
-def _stays_disabled(entry: er.RegistryEntry, device: dr.AnyDeviceEntry | None) -> bool:
-    """Whether an entity of ZHA would not work with the radio either, because it or its device is disabled for another reason than that ZHA is."""
-    return entry.disabled_by not in (None, er.RegistryEntryDisabler.CONFIG_ENTRY) or (device is not None and device.disabled_by not in (None, dr.DeviceEntryDisabler.CONFIG_ENTRY))
 
 
 def _literal(text: str) -> str:
@@ -167,16 +165,17 @@ def _zigbee_cards(view: ZigbeeView, shown: bool) -> list[dict[str, Any]]:
     return cards
 
 
-def _waiting_cards(devices: list[tuple[str, str | None]], primary_name: str, status: Status, view: ZigbeeView | None) -> list[dict[str, Any]]:
-    """The Zigbee devices without a state, given with their areas, under what that means now."""
-    times = Counter(name for name, _ in devices)
-    names = _text(", ".join(_literal(f"{name} ({area})" if area and times[name] > 1 else name) for name, area in devices))
+def _waiting_cards(hass: HomeAssistant, devices: list[tuple[er.RegistryEntry, str, str | None]], primary_name: str, status: Status, view: ZigbeeView | None) -> list[dict[str, Any]]:
+    """The Zigbee devices without a state, given with an entity, their names and areas, under what that means now."""
+    times = Counter(name for _, name, _ in devices)
+    names = _text(", ".join(_literal(f"{name} ({area})" if area and times[name] > 1 else name) for _, name, area in devices))
     if status is not Status.DOWN:
         return [{"type": "heading", "heading": f"Also available while {primary_name or 'the main server'} is down"}, names]
-    # Nothing is on its way without a complete copy, nor if ZHA runs here already and does not have these devices.
-    if view and view.made and not (view.holding or view.warning or view.given_up):
+    if view and not (view.holding or view.warning or view.given_up):
         return [{"type": "heading", "heading": "Not available yet"}, _text(TAKING_OVER), names]
-    return [{"type": "heading", "heading": "Not available"}, names]
+    # ZHA runs here without them. If it does have one of them, that is not why.
+    are_missing = view and view.holding and all(async_is_missing(hass, entry) for entry, _, _ in devices)
+    return [{"type": "heading", "heading": "Not available"}, *([_text(NOT_IN_COPY)] if are_missing else []), names]
 
 
 def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: Status = Status.UNKNOWN, since: float | None = None, zigbee: ZigbeeView | None = None) -> dict[str, Any]:
@@ -184,8 +183,8 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
     entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
     # Keyed by area ID, with None for the entities that have no area.
     groups: dict[str | None, tuple[str, list[dict[str, Any]]]] = {}
-    # The names and areas of the Zigbee devices that wait for the radio, keyed by device ID so that each is named once.
-    waiting: dict[str, tuple[str, str | None]] = {}
+    # An entity, the name and the area of the Zigbee devices that wait for the radio, keyed by device ID so that each is named once.
+    waiting: dict[str, tuple[er.RegistryEntry, str, str | None]] = {}
     zigbee_shown = False
     for entity_id in shown:
         entry = entities.async_get(entity_id)
@@ -196,9 +195,9 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
         area = areas.async_get_area(area_id) if area_id else None
         if entry and entry.platform == ZIGBEE:
             if (state := hass.states.get(entity_id)) is None or _is_restored(state):
-                if not _stays_disabled(entry, device):
+                if not async_stays_disabled(hass, entry):
                     name = (device and (device.name_by_user or device.name)) or _name(hass, entity_id, entry)
-                    waiting.setdefault(device.id if device else entity_id, (name, area.name if area else None))
+                    waiting.setdefault(device.id if device else entity_id, (entry, name, area.name if area else None))
                 continue
             zigbee_shown = True
         groups.setdefault(area.id if area else None, (area.name if area else "Other", []))[1].extend(_cards(entity_id, _name(hass, entity_id, entry), area.name if area else None))
@@ -206,11 +205,12 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
 
     sections = [[{"type": "heading", "heading": name}, *cards] for _, (name, cards) in ordered]
     if waiting:
-        sections.append(_waiting_cards([*waiting.values()], primary_name, status, zigbee))
+        sections.append(_waiting_cards(hass, [*waiting.values()], primary_name, status, zigbee))
     elif not groups:
         sections.append([{"type": "markdown", "content": EMPTY}])
     primary = _primary_section(primary_name, status, since, bool(groups))
-    if zigbee and status is Status.DOWN:
+    # Without a copy there is nothing to say about Zigbee, unless there still are devices.
+    if zigbee and status is Status.DOWN and (waiting or zigbee.made is not None):
         primary["cards"].extend(_zigbee_cards(zigbee, zigbee_shown))
     return {"title": TITLE, "views": [{"title": TITLE, "type": "sections", "sections": [primary, *({"type": "grid", "cards": cards} for cards in sections)]}]}
 
@@ -250,7 +250,7 @@ class LifeboatDashboard(LovelaceConfig):
 
     def _build(self) -> dict[str, Any]:
         primary, radio, copy = self._watcher.primary, self._watcher.radio, self._watcher.zigbee
-        zigbee = ZigbeeView(radio.holding, radio.warning, radio.given_up, copy.made) if radio and copy else None
+        zigbee = ZigbeeView(bool(radio and radio.holding), self._watcher.zigbee_problem, bool(radio and radio.given_up), copy.made if copy else None)
         return build(self.hass, self._watcher.shown, primary.name if primary else "", status=self._watcher.visible_status, since=self._watcher.since, zigbee=zigbee)
 
 

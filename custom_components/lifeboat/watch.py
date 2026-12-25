@@ -16,7 +16,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DOMAIN, DOWN_AFTER, EVALUATE_INTERVAL, ROUTER_PORT
+from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DOMAIN, DOWN_AFTER, EVALUATE_INTERVAL, REASON_NO_COPY, REASON_NO_RADIO, ROUTER_PORT
 from .network import tcp_open
 from .outage import Event, OutageDetector, Probe, Status
 from .outbox import OUTAGE, Outbox, compose
@@ -183,6 +183,13 @@ class Watcher:
         return self._probe
 
     @property
+    def zigbee_problem(self) -> str | None:
+        """Why the Zigbee devices cannot be controlled from here while the primary is down, once that is worth a warning. It says nothing about whether there are any."""
+        if self.radio is None:
+            return REASON_NO_RADIO
+        return REASON_NO_COPY if self.zigbee is None else self.radio.warning
+
+    @property
     def alert_problems(self) -> list[str] | None:
         """Why an outage of the primary would not be announced, or would be announced without one, for the user of the primary. Only true while heartbeats arrive: they prove that the network is fine. None if that cannot be told yet."""
         # While this server starts, an action that will be there may still be missing.
@@ -270,8 +277,8 @@ class Watcher:
 
         The others are not called. This can happen when heartbeats are overdue but the watch has not looked yet whether that is an outage, and the sensor would become unknown in between.
         """
-        radio = (self.radio.holding, self.radio.warning, self.radio.given_up) if self.radio else None
-        if (current := (radio, self.zigbee and self.zigbee.made)) == self._zigbee_notified:
+        radio = (self.radio.holding, self.radio.given_up) if self.radio else None
+        if (current := (radio, self.zigbee_problem, self.zigbee and self.zigbee.made)) == self._zigbee_notified:
             return
         self._zigbee_notified = current
         for listener in list(self._zigbee_listeners):
