@@ -1130,6 +1130,7 @@ async def test_nothing_is_taken_back_after_lifeboat_has_stopped(house: Household
 
 TAKEOVER = "lifeboat/test_zigbee_takeover"
 COPY = "lifeboat/prepare_zigbee"
+NOT_BACK = "ZHA is not running again on this server: see Settings > Devices & services"
 NOT_BEGUN = "ZHA was started again on this server before the standby could begin"
 
 
@@ -1160,6 +1161,8 @@ class Stage:
         self.unloaded: asyncio.Future[None] | Exception | None = None
         # When it has started again, if that takes long.
         self.started: asyncio.Future[None] | None = None
+        # Whether the radio refuses ZHA.
+        self.refuses = False
         for command, step in ((COPY, "copy"), (TAKEOVER, "test"), ("lifeboat/free_radio", "free"), ("lifeboat/test", "coverage")):
             self._note(command, step)
 
@@ -1182,6 +1185,8 @@ class Stage:
         self.steps.append("setup")
         if self.started is not None:
             await self.started
+        if self.refuses:
+            raise ConfigEntryNotReady
         self.zigbee.wet(True)
 
     async def unload_entry(self, _hass: HomeAssistant, _entry: MockConfigEntry) -> None:
@@ -1236,6 +1241,8 @@ async def test_the_takeover_test(house: Household, zigbee: Zigbee, radio: Stage)
     # If this server restarts now, it starts ZHA as usual.
     assert zigbee.entry.disabled_by is None
     [asked] = house.sent("test_zigbee_takeover")
+    # What is left of the 5 minutes, less the minute that the standby has for stopping its ZHA.
+    assert 235 < asked["limit"] < 240
     assert sorted((entity["entity_id"], entity["key"]) for entity in asked["entities"]) == [("binary_sensor.sink", f"{SINK}-1-1280"), ("light.lamp", f"{LAMP}-1")]
     # Meanwhile the standby still hears from this server, but there is no run, no copy and no other test.
     beats = len(house.sent("heartbeat"))
@@ -1589,13 +1596,13 @@ async def test_a_zha_that_does_not_start_again_is_not_waited_for_forever(house: 
     await house.later(415, settle=False)
     assert not test.done()
     await house.later(421, settle=False)
-    await test
+    assert (await test)["warning"] == NOT_BACK
     assert zigbee.entry.state is ConfigEntryState.SETUP_IN_PROGRESS
     radio.started.set_result(None)
     await until(lambda: radio.is_back)
 
 
-@pytest.mark.parametrize("change", ["disabled", "deleted", "set up", "shutting down"])
+@pytest.mark.parametrize("change", ["disabled", "deleted", "set up", "shutting down", "waiting while shutting down"])
 async def test_what_the_user_does_to_zha_during_a_test_counts(house: Household, zigbee: Zigbee, radio: Stage, change: str, caplog: pytest.LogCaptureFixture) -> None:
     answer = radio.answer(house.hass.loop.create_future())
     test = await radio.under_way()
@@ -1609,11 +1616,48 @@ async def test_what_the_user_does_to_zha_during_a_test_counts(house: Household, 
             assert await entries.async_setup(ENTRY_ID)
         case "shutting down":
             house.hass.set_state(CoreState.stopping)
+        case "waiting while shutting down":
+            await house.later(121, settle=False)
+            radio.refuses = True
+            assert not await entries.async_setup(ENTRY_ID)
+            house.hass.set_state(CoreState.stopping)
     answer.set_result({"results": {}})
     await test
-    assert radio.steps.count("setup") == (1 if change == "set up" else 0)
+    assert radio.steps.count("setup") == (1 if change in ("set up", "waiting while shutting down") else 0)
     assert not has_failed_tasks(caplog)
     house.hass.set_state(CoreState.running)
+    if radio.refuses:
+        await entries.async_unload(ENTRY_ID)
+
+
+async def test_a_zha_that_waits_for_the_radio_gets_it_after_the_test(house: Household, zigbee: Zigbee, radio: Stage) -> None:
+    """Somebody has started it during the test, and by now Home Assistant would wait for minutes until the next try."""
+    # Lifeboat only starts a waiting ZHA by itself in the first 2 minutes of a connection.
+    await house.later(121)
+    answer = radio.answer(house.hass.loop.create_future())
+    test = await radio.under_way()
+    radio.refuses = True
+    assert not await house.hass.config_entries.async_setup(ENTRY_ID)
+    assert zigbee.entry.state is ConfigEntryState.SETUP_RETRY
+    radio.refuses = False
+    answer.set_result({"results": {"light.lamp": None, "binary_sensor.sink": None}})
+    # ZHA is back by the time of the answer.
+    assert "warning" not in await test
+    assert radio.is_back and radio.steps.count("setup") == 2
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_the_user_is_told_if_zha_is_not_back(house: Household, zigbee: Zigbee, radio: Stage, fails: bool) -> None:
+    """Whatever the test has shown: nothing in the house works over Zigbee meanwhile."""
+    radio.answer("zigbee_failed" if fails else {"results": {"light.lamp": None, "binary_sensor.sink": None}})
+    radio.refuses = True
+    if fails:
+        with failed(f"refused: zigbee_failed; {NOT_BACK}"):
+            await radio.begin()
+    else:
+        assert await radio.begin() == {"warning": NOT_BACK, "devices": [{"name": name, "ok": True, "reason": None} for name in ("Lamp", "Sink")]}
+    assert zigbee.entry.state is ConfigEntryState.SETUP_RETRY
+    await house.hass.config_entries.async_unload(ENTRY_ID)
 
 
 async def test_a_zha_that_the_user_stops_after_a_test_stays_stopped(house: Household, radio: Stage) -> None:

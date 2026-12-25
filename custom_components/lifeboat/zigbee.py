@@ -520,14 +520,19 @@ class PausedZHA:
             # The user may have deleted it in the meantime, or started it already. If it is disabled by now, Home Assistant leaves it alone.
             if is_there and entry.state is ConfigEntryState.NOT_LOADED and self._hass.is_running:
                 await self._hass.config_entries.async_setup(entry.entry_id)
+            elif self._hass.is_running and async_reload_if_waiting(self._hass):
+                # The radio has refused it as long as the standby had it.
+                async with entry.setup_lock:
+                    pass
         finally:
             self._is_back.set()
 
-    async def async_wait(self) -> None:
-        """Wait until ZHA has started again, or has at least tried, after which Home Assistant goes on trying."""
+    async def async_wait(self) -> bool:
+        """Wait until ZHA has started again, or has at least tried, and return whether it runs."""
         with suppress(TimeoutError):
             async with asyncio.timeout(self.left + RADIO_TAKE_LIMIT):
                 await self._is_back.wait()
+        return _running_entry(self._hass) is not None
 
 
 @callback

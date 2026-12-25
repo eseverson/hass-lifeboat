@@ -706,7 +706,7 @@ def async_register_actions(hass: HomeAssistant) -> None:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="test_alert_failed", translation_placeholders={"reason": describe_error(err)}) from err
 
     async def test_zigbee_takeover(_call: ServiceCall) -> ServiceResponse:
-        return {"devices": await running_keeper().async_test_takeover()}
+        return await running_keeper().async_test_takeover()
 
     async_register_admin_service(hass, DOMAIN, REMOVE_ORPHANED_PAIRING, remove_orphaned_pairing, vol.Schema({vol.Required(ATTR_DEVICE_ID): cv.string}))
     async_register_admin_service(hass, DOMAIN, SEND_TEST_ALERT, send_test_alert, vol.Schema({}))

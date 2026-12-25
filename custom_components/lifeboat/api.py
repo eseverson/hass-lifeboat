@@ -13,8 +13,9 @@ from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CoreState, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util.hass_dict import HassKey
 
-from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_ANSWER, REASON_NO_COPY, REASON_NO_MATTER, REASON_NO_RADIO, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR
+from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_ANSWER, REASON_NO_COPY, REASON_NO_MATTER, REASON_NO_RADIO, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR, ZIGBEE_TEST_STANDBY_LIMIT
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_stays_disabled, async_still_shown, entity_key
@@ -44,6 +45,12 @@ REASON_NO_PAGE = f"The standby could not add its page: {DASHBOARD_PATH} is alrea
 REASON_NOT_SHOWN = "The standby's page does not show this device"
 REASON_NOT_LOADED = "The device is set up on the standby but not running there: see Settings > Devices & services there"
 REASON_NOT_PROVEN = "Run the Zigbee takeover test"
+
+# Why there is no takeover test.
+_OLD_CONNECTION = "The main server has connected again since it asked for the test"
+
+# The connection that has said hello last. The primary does not say it again if only Lifeboat is reloaded here.
+_CONNECTION: HassKey[websocket_api.ActiveConnection] = HassKey("lifeboat_connection")
 
 # A text would otherwise pass for the list of its letters.
 _IDS = vol.Schema([str])
@@ -88,6 +95,7 @@ async def ws_hello(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
     """Remember the primary and describe this standby."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
+    hass.data[_CONNECTION] = connection
     await watcher.async_hello(Primary(msg["primary_name"], msg["primary_host"], msg["primary_port"], msg["router_host"]))
     fabric, label = await async_fabric(hass)
     connection.send_result(msg["id"], {"protocol": PROTOCOL, "matter_fabric": fabric, "matter_label": label})
@@ -302,12 +310,25 @@ async def ws_free_radio(hass: HomeAssistant, connection: websocket_api.ActiveCon
     connection.send_result(msg["id"], {"held": was_busy})
 
 
-@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/test_zigbee_takeover", vol.Required("entities"): _ENTITIES}))
+@websocket_api.websocket_command(
+    _schema(
+        {
+            vol.Required("type"): "lifeboat/test_zigbee_takeover",
+            vol.Required("entities"): _ENTITIES,
+            # How long it may take before ZHA is told to stop here, in seconds. The primary's own time has begun earlier.
+            vol.Optional("limit", default=ZIGBEE_TEST_STANDBY_LIMIT): vol.Coerce(float),
+        }
+    )
+)
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_test_zigbee_takeover(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     """Take over the Zigbee radio, which the primary has let go of for this, and say why entities would not work here, or None for those that would. By the time of the answer, the standby has let go of the radio again, unless the error is radio_in_use."""
     if (watcher := _watcher(hass, connection, msg)) is None:
+        return
+    if hass.data.get(_CONNECTION) is not connection:
+        # One that is given up can still deliver this. By then, the primary has been told that the radio is free, and uses it.
+        connection.send_error(msg["id"], "zigbee_failed", _OLD_CONNECTION)
         return
     if hass.state is not CoreState.running:
         connection.send_error(msg["id"], "not_ready", REASON_STARTING)
@@ -316,7 +337,7 @@ async def ws_test_zigbee_takeover(hass: HomeAssistant, connection: websocket_api
         connection.send_error(msg["id"], "zigbee_failed", REASON_NO_RADIO)
         return
     try:
-        results = await watcher.radio.async_test(msg["entities"])
+        results = await watcher.radio.async_test(msg["entities"], min(msg["limit"], ZIGBEE_TEST_STANDBY_LIMIT))
     except ZigbeeFailed as err:
         connection.send_error(msg["id"], "radio_in_use" if isinstance(err, RadioInUse) else "zigbee_failed", str(err))
         return

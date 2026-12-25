@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +19,7 @@ from homeassistant.helpers.entity_platform import EntityPlatform, async_get_plat
 from homeassistant.setup import async_set_domains_to_be_loaded, async_setup_component
 from pytest_homeassistant.common import MockConfigEntry, async_test_home_assistant, mock_component
 
-from custom_components.lifeboat.const import CALL_TIMEOUT, RADIO_FREE_LIMIT, RADIO_FREE_TIMEOUT
+from custom_components.lifeboat.const import CALL_TIMEOUT, PROTOCOL, RADIO_FREE_LIMIT, RADIO_FREE_TIMEOUT
 from custom_components.lifeboat.keeper import Keeper
 from custom_components.lifeboat.link import StandbyError, StandbyUnavailable
 from custom_components.lifeboat.outage import Probe, Status
@@ -62,6 +62,28 @@ def second() -> Second:
     return "accept_both"
 
 
+class Line:
+    """The primary's connection to the standby. Without a network in between, because that would not follow the simulated time."""
+
+    user = SimpleNamespace(is_admin=True)
+
+    def __init__(self) -> None:
+        self._answers: list[asyncio.Future[dict[str, Any]]] = []
+
+    def expect(self) -> tuple[int, asyncio.Future[dict[str, Any]]]:
+        """The number of the next command, and what will be its answer."""
+        self._answers.append(asyncio.get_running_loop().create_future())
+        return len(self._answers) - 1, self._answers[-1]
+
+    def send_result(self, number: int, result: dict[str, Any]) -> None:
+        # The primary may have stopped waiting.
+        if not self._answers[number].done():
+            self._answers[number].set_result(result)
+
+    def send_error(self, number: int, code: str, message: str) -> None:
+        self.send_result(number, {"code": code, "message": message})
+
+
 @dataclass
 class Scene:
     """A house with two servers and one radio."""
@@ -74,6 +96,7 @@ class Scene:
     # Titles of the messages on the phone, with the time.
     phone: list[tuple[float, str]]
     primary: FakePrimary = None
+    line: Line = field(default_factory=Line)
 
     @property
     def watcher(self) -> Watcher | None:
@@ -111,19 +134,18 @@ class Scene:
     async def reload(self) -> None:
         assert await self.clock.run(self.hass.config_entries.async_reload(self.lifeboat.entry_id))
 
-    async def ask(self, command: str = "lifeboat/free_radio", **fields: Any) -> dict[str, Any]:
-        """The primary sends a command, by default to have the radio. Returns the result or the error. Without a network in between, because that would not follow the simulated time."""
-        answer = asyncio.get_running_loop().create_future()
-
-        def reply(result: dict[str, Any]) -> None:
-            # The primary may have stopped waiting.
-            if not answer.done():
-                answer.set_result(result)
-
-        connection = SimpleNamespace(user=SimpleNamespace(is_admin=True), send_result=lambda _, result: reply(result), send_error=lambda _, code, message: reply({"code": code, "message": message}))
+    async def ask(self, command: str = "lifeboat/free_radio", *, line: Line | None = None, **fields: Any) -> dict[str, Any]:
+        """The primary sends a command, by default to have the radio. Returns the result or the error."""
+        line = line or self.line
+        number, answer = line.expect()
         handler, schema = self.hass.data["websocket_api"][command]
-        handler(self.hass, connection, schema({"id": 1, "type": command, **fields}))
+        handler(self.hass, line, schema({"id": number, "type": command, **fields}))
         return await answer
+
+    async def connect(self) -> None:
+        """The primary has a new connection, and says hello."""
+        self.line = Line()
+        assert "code" not in await self.ask("lifeboat/hello", protocol=PROTOCOL, primary_name="noir", primary_host="primary.test", primary_port=8123, router_host="router.test")
 
 
 @dataclass
@@ -133,6 +155,8 @@ class MainServer:
     keeper: Keeper
     zha: MockConfigEntry
     hass: HomeAssistant
+    # What ZHA does there.
+    fake: FakeZHA
 
     @property
     def problem(self) -> str | None:
@@ -172,9 +196,10 @@ async def main_server(scene: Scene, config_dir: str | None = None) -> AsyncItera
                 added.add_to_hass(hass)
             keeper = Keeper(hass, lifeboat, SimpleNamespace(connected=True, info=None, call=call))
             try:
-                yield MainServer(keeper, entry, hass)
+                yield MainServer(keeper, entry, hass, zha)
             finally:
                 keeper.halt()
+                zha.unloads = 0.5
                 if entry.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
                     await scene.clock.run(hass.config_entries.async_unload(entry.entry_id))
                 await scene.clock.run(hass.async_stop(force=True))
@@ -236,6 +261,7 @@ async def scene(stage: Scene, tmp_path: Path) -> Scene:
     assert await stage.hass.config_entries.async_setup(stage.lifeboat.entry_id)
     stage.primary.boot()
     await stage.clock.advance(60)
+    await stage.connect()
     await async_prepare(stage.hass, stage.watcher, network(tmp_path))
     assert stage.primary.has_radio and stage.is_off
     return stage

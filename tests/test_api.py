@@ -43,6 +43,26 @@ async def test_commands_need_an_administrator(hass: HomeAssistant, standby: Mock
     assert STORE not in hass_storage
 
 
+async def test_a_takeover_test_is_for_whoever_said_hello_last(hass: HomeAssistant, standby: MockConfigEntry, hass_ws_client) -> None:
+    """Over an old connection, it can arrive long after the primary has given up on it."""
+    first, second = await hass_ws_client(hass), await hass_ws_client(hass)
+
+    async def send(client: Any, **command: Any) -> dict[str, Any]:
+        await client.send_json_auto_id(command)
+        return await client.receive_json()
+
+    async def is_accepted(client: Any) -> bool:
+        reply = await send(client, type="lifeboat/test_zigbee_takeover", entities=[])
+        assert reply["success"] or reply["error"] == {"code": "zigbee_failed", "message": "The main server has connected again since it asked for the test"}
+        return reply["success"]
+
+    assert not await is_accepted(first)
+    await send(first, **HELLO)
+    assert await is_accepted(first) and not await is_accepted(second)
+    await send(second, **HELLO)
+    assert await is_accepted(second) and not await is_accepted(first)
+
+
 async def test_hello(hass: HomeAssistant, primary) -> None:
     reply = await primary(HELLO)
     assert reply["success"]
