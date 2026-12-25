@@ -4,14 +4,14 @@ The [Zigbee takeover](../README.md#zigbee) works without the setup on this page.
 
 A gate is worth the effort in two cases:
 
-- **The radio accepts several connections at once.** Two servers that use it at the same time interrupt each other. Without a gate, this can happen if the main server is running but the standby cannot see it, for example because its address has changed. The standby can then take the radio from it up to three times before it stops trying. A gate refuses the standby as long as the main server is connected.
+- **The radio accepts several connections at once.** Two servers that use it at the same time interrupt each other. Without a gate, this can happen if the main server is running but a network fault separates it from the standby, while both still reach the router and the radio. The standby can then take the radio from it up to three times before it stops trying. A gate refuses the standby as long as the main server is connected.
 - **The radio accepts only one connection and is slow to notice that a server is gone.** After a power failure of the main server, such a radio can refuse the standby for a while. A gate notices within 30 seconds.
 
 The gate is HAProxy on a machine that stays up without the main server, such as the router. It must not run on the main server. Zigbee then also depends on that machine: while it restarts, Zigbee does not work.
 
 The configuration was tested in containers with HAProxy 3.2 and a simulated radio, but not yet with a real one. In these tests, a second connection was always refused, a server that lost power was dropped within 27 seconds, and the standby was dropped within 2 seconds of the main server's return.
 
-In the examples, `192.0.2.1` is HAProxy, `192.0.2.10` the main server, `192.0.2.20` the standby and `192.0.2.30` the radio.
+In the examples, `192.0.2.1` is HAProxy, `192.0.2.10` the main server, `192.0.2.20` the standby and `192.0.2.30` the radio. `6638` is the port of the radio, the number at the end of its `socket://` address.
 
 ## HAProxy
 
@@ -55,6 +55,6 @@ listen zigbee
 
 1. If the radio only accepts connections from certain addresses, add the address of HAProxy.
 2. Start HAProxy with the configuration above.
-3. On the main server, open **Settings > Connectivity > Zigbee** and choose **Migrate** next to **Migrate adapter**. Select **Change the current adapter's settings**, and enter `socket://192.0.2.1:6638` as the serial device path. When asked about the migration, select **Migrate manually**, then **Keep adapter network settings**.
+3. On the main server, open **Settings > Connectivity > Zigbee** and choose **Migrate** next to **Migrate adapter**. Confirm that ZHA will be stopped. Zigbee does not work until you have finished this step. Select **Change the current adapter's settings**. Under **Serial device path**, choose **Enter manually** and enter `socket://192.0.2.1:6638`. When asked about the migration, select **Migrate manually**, then **Keep adapter network settings**.
 4. If the radio has a list of allowed addresses, remove the two servers from it, so that nothing can go around the gate.
 5. Lifeboat gives the standby the new address by itself. [Test the takeover](../README.md#test-the-takeover) again, because an earlier test does not count for a new address.
