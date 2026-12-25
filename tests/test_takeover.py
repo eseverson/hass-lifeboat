@@ -93,12 +93,39 @@ def test_30_minutes_with_the_radio_reset_the_count() -> None:
         assert takeover.given_up is (losses == 3)
 
 
-def test_an_attempt_that_fails_long_after_a_good_hold_resets_nothing() -> None:
+def test_a_failure_long_after_a_short_hold_resets_nothing() -> None:
     takeover = Takeover(0, losses=2)
     takeover.taken(0)
     takeover.let_go(10)
     takeover.lost(5000, REASON)
     assert takeover.losses == 3
+
+
+def test_30_minutes_with_the_radio_count_however_the_hold_ends() -> None:
+    for held, losses in ((1799, 2), (1800, 0)):
+        takeover = Takeover(0, losses=2)
+        takeover.taken(0)
+        takeover.let_go(held)
+        assert takeover.losses == losses
+
+
+def test_the_count_is_reset_during_the_hold() -> None:
+    takeover = Takeover(0, losses=2)
+    takeover.taken(0)
+    takeover.may_take(1795, **FREE)
+    assert takeover.losses == 2
+    takeover.may_take(1800, **FREE)
+    assert takeover.losses == 0
+
+
+def test_a_long_hold_forgets_the_losses_before_it() -> None:
+    takeover = Takeover(0)
+    lose(takeover, 0)
+    lose(takeover, 100)
+    takeover.taken(500)
+    takeover.let_go(5000)
+    lose(takeover, 6000)
+    assert (takeover.given_up, takeover.losses) == (False, 1)
 
 
 def test_not_being_admitted_never_makes_it_give_up() -> None:

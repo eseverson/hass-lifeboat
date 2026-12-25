@@ -11,9 +11,9 @@ class Takeover:
 
     Call may_take on every check, also while the port is open, because that is the only way it sees the primary's port open and close. down is whether the detector says the primary is down.
 
-    When it returns True, try to take the radio and report the result: taken once ZHA runs with it, not_admitted if there never was a connection, or lost if there was one or the attempt got far enough to disturb somebody. Call lost as well when the radio is lost later, and let_go when the standby gives it up on purpose. holding is True from taken until lost or let_go.
+    When it returns True, try to take the radio and report the result: taken once ZHA runs with it, not_admitted if there never was a connection, or lost if there was one or the attempt got far enough to disturb somebody. Call lost as well when the radio is lost later, and let_go when the standby gives it up on purpose. holding is True from taken until lost or let_go. It only becomes True with taken, so after a True from may_take do not start a second take before the first one is reported.
 
-    After let_go, and from the start with must_wait (for a standby that restarted), the port has to stay closed for a while before the next take. After a failure there is a delay that grows, and warning is the reason from the third failure in a row on. losses counts how often the radio was lost, and after too many given_up stays True, with warning set, until heard or try_again. Store losses and given_up and pass them back after a restart; the reason is not restored.
+    After let_go, and from the start with must_wait (for a standby that restarted), the port has to stay closed for a while before the next take. After a failure there is a delay that grows, and warning is the reason from the third failure in a row on. losses counts how often the radio was lost, starting again once it has been held for long enough, and after too many given_up stays True, with warning set, until heard or try_again. Store losses and given_up and pass them back after a restart; the reason is not restored.
     """
 
     def __init__(self, now: float, *, losses: int = 0, given_up: bool = False, must_wait: bool = False) -> None:
@@ -33,6 +33,7 @@ class Takeover:
     def may_take(self, now: float, *, down: bool, port_open: bool, router_ok: bool) -> bool:
         """Note what the primary looks like, and return whether to take the radio now."""
         self._watch(now, port_open, router_ok)
+        self._settle(now)
         if self.holding or self.given_up or not down or port_open or not router_ok or now < self._retry_at:
             return False
         return not self._must_wait or (self._quiet_since is not None and now - self._quiet_since >= QUIET_BEFORE_RETAKE)
@@ -47,8 +48,7 @@ class Takeover:
 
     def lost(self, now: float, reason: str) -> None:
         """Count a loss, which may mean somebody else is using the radio."""
-        if self.holding and now - self._held_since >= RADIO_SETTLED_AFTER:
-            self.losses = 0
+        self._settle(now)
         self.losses += 1
         self.given_up = self.losses >= RADIO_LOSSES
         self._failed(now, reason)
@@ -59,6 +59,7 @@ class Takeover:
 
     def let_go(self, now: float) -> None:
         """Require a new stretch of silence, because the primary may be coming back."""
+        self._settle(now)
         self.holding = False
         self._must_wait = True
         self._quiet_since = self._blind_since = None
@@ -75,6 +76,11 @@ class Takeover:
         """Start over because the user asked, without waiting."""
         self.heard(now)
         self._must_wait = False
+
+    def _settle(self, now: float) -> None:
+        """Forget the losses once the radio has stayed long enough to show that nobody else is using it."""
+        if self.holding and now - self._held_since >= RADIO_SETTLED_AFTER:
+            self.losses = 0
 
     def _failed(self, now: float, reason: str) -> None:
         self.holding = False
