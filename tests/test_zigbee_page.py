@@ -30,7 +30,7 @@ from custom_components.lifeboat.zigbee import async_prepare
 
 from .conftest import World
 from .fake_zigbee import Clock
-from .test_dashboard import alert, muted, sections, tiles, under_the_alert
+from .test_dashboard import ALSO, NOT_AVAILABLE, NOT_YET, TRYING, alert, plain, sections, tiles, under_the_alert
 from .test_radio import HOUR, LEAK, Scene, hass_config_dir, scene, second, stage, start, usb
 from .test_zigbee import network
 
@@ -38,7 +38,8 @@ DAY = 24 * HOUR
 NAME = "Kitchen Sink Water"
 GIVEN_UP = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
 CLOSED = "Last reason: The Zigbee radio at 192.0.2.9 has closed the connection: something else may be using it."
-BEFORE_RETRY = 'Something else may be using the radio, for example the main server, so make sure that it is really down before you press "Try again".'
+IN_USE = "Something else may be using it."
+BEFORE_RETRY = 'Make sure that the main server is really down, then press "Try again".'
 
 
 @pytest.fixture(autouse=True)
@@ -100,9 +101,15 @@ class Browser:
 
     @property
     def waiting(self) -> str | None:
-        """The devices that are said to be available only in an outage."""
-        heading, *cards = sections(self.config)[-1]
-        return muted(self._scene.hass, cards[0]) if heading.get("heading") == "Also available while noir is down" else None
+        """The devices that cannot be controlled now."""
+        heading, *_, names = sections(self.config)[-1]
+        return plain(self._scene.hass, names) if heading in (ALSO, NOT_YET, NOT_AVAILABLE) else None
+
+    @property
+    def why(self) -> tuple[Any, ...]:
+        """What is said about these devices."""
+        heading, *cards, _ = sections(self.config)[-1]
+        return heading, *(plain(self._scene.hass, card) for card in cards)
 
     @property
     def tiles(self) -> list[str]:
@@ -112,8 +119,10 @@ class Browser:
     def notes(self) -> list[str]:
         """What stands under the alert, as text, and the names of the buttons there."""
         hass = self._scene.hass
-        kinds = {'<font color="gray">': lambda card: muted(hass, card), '<ha-alert alert-type="warning">': lambda card: alert(hass, card, "warning")}
-        return [card["name"] if card["type"] == "button" else kinds[card["content"].partition(">")[0] + ">"](card) for card in under_the_alert(self.config)]
+        return [
+            card["name"] if card["type"] == "button" else alert(hass, card, "warning") if card["content"].startswith("<ha-alert") else plain(hass, card)
+            for card in under_the_alert(self.config)
+        ]
 
 
 @pytest.fixture
@@ -158,12 +167,12 @@ async def press(hass: HomeAssistant, button: dict[str, Any], user: MockUser) -> 
 async def test_the_page_is_rebuilt_when_the_radio_changes_hands(scene: Scene, browser: Browser, world: World, tmp_path: Path) -> None:
     made = world.wall - 600
     await copy(scene, tmp_path, made)
-    assert (browser.waiting, browser.tiles) == (NAME, [])
+    assert (browser.waiting, browser.tiles, browser.why) == (NAME, [], (ALSO,))
 
     await scene.outage()
     await browser.wait()
     assert (browser.waiting, browser.tiles) == (None, [LEAK])
-    assert browser.notes == [f"Sensor states are from {clock_time(made)} unless the sensor has reported since."]
+    assert browser.notes == [f"Zigbee states are from {clock_time(made)} unless the device has reported since."]
 
     [connection] = scene.radio.open
     connection.drop()
@@ -171,12 +180,13 @@ async def test_the_page_is_rebuilt_when_the_radio_changes_hands(scene: Scene, br
     assert scene.is_off
     await browser.wait()
     assert (browser.waiting, browser.tiles, browser.notes) == (NAME, [], [])
+    assert browser.why == (NOT_YET, TRYING)
 
     await scene.clock.until(lambda: scene.runner.holding, 90)
     assert (await browser.wait()).tiles == [LEAK]
     scene.primary.boot()
     await scene.clock.advance(60)
-    assert (browser.waiting, browser.tiles) == (NAME, [])
+    assert (browser.waiting, browser.tiles, browser.why) == (NAME, [], (ALSO,))
     assert [card["type"] for card in sections(browser.config)[0]] == ["tile"]
 
 
@@ -190,7 +200,7 @@ async def test_during_an_attempt_the_devices_stay_where_they_are(scene: Scene, b
     for _ in range(10):
         state = scene.hass.states.get(LEAK)
         assert (state.state, state.attributes["restored"]) == ("unavailable", True)
-        assert (browser.waiting, browser.tiles) == (NAME, [])
+        assert (browser.waiting, browser.tiles, browser.why) == (NAME, [], (NOT_YET, TRYING))
         await scene.clock.advance(5)
     assert browser.reloads == reloads
     await scene.clock.until(lambda: scene.runner.holding)
@@ -224,8 +234,10 @@ async def test_the_page_says_why_the_radio_cannot_be_used(scene: Scene, browser:
     scene.primary.crash()
     await scene.clock.until(lambda: len(scene.radio.probes) == 2, 400)
     assert (await browser.wait()).notes == []
+    assert browser.why == (NOT_YET, TRYING)
     await scene.clock.until(lambda: len(scene.radio.probes) == 3, 400)
     assert (await browser.wait()).notes == ["Zigbee devices cannot be controlled: The Zigbee radio at 192.0.2.9 does not accept a connection from the standby."]
+    assert (browser.waiting, browser.why) == (NAME, (NOT_AVAILABLE,))
     # It has nothing else to say each time that this fails again.
     reloads = browser.reloads
     await scene.clock.advance(HOUR)
@@ -233,7 +245,7 @@ async def test_the_page_says_why_the_radio_cannot_be_used(scene: Scene, browser:
     scene.radio.probed = None
     await scene.clock.until(lambda: scene.runner.holding, 1000)
     [age] = (await browser.wait()).notes
-    assert age.startswith("Sensor states are from")
+    assert age.startswith("Zigbee states are from")
 
 
 async def test_the_page_says_that_it_has_given_up_when_the_reason_stays_the_same(scene: Scene, browser: Browser) -> None:
@@ -252,10 +264,13 @@ async def test_the_page_says_that_it_has_given_up_when_the_reason_stays_the_same
 async def test_try_again_on_the_page(scene: Scene, browser: Browser, hass_read_only_user: MockUser) -> None:
     await give_up(scene)
     assert browser.notes == [f"{GIVEN_UP} {CLOSED} {BEFORE_RETRY}", "Try again"]
+    assert (browser.waiting, browser.why) == (NAME, (NOT_AVAILABLE,))
     # Everybody who can see the page can press it.
     scene.radio.probed = None
     await press(scene.hass, under_the_alert(browser.config)[1], hass_read_only_user)
     assert (await browser.wait()).notes == []
+    # So that it shows that something happens.
+    assert (browser.waiting, browser.why) == (NAME, (NOT_YET, TRYING))
     await scene.clock.until(lambda: scene.runner.holding, 15)
     assert (await browser.wait()).tiles == [LEAK]
 
@@ -276,7 +291,7 @@ async def test_a_restarted_standby_still_offers_to_try_again(scene: Scene, brows
     await scene.reload()
     await browser.load()
     # The reason is not known any more.
-    assert browser.notes == [f"{GIVEN_UP} {BEFORE_RETRY}", "Try again"]
+    assert browser.notes == [f"{GIVEN_UP} {IN_USE} {BEFORE_RETRY}", "Try again"]
     await press(scene.hass, under_the_alert(browser.config)[1], hass_read_only_user)
     await scene.clock.until(lambda: scene.runner.holding, 15)
 
@@ -289,13 +304,13 @@ async def test_the_page_gives_the_day_once_the_copy_is_a_day_old(scene: Scene, b
     await copy(scene, tmp_path, made)
     await scene.outage()
     await scene.clock.advance(1200)
-    assert browser.notes == [f"Sensor states are from {clock_time(made)} unless the sensor has reported since."]
+    assert browser.notes == [f"Zigbee states are from {clock_time(made)} unless the device has reported since."]
     reloads = browser.reloads
     await scene.clock.advance(made + DAY - world.wall - 1)
     assert browser.reloads == reloads
     await scene.clock.advance(5)
     assert browser.reloads == reloads + 1
-    assert browser.notes == [f"Sensor states are from {clock_time(made)} on December 22 unless the sensor has reported since."]
+    assert browser.notes == [f"Zigbee states are from {clock_time(made)} on December 22 unless the device has reported since."]
 
 
 async def test_the_day_is_added_after_a_restart_too(scene: Scene, browser: Browser, world: World, tmp_path: Path) -> None:
@@ -308,7 +323,7 @@ async def test_the_day_is_added_after_a_restart_too(scene: Scene, browser: Brows
     assert "on December 22" in browser.notes[0]
 
 
-async def test_the_day_is_added_if_the_page_was_slow_to_load(stage: Scene, world: World, hass_storage: dict[str, Any], tmp_path: Path) -> None:
+async def test_the_day_is_added_if_the_page_was_slow_to_load(stage: Scene, leak: None, world: World, hass_storage: dict[str, Any], tmp_path: Path) -> None:
     """The standby crashed with the radio, and has it again before it has a page. After that, nothing changes until the copy is a day old."""
 
     async def load(*args: Any) -> Any:
@@ -319,14 +334,15 @@ async def test_the_day_is_added_if_the_page_was_slow_to_load(stage: Scene, world
 
     stage.zha.loads = stage.zha.creates = stage.radio.takes = 0
     made = world.wall - DAY + HOUR
+    er.async_get(stage.hass).async_get_or_create("binary_sensor", "zha", "leak", suggested_object_id=LEAK.partition(".")[2])
     with patch("custom_components.lifeboat.async_import_module", load):
-        await start(stage, hass_storage, tmp_path, made=made)
+        await start(stage, hass_storage, tmp_path, made=made, shown=[LEAK])
     browser = Browser(stage)
     await browser.load()
     unsubscribe = stage.hass.bus.async_listen("lovelace_updated", browser.changed)
     await stage.clock.advance(made + DAY - world.wall + 5)
     unsubscribe()
-    assert browser.notes == [f"The copy of the Zigbee network is from {clock_time(made)} on December 22."]
+    assert browser.notes == [f"Zigbee states are from {clock_time(made)} on December 22 unless the device has reported since."]
 
 
 async def test_an_open_page_follows_the_record_of_the_copy(scene: Scene, browser: Browser, world: World) -> None:
@@ -337,7 +353,7 @@ async def test_an_open_page_follows_the_record_of_the_copy(scene: Scene, browser
         await scene.watcher.async_set_zigbee(replace(scene.watcher.zigbee, made=made))
         # At once, not only with the next look at the radio.
         assert told.call_count == number
-        assert (await browser.wait()).notes == [f"Sensor states are from {clock_time(made)} unless the sensor has reported since."]
+        assert (await browser.wait()).notes == [f"Zigbee states are from {clock_time(made)} unless the device has reported since."]
     await scene.clock.advance(made + DAY - world.wall + 5)
     assert "on December 23" in browser.notes[0]
 
