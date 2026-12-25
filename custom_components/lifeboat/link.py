@@ -78,6 +78,9 @@ class HelloInfo:
     protocol: int = 0
     matter_fabric: str | None = None
     matter_label: str | None = None
+    # What HomeKit accessories know the standby by: its controller ID and its public key.
+    homekit_controller: str | None = None
+    homekit_key: str | None = None
 
     @classmethod
     def from_reply(cls, reply: Mapping[str, Any]) -> Self:

@@ -73,8 +73,15 @@ async def test_optional_fields_of_hello_have_defaults(hass: HomeAssistant, prima
     hass.config_entries.async_update_entry(primary_entry, data={**primary_entry.data, "router_host": ""})
     link = await set_up(hass, primary_entry)
     await until(lambda: link.connected)
-    assert link.info == HelloInfo(protocol=1, matter_fabric=None, matter_label=None)
+    assert link.info == HelloInfo(protocol=1, matter_fabric=None, matter_label=None, homekit_controller=None, homekit_key=None)
     assert "router_host" not in server.received[0]
+
+
+async def test_hello_has_what_homekit_accessories_know_the_standby_by(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby) -> None:
+    server.replies["lifeboat/hello"] = {"protocol": 1, "homekit_controller": "c-1", "homekit_key": "0a0b"}
+    link = await set_up(hass, primary_entry)
+    await until(lambda: link.connected)
+    assert (link.info.homekit_controller, link.info.homekit_key) == ("c-1", "0a0b")
 
 
 async def test_reconnect_delays(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:

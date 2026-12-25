@@ -4,6 +4,7 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Any, Self
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -13,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from pyhap import tlv
 from pyhap.accessory import Accessory, Bridge
 from pyhap.accessory_driver import AccessoryDriver
-from pyhap.hap_handler import HAP_TLV_TAGS, HAPResponse
+from pyhap.hap_handler import HAP_TLV_STATES, HAP_TLV_TAGS, HAPResponse, HAPServerHandler
 from pyhap.hap_protocol import HAPServerProtocol
 from pyhap.hap_server import HAPServer
 from pytest_homeassistant.common import MockConfigEntry
@@ -39,6 +40,16 @@ async def set_up_entry(hass: HomeAssistant, data: dict[str, Any], *, source: str
 def is_connected(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Whether Home Assistant has a connection to the accessory right now. The entry stays loaded without one."""
     return bool(hass.data[KNOWN_DEVICES][entry.data["AccessoryPairingID"]].pairing.is_connected)
+
+
+def without_room() -> Any:
+    """While this context lasts, no accessory has room for another controller. HAP-python's take any number of them."""
+
+    def refuse(handler: HAPServerHandler, _: dict[bytes, Any]) -> None:
+        # MaxPeers, which HAP-python does not know.
+        handler._send_tlv_pairing_response(tlv.encode(HAP_TLV_TAGS.SEQUENCE_NUM, HAP_TLV_STATES.M2, HAP_TLV_TAGS.ERROR_CODE, b"\x04"))
+
+    return patch.object(HAPServerHandler, "_handle_add_pairing", refuse)
 
 
 class FakeAccessory:
