@@ -4,6 +4,8 @@
 # ruff: noqa: F401, F811
 
 import asyncio
+import gc
+import logging
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -29,6 +31,7 @@ from .conftest import World
 from .fake_zigbee import SECONDS, Second
 from .test_radio import HOUR, MainServer, Scene, database, hass_config_dir, main_server, scene, second, stage, usb
 from .test_zigbee import DATA, ENTRY_ID, db, network
+from .test_zigbee_sharing import failed
 
 DAY = 86400
 NO_COPY = "The standby has no usable copy of the Zigbee network"
@@ -211,10 +214,10 @@ class Network:
         assert not reply["ok"] or reply["confirmed"] == [device.entity_id]
         return reply["ok"], reply.get("reason")
 
-    def begin(self, *devices: Device) -> asyncio.Task[dict[str, Any]]:
+    def begin(self, *devices: Device, **fields: Any) -> asyncio.Task[dict[str, Any]]:
         """The primary has unloaded its ZHA, and asks for the test of these."""
         self._scene.primary.release()
-        return asyncio.create_task(self._scene.ask("lifeboat/test_zigbee_takeover", entities=[device.wanted for device in devices or self.devices]))
+        return asyncio.create_task(self._scene.ask("lifeboat/test_zigbee_takeover", entities=[device.wanted for device in devices or self.devices], **fields))
 
     async def test(self, *devices: Device) -> dict[str, str | None]:
         """The whole test, after which the primary takes its radio back."""
@@ -510,6 +513,17 @@ async def test_the_devices_of_a_group_are_asked(scene: Scene, zigbee: Network) -
     assert zigbee.hall.reads == 2 and zigbee.stove.reads > 5
 
 
+async def test_a_zha_that_has_the_reads_elsewhere(scene: Scene, zigbee: Network, caplog: pytest.LogCaptureFixture) -> None:
+    """A later version can. That is said once, and does not keep the others from being tested."""
+    zigbee.stove.answers = False
+    with patch("custom_components.lifeboat.radio.async_ask_silent", side_effect=AttributeError("moved")):
+        assert await zigbee.test() == {"binary_sensor.sink": None, "binary_sensor.hall": None, "binary_sensor.stove": NO_ANSWER}
+        await zigbee.test()
+    gc.collect()
+    [record] = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert record.getMessage() == "Could not ask the Zigbee devices that have not answered yet"
+
+
 async def test_many_silent_devices_are_asked_one_after_the_other(scene: Scene, zigbee: Network) -> None:
     """The network is slow, and it is also there for the answers."""
     lamps = [Device(f"Lamp{number}", f"00:{number}", answers=False, last_seen=zigbee.hall.last_seen) for number in range(10)]
@@ -565,6 +579,31 @@ async def test_the_standby_ends_a_test_by_itself(scene: Scene, zigbee: Network, 
     assert scene.is_off and scene.radio.open == []
     assert set(test.result()["results"].values()) == reasons
     await scene.clock.advance(1000)
+
+
+@pytest.mark.parametrize(("limit", "lasts"), [(150, 150), (1000, 240), (0, 0)])
+async def test_the_primary_says_how_long_a_test_may_take(scene: Scene, zigbee: Network, limit: int, lasts: int) -> None:
+    """Its own time has begun earlier, with the stop of ZHA there. But the standby has the last word."""
+    zigbee.stove.answers = False
+    began = scene.clock.now
+    test = zigbee.begin(limit=limit)
+    await scene.clock.until(test.done, 300)
+    assert scene.clock.now - began == pytest.approx(lasts, abs=2)
+    assert scene.is_off and scene.radio.open == []
+    assert (test.result()["results"]["binary_sensor.hall"] is None) is (limit > 0)
+
+
+async def test_a_command_from_an_old_connection_is_too_late(scene: Scene, zigbee: Network) -> None:
+    """A connection that is given up can still deliver what was sent over it. By then, the primary has been told that the radio is free, and uses it."""
+    old = scene.line
+    await scene.connect()
+    reply = await scene.clock.run(scene.ask("lifeboat/test_zigbee_takeover", line=old, entities=[zigbee.hall.wanted]))
+    assert reply == {"code": "zigbee_failed", "message": "The main server has connected again since it asked for the test"}
+    await scene.clock.advance(60)
+    assert scene.zha.starts == 0 and scene.radio.probes == [] and scene.primary.has_radio
+    # Lifeboat was reloaded on the standby, which the primary does not notice.
+    await scene.reload()
+    assert set((await zigbee.test()).values()) == {None}
 
 
 @pytest.mark.parametrize("while_", ["probing", "starting", "waiting"])
@@ -813,7 +852,7 @@ async def test_the_radio_is_never_shared_during_a_test(scene: Scene, zigbee: Net
     copied = database.stat().st_mtime_ns
     async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
         began, clashes = scene.clock.now, scene.radio.clashes
-        assert await scene.clock.run(main.keeper.async_test_takeover(), 120) == [{"name": name, "ok": True, "reason": None} for name in ("Hall", "Sink", "Stove")]
+        assert await scene.clock.run(main.keeper.async_test_takeover(), 120) == {"devices": [{"name": name, "ok": True, "reason": None} for name in ("Hall", "Sink", "Stove")]}
         assert main.zha.state is ConfigEntryState.LOADED and scene.is_off and scene.radio.users == ["primary"]
         assert (scene.radio.since(began), scene.radio.since(began, "primary")) == (1, 1)
         assert database.stat().st_mtime_ns != copied
@@ -839,6 +878,43 @@ async def test_a_standby_that_does_not_let_go_costs_5_minutes(scene: Scene, zigb
         began = scene.clock.now
         await scene.clock.advance(1200)
         assert scene.radio.since(began) == 0 and main.zha.state is ConfigEntryState.LOADED
+
+
+async def test_servers_that_stop_slowly_do_not_meet(scene: Scene, zigbee: Network, world: World, tmp_path: Path) -> None:
+    """The time for the test is what is left after the stop here, less what the stop there can take."""
+    zigbee.stove.answers = False
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        main.fake.unloads, scene.zha.unloads = 50, 55
+        began, clashes = scene.clock.now, scene.radio.clashes
+        report = await scene.clock.run(main.keeper.async_test_takeover(), 400)
+        assert [device["name"] for device in report["devices"] if not device["ok"]] == ["Stove"] and "warning" not in report
+        assert scene.clock.now - began < 320
+        assert main.zha.state is ConfigEntryState.LOADED and scene.is_off
+        assert scene.radio.clashes == clashes and scene.radio.since(began, "primary") == 1
+
+
+async def test_a_primary_that_has_no_time_left_for_a_test(scene: Scene, zigbee: Network, world: World, tmp_path: Path) -> None:
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        main.fake.unloads = 125
+        began = scene.clock.now
+        with failed("Stopping ZHA on this server has left too little time for the test"):
+            await scene.clock.run(main.keeper.async_test_takeover(), 400)
+        assert main.zha.state is ConfigEntryState.LOADED and scene.clock.now - began < 140
+        assert scene.zha.starts == 0
+
+
+@pytest.mark.parametrize("second", SECONDS)
+async def test_a_zha_that_the_user_starts_during_a_test(scene: Scene, zigbee: Network, world: World, tmp_path: Path, second: Second) -> None:
+    """The radio may refuse it, or let it in and drop the standby. In any case, it has the radio when the test is over, without the long waits between Home Assistant's attempts."""
+    zigbee.stove.answers = False
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        test = asyncio.create_task(main.keeper.async_test_takeover())
+        await scene.clock.until(lambda: scene.entry.state is ConfigEntryState.LOADED)
+        await scene.clock.run(main.hass.config_entries.async_setup(ENTRY_ID))
+        assert (main.zha.state is ConfigEntryState.SETUP_RETRY) is (second not in ("drop_first", "accept_both"))
+        report = await scene.clock.run(test, 300)
+        assert "warning" not in report
+        assert main.zha.state is ConfigEntryState.LOADED and scene.is_off and scene.radio.users == ["primary"]
 
 
 @pytest.mark.parametrize("second", SECONDS)
