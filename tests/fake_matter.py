@@ -5,8 +5,6 @@ from types import SimpleNamespace
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
 from matter_server.client.models.node import MatterFabricData
 from matter_server.common.errors import NodeNotExists
 from matter_server.common.models import CommissioningParameters
@@ -125,8 +123,3 @@ class FakeMatterHelpers:
         # As in the real one, which does not check that there is an entry.
         assert hass.config_entries.async_loaded_entries("matter")[0]
         return SimpleNamespace(matter_client=self.client)
-
-    def node_from_ha_device_id(self, hass: HomeAssistant, ha_device_id: str) -> FakeNode | None:
-        if dr.async_get(hass).async_get(ha_device_id) is None:
-            raise HomeAssistantError(f"Invalid device ID: {ha_device_id}")
-        return self.client.nodes.get(self.node_ids.get(ha_device_id))

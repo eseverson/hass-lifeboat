@@ -56,6 +56,11 @@ class Household:
         self.matter.node_ids[device_id] = node_id
         return device_id
 
+    def add_old_pairings(self, device_id: str, part: str = "MatterNodeDevice") -> None:
+        """What Home Assistant remembers of a device that was paired before, with other Matter servers and with this one. Several, because it keeps them in no order."""
+        old = {("matter", f"deviceid_{fabric:016X}-{node:016X}-{part}") for fabric in (0x11, 0xAA, 0xFF) for node in (1, 2, 3)}
+        self.home.devices.async_update_device(device_id, new_identifiers=self.home.devices.async_get(device_id).identifiers | old)
+
     def node(self, device_id: str) -> FakeNode:
         return self.client.nodes[self.matter.node_ids[device_id]]
 

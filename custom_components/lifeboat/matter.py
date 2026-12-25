@@ -2,16 +2,16 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.util.hass_dict import HassKey
 
 from .const import COMMISSION_TIMEOUT, INDEX_TIMEOUT, MATTER_TIMEOUT, PAIRING_TIMEOUT, TEST_TIMEOUT
-from .plan import Pairings
 
 # The Matter client library is only installed where Matter is used, so everything from it and from the integration is imported where it is needed.
 if TYPE_CHECKING:
@@ -28,6 +28,20 @@ _CURRENT_FABRIC_INDEX = "0/62/5"
 
 # Whether this standby is pairing a device.
 _PAIRING: HassKey[bool] = HassKey("lifeboat_pairing")
+
+
+# The Matter integration identifies a device as deviceid_<fabric>-<node>-<part>.
+_DEVICE_ID = "deviceid_"
+
+
+@dataclass(frozen=True)
+class Pairings:
+    """The controllers a Matter device is paired with."""
+
+    # By fabric index.
+    labels: Mapping[int, str | None]
+    # The index of this server's own pairing.
+    own: int
 
 
 class MatterFailed(Exception):
@@ -99,18 +113,34 @@ def async_fabric_id(hass: HomeAssistant) -> str | None:
     return f"{info.compressed_fabric_id:016X}" if info else None
 
 
+@callback
+def _nodes(hass: HomeAssistant) -> dict[str, MatterNode]:
+    """The nodes of this instance's Matter controller, by what the identifiers of all their devices begin with."""
+    fabric = async_fabric_id(hass)
+    return {f"{_DEVICE_ID}{fabric}-{node.node_id:016X}-": node for node in _client(hass).get_nodes()} if fabric else {}
+
+
+@callback
+def async_node_of(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> str | None:
+    """What the identifiers of every device of the Matter node this device is part of begin with.
+
+    A device that was paired again keeps the identifiers of its old pairings, in no order. The integration's own helpers take any of them, so they miss the node.
+    """
+    found = {f"{fabric}-{node}-" for domain, value in device.identifiers if domain == "matter" and value.startswith(_DEVICE_ID) for fabric, node, *_ in [value.split("-")]}
+    if len(found) > 1:
+        found = (found & _nodes(hass).keys()) or found
+    # Node IDs count up, so this is the newest pairing.
+    return max(found, default=None)
+
+
 # On the primary.
 
 
 @callback
 def _node(hass: HomeAssistant, device_id: str) -> tuple[MatterClient, MatterNode]:
     client = _client(hass)
-    from homeassistant.components.matter.helpers import node_from_ha_device_id  # noqa: PLC0415
-
-    node = None
-    # Home Assistant does not know the device, or not yet the server.
-    with suppress(HomeAssistantError, RuntimeError):
-        node = node_from_ha_device_id(hass, device_id)
+    device = dr.async_get(hass).async_get(device_id)
+    node = _nodes(hass).get(async_node_of(hass, device)) if device else None
     # The client answers for an unavailable node from its cache, which is no basis for changing pairings.
     if node is None or not node.available:
         raise MatterNotReady("The device cannot be reached")

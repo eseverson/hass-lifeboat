@@ -15,8 +15,8 @@ from homeassistant.helpers.event import async_call_later
 
 from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
-from .matter import MatterFailed, MatterNotReady, async_fabric_id, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
-from .plan import Adopted, Changes, Kind, Pairings, SlotDecision, find_pairing, may_remove, slots, why_kept
+from .matter import MatterFailed, MatterNotReady, Pairings, async_fabric_id, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
+from .plan import Adopted, Changes, Kind, SlotDecision, find_pairing, may_remove, slots, why_kept
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -805,6 +805,45 @@ def bring_back(house: Household, bridge: str, part: str) -> None:
     house.home.entity("light.bulb", "matter", part)
 
 
+async def test_a_device_that_was_paired_before_is_shared(house: Household) -> None:
+    lock = house.add()
+    house.add_old_pairings(lock)
+    await house.start()
+    assert house.keeper.problems == {}
+    assert house.keeper.adopted == {lock: house.record(lock, "7", 2)}
+
+
+async def test_a_part_of_a_bridge_that_was_paired_before_is_shared_with_the_bridge(house: Household) -> None:
+    bridge, part = add_bridge(house)
+    # The entry of the bridge was deleted in between.
+    house.add_old_pairings(part, "5")
+    await house.start()
+    assert house.keeper.problems == {}
+    assert list(house.keeper.adopted) == [bridge]
+
+
+async def test_a_device_that_was_part_of_a_bridge_before_is_shared_alone(house: Household) -> None:
+    bridge = house.add("bridge", labeled=False)
+    lock = house.add()
+    house.add_old_pairings(lock, "5")
+    house.add_old_pairings(bridge)
+    await house.start()
+    assert house.keeper.problems == {}
+    assert list(house.keeper.adopted) == [lock]
+
+
+async def test_the_newest_of_two_pairings_with_this_server_counts(house: Household) -> None:
+    old = house.add("old", labeled=False)
+    lock = house.add()
+    identifiers = house.home.devices.async_get(old).identifiers
+    house.home.devices.async_remove_device(old)
+    house.home.devices.async_update_device(lock, new_identifiers=house.home.devices.async_get(lock).identifiers | identifiers)
+    house.node(old).available = False
+    await house.start()
+    assert house.keeper.problems == {}
+    assert list(house.keeper.adopted) == [lock]
+
+
 @pytest.mark.parametrize("labeled", ["device", "entity"])
 async def test_a_labeled_part_of_a_bridge_that_drops_out_for_a_while_releases_nothing(house: Household, labeled: str) -> None:
     bridge, part = add_bridge(house, labeled=labeled)

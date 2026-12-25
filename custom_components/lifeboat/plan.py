@@ -12,6 +12,7 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integration
 
 from .entries import REASON_BLUETOOTH_PROXY, async_why_exclusive
+from .matter import Pairings, async_node_of
 
 
 class Kind(StrEnum):
@@ -72,16 +73,6 @@ class SlotDecision(StrEnum):
 
 
 @dataclass(frozen=True)
-class Pairings:
-    """The controllers a Matter device is paired with."""
-
-    # By fabric index.
-    labels: Mapping[int, str | None]
-    # The index of this server's own pairing.
-    own: int
-
-
-@dataclass(frozen=True)
 class Changes:
     adopt: list[Target]
     release: list[str]
@@ -102,8 +93,7 @@ KEPT_DISABLED: Final = "Still shared with the standby: it is disabled on this se
 KEPT_LABEL_CHANGED: Final = "Still shared with the standby: confirm the new label in Repairs"
 KEPT_NO_LABEL: Final = "Still shared with the standby: the label is missing, see Repairs"
 
-# The Matter integration identifies a device as deviceid_<fabric>-<node>-<part>, and a node's own device has this part.
-_MATTER_PREFIX: Final = "deviceid_"
+# The last part of the identifier of a Matter node's own device.
 _MATTER_NODE_PART: Final = "MatterNodeDevice"
 
 _KIND_NAMES: Final = {Kind.MATTER: "Matter", Kind.MQTT: "MQTT", Kind.WLED: "WLED", Kind.ESPHOME: "ESPHome"}
@@ -260,15 +250,6 @@ def _is_control(entry: er.RegistryEntry) -> bool:
     return entry.entity_category is None and entry.domain in CONTROL_DOMAINS
 
 
-def _matter_node(device: dr.AnyDeviceEntry) -> str | None:
-    """The identifier prefix shared by every device of the Matter node this device is part of."""
-    for domain, value in device.identifiers:
-        if domain == "matter" and value.startswith(_MATTER_PREFIX):
-            fabric, node, *_ = value.split("-")
-            return f"{fabric}-{node}-"
-    return None
-
-
 def _paired_per_entry(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> bool:
     entry = hass.config_entries.async_get_entry(device.config_entry_id)
     return entry is not None and entry.domain in ENTRY_KINDS
@@ -288,7 +269,7 @@ def _paired_device_id(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> str:
         device = devices.async_get(device.parent_device_id)
     if _paired_per_entry(hass, device):
         return _main_device_id(devices, device.config_entry_id)
-    if (node := _matter_node(device)) is not None:
+    if (node := async_node_of(hass, device)) is not None:
         top = devices.async_get_device_by_identifier(("matter", f"{node}{_MATTER_NODE_PART}"), device.config_entry_id)
         if top is not None:
             return top.id
@@ -307,8 +288,8 @@ def _paired_devices(hass: HomeAssistant, top: dr.AnyDeviceEntry) -> list[dr.AnyD
     members = [top]
     if _paired_per_entry(hass, top):
         members = dr.async_entries_for_config_entry(devices, top.config_entry_id)
-    elif (node := _matter_node(top)) is not None:
-        members = [device for device in dr.async_entries_for_config_entry(devices, top.config_entry_id) if _matter_node(device) == node]
+    elif (node := async_node_of(hass, top)) is not None:
+        members = [device for device in dr.async_entries_for_config_entry(devices, top.config_entry_id) if async_node_of(hass, device) == node]
     return [device for member in members for device in (member, *dr.async_entries_for_parent_device(devices, member.id))]
 
 

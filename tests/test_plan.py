@@ -10,7 +10,8 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import async_get_integration
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.plan import Adopted, Changes, Kind, Pairings, SlotDecision, Target, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots, why_kept
+from custom_components.lifeboat.matter import Pairings
+from custom_components.lifeboat.plan import Adopted, Changes, Kind, SlotDecision, Target, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots, why_kept
 
 from .home import Home
 
