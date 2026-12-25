@@ -19,8 +19,10 @@ from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler, ConfigEntryState
-from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryDisabler, ConfigEntryState, UnknownEntry
+from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_call_later
 from homeassistant.requirements import async_get_integration_with_requirements
 from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
@@ -35,6 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 ZHA: Final = "zha"
 
 REASON_OWN_ZHA: Final = "The standby has a Zigbee integration of its own, which Lifeboat leaves alone"
+REASON_STUCK: Final = "ZHA could not be stopped on the standby, and may still be using the Zigbee radio: restart Home Assistant there"
 
 # Why the primary cannot share its network.
 _PLUGGED_IN: Final = "The Zigbee radio is plugged into this server, where the standby cannot reach it"
@@ -66,12 +69,21 @@ _OWN_NAMES: Final = ("localhost", "core-silabs-multiprotocol")
 # What SQLite keeps next to a database.
 _LOGS: Final = ("-wal", "-shm")
 
+# The states of an entry in which ZHA may use the radio.
+_MAY_USE_RADIO: Final = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.FAILED_UNLOAD)
+
+# How often ZHA is disabled in a row, if something enables it again each time while it stops.
+_STOP_TRIES: Final = 5
+
 # Held while this standby reads or changes its copy or its entry.
 _LOCK: HassKey[asyncio.Lock] = HassKey("lifeboat_zigbee")
 # How often the primary has released its network since Home Assistant started.
 _RELEASES: HassKey[int] = HassKey("lifeboat_zigbee_releases")
 # Whether the log already says why ZHA cannot be loaded.
 _REPORTED: HassKey[bool] = HassKey("lifeboat_zigbee_reported")
+# What last stopped ZHA, or still does, and whether the log already says that something enables it again and again.
+_STOPPING: HassKey[asyncio.Task[bool]] = HassKey("lifeboat_zigbee_stopping")
+_ENABLED_AGAIN: HassKey[bool] = HassKey("lifeboat_zigbee_enabled_again")
 
 
 class ZigbeeFailed(Exception):
@@ -413,6 +425,37 @@ async def async_make_copy(hass: HomeAssistant) -> SharedNetwork:
     )
 
 
+@callback
+def async_reload_if_waiting(hass: HomeAssistant) -> bool:
+    """Start ZHA again now if it is waiting to do that by itself, which can take it minutes. Returns whether it was."""
+    waiting = (entry for entry in hass.config_entries.async_entries(ZHA) if entry.state is ConfigEntryState.SETUP_RETRY)
+    if (entry := next(waiting, None)) is None:
+        return False
+    _LOGGER.info("Starting ZHA again, because the standby is not using the Zigbee radio")
+    hass.config_entries.async_schedule_reload(entry.entry_id)
+    return True
+
+
+@callback
+def async_reload_once_waiting(hass: HomeAssistant, limit: float) -> CALLBACK_TYPE:
+    """Start ZHA again if it is waiting, or as soon as it does within the limit: it may still be trying to get the radio. Only once, because Home Assistant tries again soon enough after that. Returns what ends this."""
+    removers: list[CALLBACK_TYPE] = []
+
+    @callback
+    def stop(*_: Any) -> None:
+        while removers:
+            removers.pop()()
+
+    @callback
+    def changed(*_: Any) -> None:
+        if async_reload_if_waiting(hass):
+            stop()
+
+    if not async_reload_if_waiting(hass):
+        removers += [async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, changed), async_call_later(hass, limit, stop)]
+    return stop
+
+
 # On the standby.
 
 
@@ -434,7 +477,7 @@ def _likely_database(hass: HomeAssistant) -> Path:
     return _zhas_database(hass) or Path(hass.config.path(_USUAL))
 
 
-async def _async_load(hass: HomeAssistant, *, start: bool) -> tuple[Path, int]:
+async def async_load_zha(hass: HomeAssistant, *, start: bool) -> tuple[Path, int]:
     """Load ZHA, which may never have run here, and return where it keeps its database and the newest version of one that it can read. Raises ZigbeeFailed.
 
     To be sure about the place, ZHA has to be started. That does not contact the radio, unless its entry is enabled: then it lasts until the radio answers.
@@ -466,7 +509,7 @@ async def _async_load(hass: HomeAssistant, *, start: bool) -> tuple[Path, int]:
 
 
 @callback
-def _entries(hass: HomeAssistant) -> tuple[ConfigEntry | None, bool]:
+def async_zha_entries(hass: HomeAssistant) -> tuple[ConfigEntry | None, bool]:
     """Lifeboat's ZHA entry, and whether the user has one. One that is ignored is only a radio that Home Assistant has discovered."""
     entries = hass.config_entries.async_entries(ZHA, include_ignore=False)
     # The ID does not tell: on a standby that was set up from a backup of the primary, the user's entry has the same one.
@@ -474,9 +517,61 @@ def _entries(hass: HomeAssistant) -> tuple[ConfigEntry | None, bool]:
 
 
 @callback
+def async_uses_radio(hass: HomeAssistant) -> bool:
+    """Whether Lifeboat's ZHA may be using the radio here."""
+    entry, _ = async_zha_entries(hass)
+    return entry is not None and entry.state in _MAY_USE_RADIO
+
+
+@callback
+def async_is_stopping(hass: HomeAssistant) -> bool:
+    """Whether Lifeboat is stopping ZHA here, which can take long."""
+    stopping = hass.data.get(_STOPPING)
+    return stopping is not None and not stopping.done()
+
+
+@callback
+def async_stop_zha(hass: HomeAssistant) -> asyncio.Task[bool]:
+    """Begin to stop Lifeboat's ZHA for good, whoever has started it, unless that is going on already. The result is whether it has stopped, with its entry disabled. Whoever stops waiting for that must not end it. A ZHA of the user's is left alone."""
+    if not async_is_stopping(hass):
+        hass.data[_STOPPING] = hass.async_create_task(_async_stop_zha(hass), f"{DOMAIN} stop ZHA")
+    return hass.data[_STOPPING]
+
+
+async def _async_stop_zha(hass: HomeAssistant) -> bool:
+    """Disable the entry, and return whether ZHA has stopped. If somebody enables it while it stops, Home Assistant starts it again as part of the same reload, so one try may not be enough."""
+    for _ in range(_STOP_TRIES):
+        entry, _ = async_zha_entries(hass)
+        if entry is None:
+            return True
+        was_enabled = entry.disabled_by is None
+        try:
+            await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+            if entry.disabled_by is not None:
+                # If something else had just disabled it, that returned at once, but ZHA may still be stopping.
+                async with entry.setup_lock:
+                    pass
+        except UnknownEntry:
+            # Deleted in the meantime.
+            continue
+        except Exception:
+            _LOGGER.exception("Could not disable ZHA")
+        if entry.disabled_by is not None:
+            hass.data[_ENABLED_AGAIN] = False
+            is_stuck = entry.state in _MAY_USE_RADIO
+            if is_stuck and was_enabled:
+                _LOGGER.error(REASON_STUCK)
+            return not is_stuck
+    if not hass.data.get(_ENABLED_AGAIN):
+        _LOGGER.warning("ZHA is enabled again each time that Lifeboat disables it, so it may still be using the Zigbee radio")
+    hass.data[_ENABLED_AGAIN] = True
+    return False
+
+
+@callback
 def _unused_entry(hass: HomeAssistant) -> ConfigEntry | None:
     """Lifeboat's ZHA entry, if there is one. Raises ZigbeeFailed if the user has one, and NetworkInUse if ZHA may have the database open."""
-    entry, users = _entries(hass)
+    entry, users = async_zha_entries(hass)
     if users:
         raise ZigbeeFailed(REASON_OWN_ZHA)
     if entry is not None and (entry.disabled_by is None or entry.state is ConfigEntryState.FAILED_UNLOAD):
@@ -489,7 +584,7 @@ def _copies(hass: HomeAssistant, watcher: Watcher) -> list[Path]:
     """Where there is a copy, or may be one. Whatever is anywhere else is not Lifeboat's."""
     if watcher.zigbee is not None and watcher.zigbee.copies is not None:
         return [Path(hass.config.path(copy)) for copy in watcher.zigbee.copies]
-    if watcher.zigbee is None and _entries(hass)[0] is None:
+    if watcher.zigbee is None and async_zha_entries(hass)[0] is None:
         return []
     # The record has been lost.
     return [_likely_database(hass)]
@@ -504,7 +599,7 @@ def _recorded(hass: HomeAssistant, copies: Iterable[Path]) -> list[str]:
 
 async def _async_delete_copies(hass: HomeAssistant, copies: list[Path], keep: Path | None = None) -> dict[Path, str]:
     """Delete copies, except the file to keep and the database of a ZHA of the user's. Logs and returns what went wrong for each one that is still there."""
-    if copies and _entries(hass)[1]:
+    if copies and async_zha_entries(hass)[1]:
         if (keep := _zhas_database(hass)) is None:
             _LOGGER.warning(
                 "There may still be a copy of the main server's Zigbee network with its network key at %s. Lifeboat leaves it alone, because it may be the database of the ZHA that was set up here, which is not running. If it is not, delete it",
@@ -530,7 +625,7 @@ async def _async_make_way(hass: HomeAssistant, watcher: Watcher) -> None:
     if hass.state is not CoreState.running:
         return
     async with _lock(hass):
-        entry, users = _entries(hass)
+        entry, users = async_zha_entries(hass)
         if not users or watcher.zigbee is None:
             return
         left = await _async_delete_copies(hass, _copies(hass, watcher))
@@ -543,7 +638,7 @@ async def async_prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNet
     await _async_make_way(hass, watcher)
     # Already here, because to load ZHA can take minutes, or fail, which is then not the point.
     _unused_entry(hass)
-    database, newest = await _async_load(hass, start=True)
+    database, newest = await async_load_zha(hass, start=True)
     async with _lock(hass):
         if hass.data.get(_RELEASES, 0) != releases:
             # The primary does one thing after the other, so it has given up on this copy, and nothing would delete it any more.
@@ -627,7 +722,7 @@ async def _async_set_aside(hass: HomeAssistant, database: Path) -> Path | None:
 
 async def _async_put_back(hass: HomeAssistant, aside: Path | None, database: Path) -> None:
     """Give the user's database its name back, because there is no copy in its place after all. If they have set up ZHA meanwhile, that is about to use the name."""
-    if aside is not None and not _entries(hass)[1] and await hass.async_add_executor_job(_put_back, aside, database):
+    if aside is not None and not async_zha_entries(hass)[1] and await hass.async_add_executor_job(_put_back, aside, database):
         _LOGGER.warning("The Zigbee database of an earlier ZHA is back at %s, because the copy of the main server's could not be stored", database)
 
 
@@ -637,7 +732,7 @@ async def async_why_unusable(hass: HomeAssistant) -> str | None:
     There are two cases in which the answer cannot be relied on. As long as ZHA's component is not set up, as while Home Assistant starts, it is about the database in the usual place, but the YAML configuration may name another one. And if the user has set up a ZHA of their own with the file that was the copy, it is about the database of that.
     """
     try:
-        database, newest = await _async_load(hass, start=False)
+        database, newest = await async_load_zha(hass, start=False)
     except ZigbeeFailed as err:
         return str(err)
     async with _lock(hass):
@@ -651,7 +746,7 @@ async def async_release_network(hass: HomeAssistant, watcher: Watcher) -> None:
     # Before anything else, for a copy that is still waiting for ZHA to be loaded.
     hass.data[_RELEASES] = hass.data.get(_RELEASES, 0) + 1
     async with _lock(hass):
-        entry, _ = _entries(hass)
+        entry, _ = async_zha_entries(hass)
         if watcher.zigbee is None and entry is None:
             return
         copies = _copies(hass, watcher)

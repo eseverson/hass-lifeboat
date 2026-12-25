@@ -145,7 +145,7 @@ async def test_unreachable_for_10_minutes_is_an_issue(hass: HomeAssistant, prima
 async def test_stopping_home_assistant_says_goodbye(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:
     async with asyncio.timeout(2):
         await hass.async_stop()
-    assert server.types() == ["hello", "heartbeat", "goodbye"]
+    assert server.types() == ["hello", "free_radio", "heartbeat", "goodbye"]
     assert not link.connected
 
 
@@ -250,10 +250,10 @@ async def test_stopping_fails_calls_in_flight(hass: HomeAssistant, link: Standby
 async def test_not_paired_sends_hello_again(link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
     server.replies["lifeboat/heartbeat"] = "not_paired"
     await pauses.end()
-    await until(lambda: server.types() == ["hello", "heartbeat", "heartbeat", "hello"])
+    await until(lambda: server.types() == ["hello", "free_radio", "heartbeat", "heartbeat", "hello", "free_radio"])
     server.replies["lifeboat/heartbeat"] = {}
     await pauses.end()
-    await until(lambda: len(server.types()) == 5)
+    await until(lambda: len(server.types()) == 7)
     assert server.types()[-1] == "heartbeat"
     assert server.connections == 1
     assert pauses.lengths[:2] == [30, 30]

@@ -2147,7 +2147,7 @@ async def test_an_mqtt_device_is_adopted_by_its_unique_ids(house: Household, mqt
     assert house.keeper.adopted == {plug: Adopted(Kind.MQTT, ["plug", "power"])}
     assert hass_storage[STORE]["data"]["adopted"][plug]["standby_ref"] == ["plug", "power"]
     await until(lambda: described(house))
-    assert set(house.server.types()) <= {"hello", "heartbeat", "describe", "test"}
+    assert set(house.server.types()) <= {"hello", "heartbeat", "free_radio", "describe", "test"}
     assert house.client.calls == []
     assert described(house)[-1][0]["name"] == "Kettle"
 

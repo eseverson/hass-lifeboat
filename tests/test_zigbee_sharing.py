@@ -1,5 +1,6 @@
 """Tests for sharing the primary's Zigbee network with the standby. ZHA's entry, devices and database are filled in by hand; the standby is fake, except where the test is about it."""
 
+import asyncio
 import base64
 import logging
 import zlib
@@ -14,16 +15,17 @@ import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, EntityCategory
 from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.const import REASON_UPDATE
+from custom_components.lifeboat.const import PROTOCOL, REASON_UPDATE
 from custom_components.lifeboat.plan import KEPT_NOT_RUNNING, Adopted, Kind
 from custom_components.lifeboat.watch import ZigbeeRecord
-from custom_components.lifeboat.zigbee import async_fingerprint
+from custom_components.lifeboat.zigbee import async_fingerprint, async_make_copy
 
 from .fake_standby import until
 from .household import Household
@@ -32,6 +34,7 @@ from .test_zigbee import ALARM_CODE, DATA, ENTRY_ID, NETWORK_KEY, OPTIONS, db
 STORE = "lifeboat.primary"
 MINUTES = 60
 ISSUE = "zigbee_not_released"
+IN_USE = "zigbee_radio_not_free"
 PLUGGED_IN = "The Zigbee radio is plugged into this server, where the standby cannot reach it"
 OTHER_TYPE = "Zigbee radios of this type are not supported yet"
 SINK = "00:15:8d:00:01:02:03:04"
@@ -501,6 +504,22 @@ async def test_a_zha_that_is_late_is_copied_once_it_runs(house: Household, zigbe
     assert house.keeper.problems == {}
 
 
+async def test_a_zha_that_starts_with_another_radio_is_copied_soon(house: Household, zigbee: Zigbee, hass_storage: dict[str, Any]) -> None:
+    """Its radio was plugged into this server until the last stop, and nothing was running when Lifeboat looked at it."""
+    lamp = zigbee.device("Lamp", LAMP)
+    data = {"matter_fabric": None, "adopted": {lamp: {"kind": "zha", "standby_ref": [f"{LAMP}-1"]}}, "replaced": {}, "last_slot": [], "zigbee": {"entry_id": ENTRY_ID}}
+    hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": data}
+    zigbee.change(data=path("/dev/ttyUSB0"))
+    zigbee.unload()
+    await house.start()
+    assert zigbee.copies() == []
+    zigbee.change(data=DATA)
+    zigbee.load()
+    await house.later(15)
+    await house.later(40)
+    await until(lambda: len(zigbee.copies()) == 1)
+
+
 async def test_a_change_during_a_copy_is_in_the_next_one(house: Household, zigbee: Zigbee) -> None:
     zigbee.leak_sensor()
     await house.start()
@@ -527,6 +546,22 @@ async def test_the_network_stays_up_to_date_while_the_label_is_missing(house: Ho
     await house.later(3600)
     await until(lambda: len(zigbee.copies()) == 3)
     assert lamp in house.keeper.adopted and house.sent("release_zigbee") == []
+
+
+async def test_a_problem_does_not_outlast_its_end_while_the_label_is_missing(house: Household, zigbee: Zigbee) -> None:
+    lamp = zigbee.device("Lamp", LAMP)
+    await house.start()
+    house.server.replies["lifeboat/prepare_zigbee"] = "zigbee_failed"
+    await house.later(3600)
+    await until(lambda: house.keeper.problems == {lamp: "refused: zigbee_failed"})
+    lr.async_get(house.hass).async_delete(house.home.label)
+    for reply, problems in (("busy", {lamp: "refused: busy"}), ({}, {})):
+        house.server.replies["lifeboat/prepare_zigbee"] = reply
+        before = len(zigbee.copies())
+        await house.later(10 * MINUTES)
+        await until(lambda: len(zigbee.copies()) == before + 1)  # noqa: B023
+        await house.keeper.reconcile()
+        assert house.keeper.problems == problems
 
 
 async def test_a_copy_during_a_run_is_described_too(house: Household, zigbee: Zigbee) -> None:
@@ -744,6 +779,334 @@ async def test_what_is_kept_and_shown_has_no_secret_in_it(house: Household, zigb
     await house.keeper.reconcile()
     shown = [str(hass_storage[STORE]), str(house.issue(ISSUE)), str(house.keeper.problems), str(house.sent("describe"))]
     assert not [text for text in shown for secret in (NETWORK_KEY, ALARM_CODE, async_fingerprint(house.hass)) if secret in text]
+
+
+# Taking the radio back.
+
+
+class Starts(list[bool]):
+    """Each start of the primary's own ZHA, with whether it got the radio."""
+
+    # How many of the next ones do not get it.
+    refused = 0
+
+    async def setup_entry(self, _hass: HomeAssistant, _entry: MockConfigEntry) -> None:
+        self.append(self.refused == 0)
+        if self.refused:
+            self.refused -= 1
+            raise ConfigEntryNotReady("The radio is in use")
+
+
+@pytest.fixture
+def starts(zigbee: Zigbee) -> Iterator[Starts]:
+    starts = Starts()
+    with patch("homeassistant.components.zha.async_setup_entry", starts.setup_entry):
+        yield starts
+    zigbee.entry.async_cancel_retry_setup()
+
+
+async def begin(house: Household) -> None:
+    """Start Lifeboat on the primary, and wait for its first question to the standby but not for the answer."""
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("free_radio"))
+    await house.hass.async_block_till_done()
+
+
+async def start_zha(zigbee: Zigbee) -> None:
+    """The primary's own ZHA starts."""
+    zigbee.unload()
+    await zigbee.hass.config_entries.async_setup(ENTRY_ID)
+    await zigbee.hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("labeled", [True, False])
+async def test_the_primary_reloads_a_waiting_zha(house: Household, zigbee: Zigbee, starts: Starts, labeled: bool) -> None:
+    """Once the standby has answered, and not before. Also if nothing has the label any more: the standby can have taken the radio before it was told."""
+    zigbee.device("Lamp", LAMP, labeled=labeled)
+    starts.refused = 1
+    await start_zha(zigbee)
+    assert zigbee.entry.state is ConfigEntryState.SETUP_RETRY
+    free = house.server.replies["lifeboat/free_radio"] = house.hass.loop.create_future()
+    await begin(house)
+    await asyncio.sleep(0.05)
+    assert starts == [False]
+    free.set_result({"held": True})
+    await until(lambda: zigbee.entry.state is ConfigEntryState.LOADED)
+    # Neither ZHA nor the standby is bothered again, not even by the daily run.
+    await house.later(86400)
+    await house.keeper.reconcile()
+    assert starts == [False, True] and house.sent("free_radio") == [{}]
+    assert bool(zigbee.copies()) is labeled
+    assert house.issue(IN_USE) is None
+
+
+@pytest.mark.parametrize(("after", "reloaded"), [(0, True), (115, True), (125, False)])
+async def test_a_zha_that_starts_to_wait_after_the_answer_is_reloaded_too(house: Household, zigbee: Zigbee, starts: Starts, after: float, reloaded: bool) -> None:
+    """It has connected too early, or has been trying since before. Later than that, it has nothing to do with the standby."""
+    zigbee.device("Lamp", LAMP)
+    zigbee.unload()
+    await house.start()
+    await house.later(after)
+    starts.refused = 1
+    await start_zha(zigbee)
+    await house.hass.async_block_till_done()
+    assert starts == ([False, True] if reloaded else [False])
+    # Home Assistant's own next try, which there is no need for any more.
+    await house.later(6)
+    assert starts == [False, True] and zigbee.entry.state is ConfigEntryState.LOADED
+
+
+@pytest.mark.parametrize("before", [True, False])
+async def test_a_zha_that_does_not_get_the_radio_is_left_to_home_assistant(house: Household, zigbee: Zigbee, starts: Starts, before: bool) -> None:
+    """The radio may be off, and each start costs time. The reload also makes it begin with the short waits again."""
+    zigbee.device("Lamp", LAMP)
+    starts.refused = 4
+    for step in (start_zha(zigbee), house.start()) if before else (house.start(), start_zha(zigbee)):
+        await step
+    assert starts == [False, False]
+    await house.later(4)
+    assert starts == [False, False]
+    await house.later(6)
+    assert starts == [False] * 3
+    await house.later(11)
+    assert starts == [False] * 4
+
+
+@pytest.mark.parametrize("state", ["loaded", "disabled", "failed", "not there"])
+async def test_a_zha_that_does_not_wait_is_left_alone(house: Household, zigbee: Zigbee, starts: Starts, state: str) -> None:
+    match state:
+        case "disabled":
+            zigbee.unload()
+            await house.hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER)
+        case "failed":
+            zigbee.entry.mock_state(house.hass, ConfigEntryState.SETUP_ERROR)
+        case "not there":
+            zigbee.unload()
+            await house.hass.config_entries.async_remove(ENTRY_ID)
+    await house.start()
+    await house.hass.async_block_till_done()
+    assert (starts, house.sent("free_radio"), house.issue(IN_USE)) == ([], [{}], None)
+
+
+@pytest.mark.parametrize("reply", ["unknown_command", "not_standby", "protocol", "gone"])
+async def test_an_older_or_absent_standby_holds_nothing_up(house: Household, zigbee: Zigbee, starts: Starts, reply: str) -> None:
+    lamp = zigbee.device("Lamp", LAMP)
+    starts.refused = 1
+    await start_zha(zigbee)
+    if reply == "protocol":
+        house.hello(protocol=PROTOCOL + 1)
+    else:
+        house.server.replies["lifeboat/free_radio"] = (lambda _message: house.server.drop()) if reply == "gone" else reply
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.sent("heartbeat"))
+    if reply == "gone":
+        await until(lambda: not house.keeper.link.connected)
+    async with asyncio.timeout(3):
+        await house.keeper.reconcile()
+    await house.hass.async_block_till_done()
+    assert house.issue(IN_USE) is None
+    if reply == "protocol":
+        # The link has sent it nothing but the hello, which has made it let go.
+        assert house.sent("free_radio") == [] and starts == [False, True]
+        assert house.keeper.problems == {lamp: "The standby runs an incompatible version of Lifeboat"}
+        return
+    # Without an answer, nobody knows whether the radio is free, so ZHA goes on by itself.
+    assert starts == [False]
+    if reply != "gone":
+        zigbee.entry.async_cancel_retry_setup()
+        zigbee.load()
+        await house.later(3600)
+        await until(lambda: len(zigbee.copies()) == 1)
+        await house.keeper.reconcile()
+        assert house.keeper.problems == {} and house.sent("free_radio") == [{}]
+        return
+    assert house.keeper.problems == {lamp: "Not connected to the standby"}
+    house.server.replies["lifeboat/free_radio"] = {"held": True}
+    await house.reconnect()
+    await until(lambda: zigbee.entry.state is ConfigEntryState.LOADED)
+    await house.keeper.reconcile()
+    assert len(zigbee.copies()) == 1 and house.keeper.problems == {}
+
+
+@pytest.mark.parametrize(("reply", "reason"), [("radio_in_use", "refused: radio_in_use"), (None, "The standby did not answer in time")])
+async def test_a_radio_that_is_not_free_is_asked_for_again(house: Household, zigbee: Zigbee, starts: Starts, caplog: pytest.LogCaptureFixture, reply: str | None, reason: str) -> None:
+    zigbee.device("Lamp", LAMP)
+    starts.refused = 1
+    await start_zha(zigbee)
+    house.server.replies["lifeboat/free_radio"] = reply
+    with patch("custom_components.lifeboat.zigbee_sharing.RADIO_FREE_TIMEOUT", 0.05):
+        await house.start()
+        await until(lambda: house.issue(IN_USE))
+        assert house.issue(IN_USE).translation_placeholders == {"reason": reason}
+        for count in (2, 3):
+            zigbee.entry.async_cancel_retry_setup()
+            await house.later(60)
+            await until(lambda: len(house.sent("free_radio")) == count)  # noqa: B023
+            await asyncio.sleep(0.1)
+    assert starts == [False] and house.issue(IN_USE)
+    assert len([record for record in caplog.records if record.levelno == logging.WARNING and reason in record.getMessage()]) == 1
+    house.server.replies["lifeboat/free_radio"] = {"held": True}
+    await house.later(60)
+    await until(lambda: zigbee.entry.state is ConfigEntryState.LOADED)
+    assert house.issue(IN_USE) is None
+    await house.later(60)
+    assert len(house.sent("free_radio")) == 4
+
+
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("then", [{}, "unknown_command"])
+async def test_the_standby_gets_no_copy_while_it_may_use_the_radio(house: Household, zigbee: Zigbee, known: bool, then: dict[str, Any] | str) -> None:
+    """It could only refuse it, or keep the primary waiting for minutes, in which that does not ask for the radio. Once the radio is free, the copy does not wait for the hour or the next try."""
+    lamp = zigbee.device("Lamp", LAMP)
+    free = house.hass.loop.create_future()
+    house.server.replies["lifeboat/free_radio"] = "radio_in_use" if known else free
+    await begin(house)
+    # The copy is ready before the answer, or it is not even made.
+    await asyncio.sleep(0.05)
+    free.set_result("radio_in_use")
+    await until(lambda: house.keeper.problems == {lamp: "refused: radio_in_use"})
+    assert house.issue(IN_USE)
+    house.server.replies["lifeboat/free_radio"] = "radio_in_use"
+    with patch("custom_components.lifeboat.zigbee_sharing.async_make_copy") as make:
+        await house.later(3600)
+        await house.keeper.reconcile()
+    assert not make.called and zigbee.copies() == []
+    house.server.replies["lifeboat/free_radio"] = then
+    await house.later(60)
+    await until(lambda: len(zigbee.copies()) == 1)
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {} and lamp in house.keeper.adopted and house.issue(IN_USE) is None
+    # That was the one that waited, and not one more for each time it was asked.
+    await house.later(60)
+    assert len(zigbee.copies()) == 1
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_the_standby_keeps_its_copy_while_it_may_use_the_radio(house: Household, zigbee: Zigbee, hass_storage: dict[str, Any], known: bool) -> None:
+    data = {"matter_fabric": None, "adopted": {}, "replaced": {}, "last_slot": [], "zigbee": {"entry_id": ENTRY_ID, "releasing": True}}
+    hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": data}
+    free = house.hass.loop.create_future()
+    house.server.replies["lifeboat/free_radio"] = "radio_in_use" if known else free
+    await begin(house)
+    await asyncio.sleep(0.05)
+    free.set_result("radio_in_use")
+    # The key of the network is still there, which the user has to know whatever the reason.
+    await until(lambda: (issue := house.issue(ISSUE)) and issue.translation_placeholders == {"reason": "refused: radio_in_use"})
+    house.server.replies["lifeboat/free_radio"] = "radio_in_use"
+    await house.later(3600)
+    free = house.server.replies["lifeboat/free_radio"] = house.hass.loop.create_future()
+    asked = len(house.sent("free_radio"))
+    await house.later(60)
+    assert len(house.sent("free_radio")) == asked + 1
+    # Until that has an answer, everything else goes on.
+    async with asyncio.timeout(3):
+        await house.keeper.reconcile()
+    assert house.sent("release_zigbee") == []
+    free.set_result({})
+    await until(lambda: house.issue(ISSUE) is None)
+    assert house.sent("release_zigbee") == [{}] and hass_storage[STORE]["data"]["zigbee"] is None
+
+
+async def test_a_radio_that_is_not_free_stays_shown_without_a_connection(house: Household, zigbee: Zigbee) -> None:
+    """Nothing says that this has changed, and only the next connection can ask."""
+    zigbee.device("Lamp", LAMP)
+    house.server.replies["lifeboat/free_radio"] = "radio_in_use"
+    await house.start()
+    await house.server.drop()
+    await until(lambda: not house.keeper.link.connected)
+    for _ in range(3):
+        await house.later(60)
+    assert house.issue(IN_USE) and len(house.sent("free_radio")) == 1
+    house.server.replies["lifeboat/free_radio"] = {}
+    await house.reconnect()
+    await until(lambda: len(zigbee.copies()) == 1)
+    assert house.issue(IN_USE) is None and len(house.sent("free_radio")) == 2
+
+
+async def test_the_radio_does_not_wait_for_a_copy_from_before(house: Household, zigbee: Zigbee) -> None:
+    """The copy is still being made when the standby is back. The standby gets one command after the other, and the radio comes first."""
+    zigbee.device("Lamp", LAMP)
+    await house.start()
+    made = asyncio.Event()
+
+    async def slowly(*args: Any) -> Any:
+        copy = await async_make_copy(*args)
+        await made.wait()
+        return copy
+
+    free = house.server.replies["lifeboat/free_radio"] = house.hass.loop.create_future()
+    with patch("custom_components.lifeboat.zigbee_sharing.async_make_copy", side_effect=slowly) as make:
+        await house.later(3600)
+        await until(lambda: make.called)
+        await house.reconnect()
+        await until(lambda: len(house.sent("free_radio")) == 2)
+        made.set()
+        await asyncio.sleep(0.05)
+        assert len(zigbee.copies()) == 1
+        free.set_result({})
+        await until(lambda: len(zigbee.copies()) == 2)
+        await house.keeper.reconcile()
+    assert house.keeper.problems == {}
+
+
+async def test_a_copy_that_did_not_go_out_does_not_count(house: Household, zigbee: Zigbee) -> None:
+    """The connection is lost while the copy waits for the radio, so the next one brings it at once."""
+    zigbee.device("Lamp", LAMP)
+    free = house.server.replies["lifeboat/free_radio"] = house.hass.loop.create_future()
+    await begin(house)
+    await asyncio.sleep(0.05)
+    assert zigbee.copies() == []
+    await house.server.drop()
+    await until(lambda: not house.keeper.link.connected)
+    free.cancel()
+    house.server.replies["lifeboat/free_radio"] = {}
+    await house.reconnect()
+    await until(lambda: len(zigbee.copies()) == 1)
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {}
+
+
+async def test_the_standby_gives_the_radio_back_before_it_deletes_its_copy(house: Household, zigbee: Zigbee, hass_storage: dict[str, Any]) -> None:
+    data = {"matter_fabric": None, "adopted": {}, "replaced": {}, "last_slot": [], "zigbee": {"entry_id": ENTRY_ID, "releasing": True}}
+    hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": data}
+    free = house.server.replies["lifeboat/free_radio"] = house.hass.loop.create_future()
+    await begin(house)
+    await asyncio.sleep(0.05)
+    assert house.sent("release_zigbee") == []
+    free.set_result({"held": True})
+    await until(lambda: house.sent("release_zigbee"))
+
+
+async def test_the_radio_is_taken_back_while_home_assistant_starts(house: Household, zigbee: Zigbee, starts: Starts) -> None:
+    """Everything else waits until all integrations are there."""
+    zigbee.device("Lamp", LAMP)
+    house.hass.set_state(CoreState.starting)
+    starts.refused = 1
+    await start_zha(zigbee)
+    await begin(house)
+    await until(lambda: zigbee.entry.state is ConfigEntryState.LOADED)
+    assert starts == [False, True] and zigbee.copies() == []
+
+
+async def test_nothing_is_taken_back_after_lifeboat_has_stopped(house: Household, zigbee: Zigbee, starts: Starts) -> None:
+    zigbee.device("Lamp", LAMP)
+    zigbee.unload()
+    await house.start()
+    house.keeper.halt()
+    await house.reconnect()
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    assert house.sent("free_radio") == [{}]
+    starts.refused = 1
+    await start_zha(zigbee)
+    assert starts == [False]
+    house.server.replies["lifeboat/free_radio"] = "radio_in_use"
+    assert await house.hass.config_entries.async_setup(house.entry.entry_id)
+    await until(lambda: house.issue(IN_USE))
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    assert house.issue(IN_USE) is None
+    asked = len(house.sent("free_radio"))
+    await house.later(120)
+    assert len(house.sent("free_radio")) == asked
 
 
 # What the standby registers before its ZHA has ever run.

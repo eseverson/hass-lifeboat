@@ -271,11 +271,12 @@ class Hosts(set[str]):
         super().discard(host)
 
 
-class StandbyZHA:
-    """ZHA on the standby. The component is Home Assistant's own, except for what uses the radio: these two take the place of its async_setup_entry and async_unload_entry."""
+class FakeZHA:
+    """ZHA on one of the servers. The component is Home Assistant's own, except for what uses the radio: these two take the place of its async_setup_entry and async_unload_entry."""
 
-    def __init__(self, radio: FakeRadio) -> None:
+    def __init__(self, radio: FakeRadio, who: str = "standby") -> None:
         self.radio = radio
+        self.who = who
         # How often it was started.
         self.starts = 0
         # Before it connects, it loads quirks and its database.
@@ -290,7 +291,7 @@ class StandbyZHA:
         self.starts += 1
         await asyncio.sleep(self.loads)
         try:
-            connection = self.radio.connect("standby")
+            connection = self.radio.connect(self.who)
         except OSError as err:
             raise ConfigEntryNotReady from err
         try:

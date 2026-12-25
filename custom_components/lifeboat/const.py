@@ -133,6 +133,12 @@ RADIO_REFUSED_WITHIN: Final = 0.8
 RADIO_TAKE_LIMIT: Final = 120
 # How long Lifeboat waits for ZHA to stop when it is unloaded itself.
 RADIO_STOP_LIMIT: Final = 30
+# Handing the radio back, in seconds: how long the standby has to let go of it until it answers that it could not, how long the primary waits for the answer, and when it asks again after such an answer.
+RADIO_FREE_LIMIT: Final = 60
+RADIO_FREE_TIMEOUT: Final = 75
+RADIO_ASK_AGAIN: Final = 60
+# For how long after the answer the primary reloads its ZHA if that starts to wait for the radio. In that time, the standby does not take the radio again.
+RADIO_RELOAD_WITHIN: Final = 120
 # The takeover test, in seconds. The standby ends it before the primary gives up.
 ZIGBEE_TEST_LIMIT: Final = 300
 ZIGBEE_TEST_STANDBY_LIMIT: Final = 240

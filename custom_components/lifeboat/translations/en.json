@@ -181,6 +181,10 @@
       "title": "The standby may still have a copy of the Zigbee network",
       "description": "No Zigbee device has the label any more, so the standby is to delete its copy of the Zigbee network. That has not worked yet: {reason}.\n\nA copy contains the network key. Whoever has it can join the network and control its devices.\n\nLifeboat keeps trying, and this message goes away once no copy is left there."
     },
+    "zigbee_radio_not_free": {
+      "title": "The standby may still be using the Zigbee radio",
+      "description": "This server is back and has asked the standby to let go of the Zigbee radio. That has not worked yet: {reason}.\n\nThe radio serves only one server at a time, so Zigbee devices may not work here until then.\n\nLifeboat asks again every minute while the standby is connected, and this message goes away once the radio is free. If it stays, restart Home Assistant on the standby."
+    },
     "standby_replaced": {
       "title": "The standby was replaced",
       "fix_flow": {
@@ -207,6 +211,9 @@
     "no_takeover": {
       "message": "Lifeboat could not start what takes over the Zigbee radio. The log says why."
     },
+    "takeover_not_due": {
+      "message": "There is nothing to try again now. The standby takes over the Zigbee radio only while the main server does not answer, the router does, and there is a copy of the Zigbee network."
+    },
     "no_pairing": {
       "message": "Lifeboat has no pairing of the standby on record for {device}."
     },
@@ -230,7 +237,7 @@
     },
     "retry_zigbee_takeover": {
       "name": "Retry Zigbee takeover",
-      "description": "Run this on the standby. It tries again at once to take over the Zigbee radio in an outage, even if it has stopped trying because it kept losing the radio. It does nothing while the standby sees the main server running. If the main server is running where the standby cannot see it, each attempt can interrupt its Zigbee devices for a moment."
+      "description": "Run this on the standby. It tries again at once to take over the Zigbee radio in an outage, even if it has stopped trying because it kept losing the radio. It fails while the standby sees the main server running, or gets no answer from the router. If the main server is running where the standby cannot see it, each attempt can interrupt its Zigbee devices for a moment."
     },
     "send_test_alert": {
       "name": "Send test alert",
