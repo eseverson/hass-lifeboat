@@ -350,6 +350,9 @@ class Radio:
         try:
             self._disable()
             is_back = not self._is_wanted() or await self._watcher.async_port_open(self._watcher.primary)
+        except Exception:
+            _LOGGER.exception("Could not look whether the main server is back after the Zigbee radio was lost")
+            is_back = False
         finally:
             self._losing = False
         if is_back:

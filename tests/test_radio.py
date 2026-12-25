@@ -516,6 +516,18 @@ async def test_a_loss_is_no_longer_holding_while_it_is_looked_into(scene: Scene,
     assert not scene.runner.holding and scene.watcher.zigbee.losses == 1
 
 
+async def test_a_loss_counts_if_nobody_can_say_whether_the_primary_is_back(scene: Scene, caplog: pytest.LogCaptureFixture) -> None:
+    """The look at its port fails with an error that nobody has thought of. ZHA is off by then, so the standby must not go on as if it had the radio."""
+    await scene.outage()
+    with patch.object(scene.watcher, "async_port_open", side_effect=ValueError("broken")):
+        scene.radio.open[0].drop()
+        await scene.clock.advance(1)
+    assert scene.is_off and not scene.runner.holding
+    assert scene.watcher.zigbee.losses == 1
+    assert "ValueError: broken" in caplog.text
+    await scene.clock.until(lambda: scene.runner.holding, 90)
+
+
 async def test_try_again(scene: Scene) -> None:
     scene.radio.probed = 1.0
     scene.primary.crash()
