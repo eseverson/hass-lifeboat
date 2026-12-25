@@ -32,7 +32,8 @@ TOGGLED = {"fan", "light", "switch"}
 PRESSED = {"button", "input_button"}
 SENSORS = {"binary_sensor", "sensor"}
 ZIGBEE = "zha"
-STOPPED_TRYING = "Something else is using the Zigbee radio, so Lifeboat has stopped trying."
+STOPPED_TRYING = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
+BEFORE_RETRY = 'Something else may be using the radio, for example the main server, so make sure that it is really down before you press "Try again".'
 RETRY = f"{DOMAIN}.{RETRY_ZIGBEE_TAKEOVER}"
 # A copy of the Zigbee network that is older is given with its day.
 OLD_AFTER = timedelta(days=1)
@@ -150,7 +151,9 @@ def _zigbee_cards(view: ZigbeeView, sensors: bool) -> list[dict[str, Any]]:
     """What stands under the alert while the primary is down, with sensors telling whether the page shows any of Zigbee."""
     cards = []
     if view.given_up:
-        cards.append(_alert("warning", STOPPED_TRYING))
+        # After a restart the reason is not known any more.
+        reason = f" Last reason: {_literal(view.warning)}." if view.warning else ""
+        cards.append(_alert("warning", f"{STOPPED_TRYING}{reason} {BEFORE_RETRY}"))
         cards.append({"type": "button", "name": "Try again", "icon": "mdi:refresh", "tap_action": {"action": "perform-action", "perform_action": RETRY}, "grid_options": FULL_WIDTH})
     elif view.warning:
         cards.append(_alert("warning", f"Zigbee devices cannot be controlled: {_literal(view.warning)}."))
