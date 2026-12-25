@@ -687,6 +687,34 @@ async def test_with_a_state_they_are_in_their_areas(hass: HomeAssistant, standby
         assert [card["entity"] for cards in result for card in cards[1:]] == shown
 
 
+@pytest.mark.parametrize("platform", ["matter", "mqtt", "esphome", "wled"])
+async def test_a_restored_state_of_another_kind_of_device_is_shown_as_before(hass: HomeAssistant, standby: MockConfigEntry, platform: str) -> None:
+    entity_id = er.async_get(hass).async_get_or_create("light", platform, "lamp").entity_id
+    hass.states.async_set(entity_id, "unavailable", {"restored": True})
+    config = build(hass, [entity_id], "noir")
+    assert [card["entity"] for card in tiles(config)] == [entity_id]
+    assert [cards[0]["heading"] for cards in sections(config)[1:]] == ["Other"]
+
+
+async def test_open_page_follows_zha_to_its_first_state_and_back(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    """Without any help by the radio: ZHA can also add an entity later."""
+    entity_id = zigbee(hass, "light.cabinet", "Lights")
+    await standby.runtime_data.async_set_shown([entity_id])
+    await settle(hass)
+    events = async_capture_events(hass, "lovelace_updated")
+    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
+    shown = []
+    # Enabled, running, disabled again: that unloads ZHA first, and only then disables its entities.
+    for state, attributes in (("unavailable", {"restored": True}), ("on", {}), ("off", {}), ("unavailable", {"restored": True})):
+        hass.states.async_set(entity_id, state, attributes)
+        await settle(hass)
+        shown.append((updates(events), len(tiles(await dashboard.async_load(False)))))
+    hass.states.async_remove(entity_id)
+    await settle(hass)
+    assert shown == [(0, 0), (1, 1), (1, 1), (2, 0)]
+    assert updates(events) == 2
+
+
 @pytest.mark.parametrize(
     ("now", "holding", "sensor", "said"),
     [

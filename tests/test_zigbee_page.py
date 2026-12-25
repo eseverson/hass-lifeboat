@@ -176,6 +176,45 @@ async def test_the_page_is_rebuilt_when_the_radio_changes_hands(scene: Scene, br
     assert [card["type"] for card in sections(browser.config)[0]] == ["tile"]
 
 
+async def test_during_an_attempt_the_devices_stay_where_they_are(scene: Scene, browser: Browser) -> None:
+    """Home Assistant makes its entities unavailable as soon as ZHA is enabled, long before ZHA has anything to say about them."""
+    scene.zha.loads = 60
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.zha.starts, 300)
+    await browser.wait()
+    reloads = browser.reloads
+    for _ in range(10):
+        state = scene.hass.states.get(LEAK)
+        assert (state.state, state.attributes["restored"]) == ("unavailable", True)
+        assert (browser.waiting, browser.tiles) == (NAME, [])
+        await scene.clock.advance(5)
+    assert browser.reloads == reloads
+    await scene.clock.until(lambda: scene.runner.holding)
+    assert (await browser.wait()).tiles == [LEAK]
+    assert browser.waiting is None and "restored" not in scene.hass.states.get(LEAK).attributes
+
+
+async def test_after_a_failed_attempt_nothing_has_moved(scene: Scene, browser: Browser) -> None:
+    scene.zha.error = ValueError("broken")
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.zha.starts, 300)
+    await browser.wait()
+    reloads = browser.reloads
+    # The second attempt included.
+    await scene.clock.until(lambda: scene.zha.starts == 2, 90)
+    await scene.clock.advance(30)
+    assert scene.is_off and scene.hass.states.get(LEAK) is None
+    assert (browser.waiting, browser.tiles, browser.reloads) == (NAME, [], reloads)
+
+
+async def test_a_device_that_zha_cannot_reach_is_in_its_area(scene: Scene, browser: Browser, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Leak, "_attr_available", False)
+    await scene.outage()
+    await browser.wait()
+    assert scene.hass.states.get(LEAK).state == "unavailable"
+    assert (browser.waiting, browser.tiles) == (None, [LEAK])
+
+
 async def test_the_page_says_why_the_radio_cannot_be_used(scene: Scene, browser: Browser) -> None:
     scene.radio.probed = ConnectionRefusedError()
     scene.primary.crash()

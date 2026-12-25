@@ -8,8 +8,8 @@ from typing import Any, override
 from homeassistant.components import frontend
 from homeassistant.components.lovelace.const import LOVELACE_DATA, MODE_YAML
 from homeassistant.components.lovelace.dashboard import LovelaceConfig
-from homeassistant.const import EVENT_STATE_CHANGED
-from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback, split_entity_id
+from homeassistant.const import ATTR_RESTORED, EVENT_STATE_CHANGED
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -87,6 +87,11 @@ def _name(hass: HomeAssistant, entity_id: str, entry: er.RegistryEntry | None) -
     if state := hass.states.get(entity_id):
         return state.name
     return (entry and er.async_get_full_entity_name(hass, entry)) or entity_id
+
+
+def _is_restored(state: State | None) -> bool:
+    """Whether a state only stands in for one: Home Assistant writes it for an entity that is registered but that its integration has not added, as while ZHA starts."""
+    return state is not None and bool(state.attributes.get(ATTR_RESTORED))
 
 
 def _stays_disabled(entry: er.RegistryEntry, device: dr.AnyDeviceEntry | None) -> bool:
@@ -170,7 +175,7 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
         if entry is None and hass.states.get(entity_id) is None:
             continue
         if entry and entry.platform == ZIGBEE:
-            if hass.states.get(entity_id) is None:
+            if (state := hass.states.get(entity_id)) is None or _is_restored(state):
                 device = devices.async_get(entry.device_id) if entry.device_id else None
                 if _stays_disabled(entry, device):
                     continue
@@ -253,8 +258,9 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
 
     @callback
     def appears_or_disappears(data: dict[str, Any]) -> bool:
-        # Nearly every state change is neither, so that is ruled out before the list is searched.
-        return (data["old_state"] is None or data["new_state"] is None) and data["entity_id"] in watcher.shown
+        # Nearly every state change is neither, so that is ruled out before the list is searched. For ZHA, a restored state is none.
+        old, new = data["old_state"], data["new_state"]
+        return (old is None or new is None or _is_restored(old) is not _is_restored(new)) and data["entity_id"] in watcher.shown
 
     @callback
     def renamed(data: dict[str, Any]) -> bool:
