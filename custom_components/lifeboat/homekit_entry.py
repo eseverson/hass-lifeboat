@@ -30,9 +30,10 @@ _NO_KEY: Final = "The standby has no key for HomeKit accessories"
 # It was replaced, or Lifeboat was removed from it and added again, after the primary had asked for the key.
 _OTHER_KEY: Final = "The standby now has another HomeKit key than the main server knows"
 
-# Where the integration keeps its accessories and the library's controller. To import these names would load both, also for an entry that is disabled. They are internal to Home Assistant, so whatever uses them has to expect any error.
+# Where the integration keeps its accessories, the library's controller, and what each accessory consists of. To import these names would load the integration, also for an entry that is disabled. They are internal to Home Assistant, so whatever uses them has to expect any error.
 _DEVICES: Final = "homekit_controller-devices"
 _LIBRARY: Final = "homekit_controller-controller"
+_STRUCTURES: Final = "homekit_controller-entity-map"
 
 
 @dataclass(frozen=True)
@@ -136,7 +137,7 @@ async def _end_connection(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     The library then raises the rejection once more when it is told to stop, before it has closed the connection. An entry that is running would stay half unloaded until the next restart. If the setup has failed, nobody tells the library to stop: the old connection would stay open next to the new one, and if the accessory closes it, the library would try again and again.
     """
-    # The connection of the entry, and the last one that Home Assistant has made. That can be another one: it makes one to delete the entry, and it can still have one from a setup that it wants to try again.
+    # The connection of the entry, and the last one that Home Assistant has made. That can be another one: it can still have one from a setup that it wants to try again, and it makes a second one if an accessory announces that it is not paired although it is.
     for find in (lambda: _device(hass, entry).pairing, lambda: hass.data[_LIBRARY].pairings[entry.unique_id]):
         try:
             pairing = find()
@@ -260,19 +261,27 @@ async def _uninterrupted(hass: HomeAssistant, delete: Callable[[], Coroutine[Any
     async with _reported(_NOT_DELETED), asyncio.timeout(SETUP_TIMEOUT):
         await lock.acquire()
         # The task starts at once, and from here on, the lock is its to release.
-        await asyncio.shield(hass.async_create_task(finish(), f"{DOMAIN} delete accessories"))
+        task = hass.async_create_task(finish(), f"{DOMAIN} delete accessories")
+        # If it fails after the time limit, nobody else looks at the reason, and Python would complain about that. It is in the log by then.
+        task.add_done_callback(lambda task: task.cancelled() or task.exception())
+        await asyncio.shield(task)
 
 
 async def _delete(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Delete an entry that Lifeboat created. Raises HomeKitFailed.
+    """Delete an entry that Lifeboat created, without a word to the accessory. Raises HomeKitFailed.
 
-    Home Assistant then tries to remove the standby's key from the accessory. That fails, because the primary has already done it, and the key has no right to do it either. So Home Assistant logs an error each time, although everything is as it should be. If the accessory is off, it takes ten seconds.
+    Home Assistant would connect once more and ask the accessory to remove the standby's key. That is up to the primary, which usually does it afterward, but has already done it if this standby was away. The accessory would then reject the key, and the connection could stay open. So the entry gets a kind of connection that the library does not have, and that ends it. Home Assistant logs an error each time, although everything is as it should be.
     """
     async with _reported(_NOT_DELETED):
+        # First of all, so that nothing connects again meanwhile. If the deletion fails, the next adoption puts it right.
+        hass.config_entries.async_update_entry(entry, data={**entry.data, "Connection": "none"})
         await _end_connection(hass, entry)
         await hass.config_entries.async_remove(entry.entry_id)
-        # Home Assistant has connected once more for that, and the accessory has rejected the key again.
-        await _end_connection(hass, entry)
+        try:
+            # Home Assistant would have done this after it had talked to the accessory.
+            hass.data[_STRUCTURES].async_delete_map(entry.data["AccessoryPairingID"])
+        except Exception as err:
+            _LOGGER.debug("Could not delete the structure of %s: %s", entry.title, type(err).__name__)
 
 
 # Whether an accessory would work in an outage.
@@ -287,14 +296,13 @@ async def async_answers(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async with asyncio.timeout(TEST_TIMEOUT):
             # One is enough, and any will do. This is one of the accessory itself, not of what is behind a bridge.
             asked = min(device.get_all_pollable_characteristics())
-            answer = await device.pairing.get_characteristics({asked})
+            return "value" in (await device.pairing.get_characteristics({asked})).get(asked, {})
     except asyncio.CancelledError:
         # The library cancels its attempt to connect if the entry is unloaded meanwhile. That is a no like any other, unless this task is being cancelled too.
         if asyncio.current_task().cancelling():
             raise
         return False
     except Exception as err:
-        # Any type: the library has several, an answer may not be readable, and a later version of Home Assistant may do this differently. What cannot be asked is not known to work.
+        # Any type: the library has several, an answer may not be readable or not what it should be, and a later version of Home Assistant may do this differently. What cannot be asked is not known to work.
         _LOGGER.debug("Could not ask %s: %s", entry.title, type(err).__name__)
         return False
-    return "value" in answer.get(asked, {})
