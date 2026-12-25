@@ -3,13 +3,17 @@
 import asyncio
 import json
 import logging
+from contextlib import contextmanager
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
+from aiohomekit.controller.ip.connection import HomeKitConnection
+from aiohomekit.controller.ip.pairing import IpPairing
 from aiohomekit.exceptions import AuthenticationError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from homeassistant.components.homekit_controller.const import KNOWN_DEVICES
+from homeassistant.components.homekit_controller.connection import HKDevice
+from homeassistant.components.homekit_controller.const import CONTROLLER, KNOWN_DEVICES
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, SOURCE_IGNORE, ConfigEntry, ConfigEntryChange, ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
@@ -34,11 +38,19 @@ FAILED = "The standby could not set up the accessory"
 
 
 @pytest.fixture(autouse=True)
-def no_key_in_the_log(caplog: pytest.LogCaptureFixture, hass_storage: dict[str, Any]):
+def no_key_in_the_log(caplog: pytest.LogCaptureFixture):
     """Whatever happens, no log has a private key, at any level, not even that of the library."""
     caplog.set_level(logging.DEBUG)
-    yield
-    secrets = [PRIVATE_KEY, *([hass_storage[STORE]["data"]["private_key"]] if STORE in hass_storage else [])]
+    secrets = [PRIVATE_KEY]
+
+    def generate() -> Ed25519PrivateKey:
+        key = Ed25519PrivateKey.generate()
+        secrets.append(key.private_bytes_raw().hex())
+        return key
+
+    with patch("custom_components.lifeboat.homekit_entry.Ed25519PrivateKey") as keys:
+        keys.generate = generate
+        yield
     for when in ("setup", "call"):
         assert not [record for record in caplog.get_records(when) if any(secret in caplog.handler.format(record) for secret in secrets)]
 
@@ -83,12 +95,31 @@ def pairing(hass: HomeAssistant, entry: ConfigEntry) -> Any:
     return hass.data[KNOWN_DEVICES][entry.data["AccessoryPairingID"]].pairing
 
 
+@pytest.fixture(params=[False, True], ids=["keeps the connection", "hangs up"])
+def strict(request: pytest.FixtureRequest, accessory: FakeAccessory) -> FakeAccessory:
+    """A thermostat of either kind: what it does after it has rejected a key makes a difference to the library."""
+    accessory.hangs_up = request.param
+    return accessory
+
+
 async def lose_key(hass: HomeAssistant, accessory: FakeAccessory, entry: ConfigEntry) -> None:
-    """Have the accessory forget the standby, and wait until the library has noticed. It does not try again by itself then."""
+    """Have the accessory forget the standby, and wait until the library has noticed. If the accessory keeps the connection, the library does not try again before Home Assistant's next poll, which is every minute. If it hangs up, the library tries again and again."""
+    # Home Assistant does that a moment after the setup. It would be another attempt.
+    await until(lambda: accessory.driver.topics)
     connection = pairing(hass, entry).connection
+    before = accessory.attempts
     accessory.drop(entry.data["iOSPairingId"])
-    await until(lambda: isinstance(connection.last_connector_error, AuthenticationError))
+    # If it tries again and again, the rejection is only there for a moment each time.
+    await until(lambda: accessory.attempts > before + 5 if accessory.hangs_up else isinstance(connection.last_connector_error, AuthenticationError))
     assert (entry.state, is_connected(hass, entry)) == (ConfigEntryState.LOADED, False)
+
+
+async def check_connections(accessory: FakeAccessory, number: int) -> None:
+    """Only so many are open to the accessory, and nobody tries to make another."""
+    await until(lambda: accessory.connections == number)
+    attempts = accessory.attempts
+    await asyncio.sleep(0.1)
+    assert (accessory.connections, accessory.attempts) == (number, attempts)
 
 
 async def settle(hass: HomeAssistant) -> None:
@@ -227,25 +258,42 @@ async def test_a_working_connection_keeps_its_address(hass: HomeAssistant, acces
     assert pairing(hass, entry) is before
 
 
-async def test_a_key_that_was_rejected_at_start_works_after_adopting_again(hass: HomeAssistant, accessory: FakeAccessory, adopt) -> None:
-    accessory.pair()
-    entry = await adopt(accessory)
+async def test_a_key_that_was_rejected_at_start_works_after_adopting_again(hass: HomeAssistant, strict: FakeAccessory, adopt) -> None:
+    strict.pair()
+    entry = await adopt(strict)
     assert entry.state is ConfigEntryState.SETUP_ERROR
-    await authorize(hass, accessory)
-    assert await adopt(accessory) is entry
+    await authorize(hass, strict)
+    assert await adopt(strict) is entry
     assert entry.state is ConfigEntryState.LOADED
     assert is_connected(hass, entry)
+    await check_connections(strict, 1)
 
 
-async def test_a_key_that_was_lost_works_after_adopting_again(hass: HomeAssistant, accessory: FakeAccessory, adopt) -> None:
-    accessory.pair()
-    await authorize(hass, accessory)
-    entry = await adopt(accessory)
-    await lose_key(hass, accessory, entry)
-    await authorize(hass, accessory)
-    assert await adopt(accessory) is entry
+async def test_a_key_that_was_lost_works_after_adopting_again(hass: HomeAssistant, strict: FakeAccessory, adopt) -> None:
+    strict.pair()
+    await authorize(hass, strict)
+    entry = await adopt(strict)
+    await lose_key(hass, strict, entry)
+    await authorize(hass, strict)
+    assert await adopt(strict) is entry
     assert entry.state is ConfigEntryState.LOADED
     assert is_connected(hass, entry)
+    await check_connections(strict, 1)
+
+
+async def test_a_second_connection_is_ended_too(hass: HomeAssistant, strict: FakeAccessory, adopt) -> None:
+    """Home Assistant makes one if an accessory announces that it is not paired although it is."""
+    strict.pair()
+    await authorize(hass, strict)
+    entry = await adopt(strict)
+    await hass.data[CONTROLLER].load_pairing(entry.data["AccessoryPairingID"], dict(entry.data)).list_accessories_and_characteristics()
+    assert strict.connections == 2
+    await lose_key(hass, strict, entry)
+    await authorize(hass, strict)
+    assert await adopt(strict) is entry
+    assert entry.state is ConfigEntryState.LOADED
+    assert is_connected(hass, entry)
+    await check_connections(strict, 1)
 
 
 @pytest.mark.parametrize("removed", [True, False])
@@ -349,27 +397,53 @@ async def test_a_greeting_does_not_wait_for_an_accessory(hass: HomeAssistant, pr
 # Letting go of accessories.
 
 
-@pytest.mark.parametrize("restarted", [False, True])
-async def test_releasing_leaves_nothing_behind(hass: HomeAssistant, primary, accessory: FakeAccessory, adopt, caplog: pytest.LogCaptureFixture, restarted: bool) -> None:
+@pytest.mark.parametrize("state", [ConfigEntryState.LOADED, ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY])
+async def test_releasing_leaves_nothing_behind(hass: HomeAssistant, primary, strict: FakeAccessory, adopt, caplog: pytest.LogCaptureFixture, state: ConfigEntryState) -> None:
     """The primary has removed the key from the accessory by then."""
-    accessory.pair()
-    await authorize(hass, accessory)
-    entry = await adopt(accessory)
-    if restarted:
-        await hass.config_entries.async_unload(entry.entry_id)
-        accessory.drop(entry.data["iOSPairingId"])
-        await hass.config_entries.async_setup(entry.entry_id)
-        assert entry.state is ConfigEntryState.SETUP_ERROR
+    strict.pair()
+    await authorize(hass, strict)
+    entry = await adopt(strict)
+    if state is ConfigEntryState.LOADED:
+        await lose_key(hass, strict, entry)
     else:
-        await lose_key(hass, accessory, entry)
-    connection = pairing(hass, entry).connection
-    caplog.clear()
+        await hass.config_entries.async_unload(entry.entry_id)
+        strict.drop(entry.data["iOSPairingId"])
+        if state is ConfigEntryState.SETUP_RETRY:
+            await strict.stop()
+        await hass.config_entries.async_setup(entry.entry_id)
+        if state is ConfigEntryState.SETUP_RETRY:
+            await strict.restart()
+            # So does the library when the accessory announces itself. Home Assistant only tries again later, and with a new connection.
+            hass.data[CONTROLLER].pairings[entry.unique_id].connection.reconnect_soon()
+            await until(lambda: strict.connections or strict.attempts > 2)
+    assert entry.state is state
     assert (await primary("lifeboat/release_entry", entry_id=entry.entry_id))["result"] == {}
     assert hass.config_entries.async_entries("homekit_controller") == []
     assert (hass.states.get(THERMOSTAT), er.async_get(hass).async_get(THERMOSTAT)) == (None, None)
     # Home Assistant has stopped asking the accessory, and the library does not connect again.
     assert "Error unloading entry" not in caplog.text
-    assert connection.closing
+    await check_connections(strict, 0)
+
+
+async def test_releasing_twice_is_no_error(hass: HomeAssistant, accessory: FakeAccessory, adopt) -> None:
+    """The primary asks again if the first reply was lost, and that may still be under way."""
+    await authorize(hass, accessory)
+    entry = await adopt(accessory)
+    await asyncio.gather(*(async_release_accessory(hass, entry.entry_id) for _ in range(2)))
+    assert hass.config_entries.async_entries("homekit_controller") == []
+
+
+async def test_releasing_something_else_does_not_wait_for_an_accessory(hass: HomeAssistant, primary, accessory: FakeAccessory) -> None:
+    """The primary would give up on it."""
+    controller = await authorize(hass, accessory)
+    await accessory.stop()
+    other = MockConfigEntry(domain="wled")
+    other.add_to_hass(hass)
+    adopting = hass.async_create_background_task(async_set_up_accessory(hass, shared(accessory), controller.controller_id), "adopting")
+    for entry_id in (other.entry_id, "gone"):
+        assert (await primary("lifeboat/release_entry", entry_id=entry_id))["result"] == {}
+    assert not adopting.done()
+    await adopting
 
 
 async def test_releasing_deletes_only_ours(hass: HomeAssistant, primary, accessories, adopt) -> None:
@@ -419,6 +493,27 @@ async def test_describing_deletes_what_is_neither_held_nor_wanted(hass: HomeAssi
     assert list(theirs.controllers().values()) == ["admin"]
 
 
+async def test_a_deletion_that_fails_does_not_keep_the_others(hass: HomeAssistant, accessories, adopt, caplog: pytest.LogCaptureFixture) -> None:
+    for _ in range(3):
+        accessory = await accessories()
+        await authorize(hass, accessory)
+        await adopt(accessory, title=f"Room {accessory.port}")
+    first, second, third = hass.config_entries.async_entries("homekit_controller")
+    remove = hass.config_entries.async_remove
+
+    async def fail(entry_id: str) -> Any:
+        if entry_id == second.entry_id:
+            raise ValueError(f"{second.data['iOSDeviceLTSK']} is wrong")
+        return await remove(entry_id)
+
+    with patch.object(hass.config_entries, "async_remove", fail):
+        await async_release_other_accessories(hass, (), ())
+    assert hass.config_entries.async_entries("homekit_controller") == [second]
+    assert f"{second.title}: The standby could not delete the accessory: see the log there" in caplog.text
+    await async_release_other_accessories(hass, (), ())
+    assert hass.config_entries.async_entries("homekit_controller") == []
+
+
 async def test_what_is_being_set_up_is_let_go_of_afterwards(hass: HomeAssistant, accessory: FakeAccessory) -> None:
     """The primary has given up on it, and has the label taken off meanwhile."""
     controller = await authorize(hass, accessory)
@@ -429,8 +524,9 @@ async def test_what_is_being_set_up_is_let_go_of_afterwards(hass: HomeAssistant,
     assert hass.config_entries.async_entries("homekit_controller") == []
 
 
-async def test_an_accessory_that_is_shared_again_waits_for_its_deletion(hass: HomeAssistant, accessory: FakeAccessory, adopt) -> None:
-    """The integration would otherwise clean up after the old entry while it sets up the new one, and it tells them apart by the accessory."""
+@pytest.mark.parametrize("limit", [30, 0.5])
+async def test_an_accessory_that_is_shared_again_waits_for_its_deletion(hass: HomeAssistant, accessory: FakeAccessory, adopt, limit: float) -> None:
+    """The integration would otherwise clean up after the old entry while it sets up the new one, and it tells them apart by the accessory. That also goes for a deletion that takes too long: Home Assistant has to finish it, or it would keep the entities of an entry that is gone."""
     controller = await authorize(hass, accessory)
     old = await adopt(accessory)
     changes: list[tuple[ConfigEntryChange, str]] = []
@@ -443,21 +539,14 @@ async def test_an_accessory_that_is_shared_again_waits_for_its_deletion(hass: Ho
     stop = async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, note)
     # Home Assistant then waits for it before it is done with the deletion.
     await accessory.stop()
-    _, new = await asyncio.gather(async_release_accessory(hass, old.entry_id), async_set_up_accessory(hass, shared(accessory), controller.controller_id))
+    with patch("custom_components.lifeboat.homekit_entry.SETUP_TIMEOUT", limit):
+        releasing = asyncio.create_task(async_release_accessory(hass, old.entry_id))
+        await asyncio.sleep(0)
+    new, _ = await asyncio.gather(async_set_up_accessory(hass, shared(accessory), controller.controller_id), asyncio.wait([releasing]))
     stop()
+    assert str(releasing.exception()) == ("None" if limit == 30 else "The standby could not delete the accessory: it took too long")
     assert changes == [(ConfigEntryChange.REMOVED, old.entry_id), (ConfigEntryChange.ADDED, new.entry_id)]
     assert hass.config_entries.async_entries("homekit_controller") == [new]
-
-
-async def test_a_deletion_that_takes_too_long_is_finished_all_the_same(hass: HomeAssistant, accessory: FakeAccessory, adopt) -> None:
-    """Home Assistant would otherwise keep the entities of an entry that is gone."""
-    await authorize(hass, accessory)
-    entry = await adopt(accessory)
-    await accessory.stop()
-    with patch("custom_components.lifeboat.homekit_entry.SETUP_TIMEOUT", 0.5), pytest.raises(HomeKitFailed, match="it took too long"):
-        await async_release_accessory(hass, entry.entry_id)
-    await settle(hass)
-    assert hass.config_entries.async_entries("homekit_controller") == []
     assert er.async_get(hass).async_get(THERMOSTAT) is None
 
 
@@ -531,6 +620,45 @@ async def test_a_reload_ends_the_test(hass: HomeAssistant, accessory: FakeAccess
     assert not asking.done()
     await hass.config_entries.async_unload(entry.entry_id)
     assert await asking is False
+
+
+@pytest.fixture(params=["moved", "changed"])
+def later_versions(request: pytest.FixtureRequest):
+    """A later version of Home Assistant or of the library: a context in which what Lifeboat uses of them is no longer there, or fails."""
+
+    @contextmanager
+    def later_versions():
+        with pytest.MonkeyPatch.context() as patched:
+            if request.param == "moved":
+                patched.setattr("custom_components.lifeboat.homekit_entry._DEVICES", "elsewhere")
+                patched.setattr("custom_components.lifeboat.homekit_entry._LIBRARY", "elsewhere")
+            else:
+                patched.setattr(IpPairing, "is_connected", property(Mock(side_effect=RuntimeError)))
+                patched.setattr(HomeKitConnection, "reconnect_soon", Mock(side_effect=RuntimeError))
+                patched.setattr(HKDevice, "get_all_pollable_characteristics", Mock(side_effect=RuntimeError))
+            yield
+
+    return later_versions
+
+
+async def test_later_versions_do_not_keep_an_entry(hass: HomeAssistant, primary, accessory: FakeAccessory, adopt, ask, later_versions) -> None:
+    """Whatever else no longer works then, the user must be able to get rid of it."""
+    await authorize(hass, accessory)
+    entry = await adopt(accessory)
+    with later_versions():
+        assert await ask(entry) == NO_ANSWER
+        assert (await primary("lifeboat/release_entry", entry_id=entry.entry_id))["result"] == {}
+    assert hass.config_entries.async_entries("homekit_controller") == []
+
+
+async def test_later_versions_do_not_end_a_working_connection(hass: HomeAssistant, accessory: FakeAccessory, adopt, later_versions) -> None:
+    await authorize(hass, accessory)
+    entry = await adopt(accessory)
+    data, before = dict(entry.data), pairing(hass, entry)
+    with later_versions():
+        assert await adopt(accessory, hosts=["192.0.2.1"], port=1) is entry
+    assert (entry.state, entry.data) == (ConfigEntryState.LOADED, data)
+    assert pairing(hass, entry) is before
 
 
 async def test_the_test_changes_nothing(hass: HomeAssistant, accessory: FakeAccessory, adopt, ask) -> None:

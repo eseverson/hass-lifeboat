@@ -10,8 +10,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from homeassistant.components.homekit_controller.const import KNOWN_DEVICES
 from homeassistant.config_entries import SOURCE_USER, ConfigEntry
 from homeassistant.core import HomeAssistant
+from pyhap import tlv
 from pyhap.accessory import Accessory, Bridge
 from pyhap.accessory_driver import AccessoryDriver
+from pyhap.hap_handler import HAP_TLV_TAGS, HAPResponse
+from pyhap.hap_protocol import HAPServerProtocol
 from pyhap.hap_server import HAPServer
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -45,6 +48,15 @@ class FakeAccessory:
         self.driver = driver
         # Where it listens, also while it is stopped.
         self.port = 0
+        # Whether it ends a connection after it has rejected the key. HAP-python does not, but other accessories may.
+        self.hangs_up = False
+        # How often a controller has connected.
+        self.attempts = 0
+
+    @property
+    def connections(self) -> int:
+        """How many connections are open."""
+        return len(self.driver.http_server.connections)
 
     @classmethod
     async def start(cls, path: Path, *, bridge: bool = False) -> Self:
@@ -64,7 +76,7 @@ class FakeAccessory:
         await self._listen(self.port if port is None else port)
 
     async def _listen(self, port: int) -> None:
-        self.driver.http_server = HAPServer((_HOST, port), self.driver)
+        self.driver.http_server = _Server(self, (_HOST, port), self.driver)
         await self.driver.async_start()
         self.port = self.driver.state.port = self.driver.http_server.server.sockets[0].getsockname()[1]
 
@@ -98,6 +110,33 @@ class FakeAccessory:
         for connection in list(self.driver.http_server.connections.values()):
             if (known := connection.handler.client_uuid) is not None and known not in state.paired_clients:
                 connection.close()
+
+
+class _Server(HAPServer):
+    def __init__(self, accessory: FakeAccessory, *args: Any) -> None:
+        super().__init__(*args)
+        self.accessory = accessory
+
+    async def async_start(self, loop: asyncio.AbstractEventLoop) -> None:
+        """The same as in HAP-python, but with the class below."""
+        self.loop = loop
+        self.server = await loop.create_server(lambda: _Connection(self.accessory, loop, self.connections, self.accessory_handler), *self._addr_port)
+        self.async_cleanup_connections()
+
+
+class _Connection(HAPServerProtocol):
+    def __init__(self, accessory: FakeAccessory, *args: Any) -> None:
+        super().__init__(*args)
+        self.accessory = accessory
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        super().connection_made(transport)
+        self.accessory.attempts += 1
+
+    def _process_response(self, response: HAPResponse) -> None:
+        super()._process_response(response)
+        if self.accessory.hangs_up and self.request.target == b"/pair-verify" and HAP_TLV_TAGS.ERROR_CODE in tlv.decode(response.body):
+            self.close()
 
 
 def _make_driver(loop: asyncio.AbstractEventLoop, path: Path, bridge: bool) -> AccessoryDriver:
