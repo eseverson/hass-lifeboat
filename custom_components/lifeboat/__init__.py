@@ -2,21 +2,23 @@
 
 import logging
 
+import probatio as vol
 from homeassistant.const import Platform
-from homeassistant.core import HassJob, HomeAssistant, callback
+from homeassistant.core import HassJob, HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.importlib import async_import_module
 from homeassistant.helpers.typing import ConfigType
 
 from .api import async_register_commands
-from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, ROLE_PRIMARY
+from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, RETRY_ZIGBEE_TAKEOVER, ROLE_PRIMARY
 from .coverage import Coverage, coverage_store
 from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_actions, keeper_store
 from .link import StandbyLink
 from .radio import Radio
 from .updates import async_withhold_updates
-from .watch import LifeboatConfigEntry, Watcher, standby_store
+from .watch import LifeboatConfigEntry, Watcher, async_get_watcher, standby_store
 from .zigbee import ZigbeeFailed, async_release_network
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,7 +33,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the commands and actions once; the commands cannot be unregistered with an entry."""
     async_register_commands(hass)
     async_register_actions(hass)
+    _register_retry(hass)
     return True
+
+
+@callback
+def _register_retry(hass: HomeAssistant) -> None:
+    """Register what the page's "Try again" button does. Like the page, it is not only for administrators."""
+
+    async def retry_zigbee_takeover(_call: ServiceCall) -> None:
+        if (watcher := async_get_watcher(hass)) is None:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_standby")
+        if watcher.radio is None:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="no_takeover")
+        await watcher.radio.async_try_again()
+
+    hass.services.async_register(DOMAIN, RETRY_ZIGBEE_TAKEOVER, retry_zigbee_takeover, vol.Schema({}))
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> bool:

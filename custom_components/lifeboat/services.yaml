@@ -5,4 +5,5 @@ remove_orphaned_pairing:
       selector:
         device:
           integration: matter
+retry_zigbee_takeover:
 send_test_alert:

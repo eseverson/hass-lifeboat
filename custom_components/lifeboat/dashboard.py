@@ -8,17 +8,17 @@ from typing import Any, override
 from homeassistant.components import frontend
 from homeassistant.components.lovelace.const import LOVELACE_DATA, MODE_YAML
 from homeassistant.components.lovelace.dashboard import LovelaceConfig
-from homeassistant.const import EVENT_STATE_CHANGED
-from homeassistant.core import Event, HomeAssistant, callback, split_entity_id
+from homeassistant.const import ATTR_RESTORED, EVENT_STATE_CHANGED
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
-from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.event import async_track_point_in_utc_time, async_track_time_change
 from homeassistant.helpers.json import cached_json_fragment, json_fragment
 from homeassistant.util import dt as dt_util
 
-from .const import DASHBOARD_PATH, PRIMARY_SENSOR
+from .const import DASHBOARD_PATH, DOMAIN, PRIMARY_SENSOR, RETRY_ZIGBEE_TAKEOVER
 from .outage import Status
 from .watch import LifeboatConfigEntry, Watcher
 
@@ -33,7 +33,9 @@ PRESSED = {"button", "input_button"}
 SENSORS = {"binary_sensor", "sensor"}
 ZIGBEE = "zha"
 STOPPED_TRYING = "Something else is using the Zigbee radio, so Lifeboat has stopped trying."
-RETRY = "lifeboat.retry_zigbee_takeover"
+RETRY = f"{DOMAIN}.{RETRY_ZIGBEE_TAKEOVER}"
+# A copy of the Zigbee network that is older is given with its day.
+OLD_AFTER = timedelta(days=1)
 FULL_WIDTH = {"columns": "full"}
 # The most columns a sections view has, so that a section spanning them is as wide as the page.
 ALL_COLUMNS = 4
@@ -50,7 +52,7 @@ class ZigbeeView:
     holding: bool
     warning: str | None  # why the radio cannot be used, without a final period
     given_up: bool
-    made: float  # when the copy of the network was made
+    made: float  # when the copy of the network was made, or 0 if that is not known
 
 
 def _tile(entity_id: str, tap: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -85,6 +87,16 @@ def _name(hass: HomeAssistant, entity_id: str, entry: er.RegistryEntry | None) -
     if state := hass.states.get(entity_id):
         return state.name
     return (entry and er.async_get_full_entity_name(hass, entry)) or entity_id
+
+
+def _is_restored(state: State | None) -> bool:
+    """Whether a state only stands in for one: Home Assistant writes it for an entity that is registered but that its integration has not added, as while ZHA starts."""
+    return state is not None and bool(state.attributes.get(ATTR_RESTORED))
+
+
+def _stays_disabled(entry: er.RegistryEntry, device: dr.AnyDeviceEntry | None) -> bool:
+    """Whether an entity of ZHA would not work with the radio either, because it or its device is disabled for another reason than that ZHA is."""
+    return entry.disabled_by not in (None, er.RegistryEntryDisabler.CONFIG_ENTRY) or (device is not None and device.disabled_by not in (None, dr.DeviceEntryDisabler.CONFIG_ENTRY))
 
 
 def _literal(text: str) -> str:
@@ -142,8 +154,8 @@ def _zigbee_cards(view: ZigbeeView, sensors: bool) -> list[dict[str, Any]]:
         cards.append({"type": "button", "name": "Try again", "icon": "mdi:refresh", "tap_action": {"action": "perform-action", "perform_action": RETRY}, "grid_options": FULL_WIDTH})
     elif view.warning:
         cards.append(_alert("warning", f"Zigbee devices cannot be controlled: {_literal(view.warning)}."))
-    old = dt_util.utcnow().timestamp() - view.made > timedelta(days=1).total_seconds()
-    if view.holding and (sensors or old):
+    old = dt_util.utcnow().timestamp() - view.made > OLD_AFTER.total_seconds()
+    if view.holding and view.made and (sensors or old):
         made = _written(_local(view.made), old)
         text = f"Sensor states are from {made} unless the sensor has reported since." if sensors else f"The copy of the Zigbee network is from {made}."
         cards.append(_gray(text, text_only=True))
@@ -163,8 +175,10 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
         if entry is None and hass.states.get(entity_id) is None:
             continue
         if entry and entry.platform == ZIGBEE:
-            if hass.states.get(entity_id) is None:
+            if (state := hass.states.get(entity_id)) is None or _is_restored(state):
                 device = devices.async_get(entry.device_id) if entry.device_id else None
+                if _stays_disabled(entry, device):
+                    continue
                 waiting[device.id if device else entity_id] = (device and (device.name_by_user or device.name)) or _name(hass, entity_id, entry)
                 continue
             sensors = sensors or split_entity_id(entity_id)[0] in SENSORS
@@ -221,8 +235,9 @@ class LifeboatDashboard(LovelaceConfig):
             self._config_updated()
 
     def _build(self) -> dict[str, Any]:
-        primary = self._watcher.primary
-        return build(self.hass, self._watcher.shown, primary.name if primary else "", status=self._watcher.visible_status, since=self._watcher.since)
+        primary, radio, copy = self._watcher.primary, self._watcher.radio, self._watcher.zigbee
+        zigbee = ZigbeeView(radio.holding, radio.warning, radio.given_up, copy.made) if radio and copy else None
+        return build(self.hass, self._watcher.shown, primary.name if primary else "", status=self._watcher.visible_status, since=self._watcher.since, zigbee=zigbee)
 
 
 @callback
@@ -243,8 +258,9 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
 
     @callback
     def appears_or_disappears(data: dict[str, Any]) -> bool:
-        # Nearly every state change is neither, so that is ruled out before the list is searched.
-        return (data["old_state"] is None or data["new_state"] is None) and data["entity_id"] in watcher.shown
+        # Nearly every state change is neither, so that is ruled out before the list is searched. For ZHA, a restored state is none.
+        old, new = data["old_state"], data["new_state"]
+        return (old is None or new is None or _is_restored(old) is not _is_restored(new)) and data["entity_id"] in watcher.shown
 
     @callback
     def renamed(data: dict[str, Any]) -> bool:
@@ -252,13 +268,30 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         old, new = data["old_state"], data["new_state"]
         return old is not None and new is not None and old.name != new.name and data["entity_id"] in watcher.shown
 
-    entry.async_on_unload(watcher.async_listen(changed))
+    for listen in (watcher.async_listen, watcher.async_listen_zigbee):
+        entry.async_on_unload(listen(changed))
     for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED):
         entry.async_on_unload(hass.bus.async_listen(event_type, changed))
     for event_filter in (appears_or_disappears, renamed):
         entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, changed, event_filter=event_filter))
     # From midnight on, an outage that began before it is given with its day.
     entry.async_on_unload(async_track_time_change(hass, changed, hour=0, minute=0, second=0))
+
+    stop_waiting: CALLBACK_TYPE | None = None
+
+    @callback
+    def wait_for_old_copy() -> None:
+        """Rebuild the page when the copy of the Zigbee network that is here now has become old."""
+        nonlocal stop_waiting
+        if stop_waiting is not None:
+            stop_waiting()
+            stop_waiting = None
+        if (copy := watcher.zigbee) is not None and (when := dt_util.utc_from_timestamp(copy.made) + OLD_AFTER) > dt_util.utcnow():
+            stop_waiting = async_track_point_in_utc_time(hass, changed, when)
+
+    wait_for_old_copy()
+    entry.async_on_unload(watcher.async_listen_zigbee(wait_for_old_copy))
+    entry.async_on_unload(lambda: stop_waiting and stop_waiting())
 
     # Last, so that there is no half of a page if anything fails.
     frontend.async_register_built_in_panel(hass, "lovelace", sidebar_title=TITLE, sidebar_icon=ICON, frontend_url_path=URL_PATH, config={"mode": MODE_YAML})

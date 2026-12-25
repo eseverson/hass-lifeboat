@@ -26,7 +26,7 @@ from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
 
 from .const import CONF_ADDRESS, DOMAIN, SETUP_TIMEOUT
-from .watch import Watcher, ZigbeeRecord
+from .watch import Watcher, ZigbeeRecord, async_get_watcher
 
 # ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
 
@@ -488,12 +488,6 @@ def _unused_entry(hass: HomeAssistant) -> ConfigEntry | None:
 
 
 @callback
-def _watcher(hass: HomeAssistant) -> Watcher | None:
-    """The standby that runs here, if there is one."""
-    return next((data for entry in hass.config_entries.async_entries(DOMAIN) if isinstance(data := getattr(entry, "runtime_data", None), Watcher)), None)
-
-
-@callback
 def _copies(hass: HomeAssistant, watcher: Watcher) -> list[Path]:
     """Where there is a copy, or may be one. Whatever is anywhere else is not Lifeboat's."""
     if watcher.zigbee is not None and watcher.zigbee.copies is not None:
@@ -650,7 +644,7 @@ async def async_why_unusable(hass: HomeAssistant) -> str | None:
     except ZigbeeFailed as err:
         return str(err)
     async with _lock(hass):
-        watcher = _watcher(hass)
+        watcher = async_get_watcher(hass, starting=True)
         copies = _copies(hass, watcher) if watcher is not None and watcher.zigbee is not None else []
         return await hass.async_add_executor_job(_why_not_copy, database, newest, copies)
 

@@ -13,12 +13,12 @@ from homeassistant.core import CoreState, HomeAssistant, State, callback, split_
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
-from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_MATTER, REASON_STARTING, REASON_UPDATE
+from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_MATTER, REASON_STARTING, REASON_UPDATE
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
-from .watch import AlertNotAccepted, Primary, Watcher
+from .watch import AlertNotAccepted, Primary, Watcher, async_get_watcher
 from .zigbee import NetworkInUse, SharedNetwork, ZigbeeFailed, async_prepare, async_prepared_entry, async_release_network
 
 # Why a device would not work here in an outage, for the user of the primary.
@@ -47,11 +47,9 @@ def async_register_commands(hass: HomeAssistant) -> None:
 @callback
 def _watcher(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> Watcher | None:
     """The running standby, or an error reply if there is none."""
-    for entry in hass.config_entries.async_loaded_entries(DOMAIN):
-        if isinstance(entry.runtime_data, Watcher):
-            return entry.runtime_data
-    connection.send_error(msg["id"], "not_standby", "This instance is not set up as a Lifeboat standby")
-    return None
+    if (watcher := async_get_watcher(hass)) is None:
+        connection.send_error(msg["id"], "not_standby", "This instance is not set up as a Lifeboat standby")
+    return watcher
 
 
 @websocket_api.websocket_command(

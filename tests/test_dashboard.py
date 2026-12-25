@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 from homeassistant.components import frontend
 from homeassistant.components.lovelace.const import LOVELACE_DATA
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
@@ -611,6 +612,70 @@ async def test_devices_without_a_state_are_in_one_muted_card(hass: HomeAssistant
     assert [cards[0]["heading"] for cards in sections(build(hass, ["light.hall"], "noir"))[1:]] == ["Hall"]
 
 
+async def test_two_zigbee_devices_with_the_same_name_are_both_in_the_muted_card(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    shown = [zigbee(hass, "light.one", "Lamp"), zigbee(hass, "light.two", "Other lamp"), zigbee(hass, "sensor.one_power", "Lamp")]
+    dr.async_get(hass).async_update_device(er.async_get(hass).async_get("light.two").device_id, name_by_user="Lamp")
+    assert muted(hass, sections(build(hass, shown, "noir"))[-1][1]) == "Lamp, Lamp"
+
+
+async def test_zigbee_among_other_devices(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    shown = [
+        zigbee(hass, "light.cabinet", "Kitchen Cabinet Lights", area="Kitchen", state="on"),
+        add(hass, "lock.side_door", "Kitchen"),
+        zigbee(hass, "switch.dining", "Dining Switch", area="Kitchen"),
+        add(hass, "light.hall", "Hall"),
+        zigbee(hass, "light.tree", "Christmas Tree"),
+    ]
+    result = sections(build(hass, shown, "noir"))[1:]
+    assert [cards[0]["heading"] for cards in result] == ["Hall", "Kitchen", "Also available while noir is down"]
+    # A lock has two cards.
+    assert [card["entity"] for cards in result[:-1] for card in cards[1:]] == ["light.hall", "light.cabinet", "lock.side_door", "lock.side_door"]
+    assert muted(hass, result[-1][1]) == "Dining Switch, Christmas Tree"
+
+
+@pytest.mark.parametrize(
+    ("disabled_by", "listed"),
+    [
+        (None, True),
+        # As long as its ZHA is disabled, which Lifeboat takes care of.
+        (er.RegistryEntryDisabler.CONFIG_ENTRY, True),
+        (er.RegistryEntryDisabler.USER, False),
+        (er.RegistryEntryDisabler.INTEGRATION, False),
+        (er.RegistryEntryDisabler.DEVICE, False),
+    ],
+)
+async def test_a_zigbee_entity_that_is_disabled_for_good_is_not_in_the_muted_card(hass: HomeAssistant, standby: MockConfigEntry, disabled_by: er.RegistryEntryDisabler | None, listed: bool) -> None:
+    """The takeover would not bring it back."""
+    zha = MockConfigEntry(domain="zha", disabled_by=ConfigEntryDisabler.USER if disabled_by is er.RegistryEntryDisabler.CONFIG_ENTRY else None)
+    zha.add_to_hass(hass)
+    devices, entities = dr.async_get(hass), er.async_get(hass)
+    device = devices.async_get_or_create(config_entry_id=zha.entry_id, identifiers={("zha", "sink")}, name="Sink")
+    if disabled_by is er.RegistryEntryDisabler.DEVICE:
+        devices.async_update_device(device.id, disabled_by=dr.DeviceEntryDisabler.USER)
+    shown = [entities.async_get_or_create("sensor", "zha", key, config_entry=zha, device_id=device.id).entity_id for key in ("leak", "battery")]
+    if disabled_by in (er.RegistryEntryDisabler.USER, er.RegistryEntryDisabler.INTEGRATION):
+        entities.async_update_entity(shown[0], disabled_by=disabled_by)
+    assert entities.async_get(shown[0]).disabled_by is disabled_by
+
+    result = sections(build(hass, shown[:1], "noir"))[1:]
+    assert result == ([[ALSO, result[0][1]]] if listed else [[{"type": "markdown", "content": EMPTY}]])
+    # The other one is only disabled if the device is.
+    result = sections(build(hass, shown, "noir"))[1:]
+    assert (result[0][0] == ALSO) is (disabled_by is not er.RegistryEntryDisabler.DEVICE)
+
+
+async def test_a_zigbee_device_that_the_user_disabled_is_not_in_the_muted_card(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    """While ZHA is disabled as well, its entities do not tell."""
+    entity_id = zigbee(hass, "light.sink", "Sink")
+    device_id = er.async_get(hass).async_get(entity_id).device_id
+    zha = hass.config_entries.async_entries("zha")[0]
+    er.async_get(hass).async_update_entity(entity_id, config_entry_id=zha.entry_id)
+    dr.async_get(hass).async_update_device(device_id, disabled_by=dr.DeviceEntryDisabler.USER)
+    await hass.config_entries.async_set_disabled_by(zha.entry_id, ConfigEntryDisabler.USER)
+    assert er.async_get(hass).async_get(entity_id).disabled_by is er.RegistryEntryDisabler.CONFIG_ENTRY
+    assert sections(build(hass, [entity_id], "noir"))[1:] == [[{"type": "markdown", "content": EMPTY}]]
+
+
 async def test_with_a_state_they_are_in_their_areas(hass: HomeAssistant, standby: MockConfigEntry) -> None:
     shown = [
         zigbee(hass, "light.cabinet", "Kitchen Cabinet Lights", area="Kitchen", state="off"),
@@ -620,6 +685,34 @@ async def test_with_a_state_they_are_in_their_areas(hass: HomeAssistant, standby
         result = sections(build(hass, shown, "noir", zigbee=view))[1:]
         assert [cards[0]["heading"] for cards in result] == ["Kitchen", "Other"]
         assert [card["entity"] for cards in result for card in cards[1:]] == shown
+
+
+@pytest.mark.parametrize("platform", ["matter", "mqtt", "esphome", "wled"])
+async def test_a_restored_state_of_another_kind_of_device_is_shown_as_before(hass: HomeAssistant, standby: MockConfigEntry, platform: str) -> None:
+    entity_id = er.async_get(hass).async_get_or_create("light", platform, "lamp").entity_id
+    hass.states.async_set(entity_id, "unavailable", {"restored": True})
+    config = build(hass, [entity_id], "noir")
+    assert [card["entity"] for card in tiles(config)] == [entity_id]
+    assert [cards[0]["heading"] for cards in sections(config)[1:]] == ["Other"]
+
+
+async def test_open_page_follows_zha_to_its_first_state_and_back(hass: HomeAssistant, standby: MockConfigEntry) -> None:
+    """Without any help by the radio: ZHA can also add an entity later."""
+    entity_id = zigbee(hass, "light.cabinet", "Lights")
+    await standby.runtime_data.async_set_shown([entity_id])
+    await settle(hass)
+    events = async_capture_events(hass, "lovelace_updated")
+    dashboard = hass.data[LOVELACE_DATA].dashboards["lifeboat"]
+    shown = []
+    # Enabled, running, disabled again: that unloads ZHA first, and only then disables its entities.
+    for state, attributes in (("unavailable", {"restored": True}), ("on", {}), ("off", {}), ("unavailable", {"restored": True})):
+        hass.states.async_set(entity_id, state, attributes)
+        await settle(hass)
+        shown.append((updates(events), len(tiles(await dashboard.async_load(False)))))
+    hass.states.async_remove(entity_id)
+    await settle(hass)
+    assert shown == [(0, 0), (1, 1), (1, 1), (2, 0)]
+    assert updates(events) == 2
 
 
 @pytest.mark.parametrize(

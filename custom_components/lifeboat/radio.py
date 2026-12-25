@@ -439,8 +439,9 @@ class Radio:
 
     @callback
     def _save(self) -> None:
-        """Save the counts if they have changed, so that they survive a restart."""
+        """Save the counts if they have changed, so that they survive a restart. Called after each step of the state machine, which can also change what the page shows."""
         counts = self._takeover.losses, self._takeover.given_up
         if counts != self._saved and (record := self._watcher.zigbee) is not None:
             self._saved = counts
             self.entry.async_create_task(self.hass, self._watcher.async_set_zigbee(replace(record, losses=counts[0], given_up=counts[1])), f"{DOMAIN} save")
+        self._watcher.zigbee_changed()

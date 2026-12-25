@@ -164,6 +164,9 @@ class Watcher:
         self._listeners: set[Callable[[], None]] = set()
         # What the listeners were last told about.
         self._notified: tuple[Any, ...] | None = None
+        # The same for what the page says about Zigbee.
+        self._zigbee_listeners: set[Callable[[], None]] = set()
+        self._zigbee_notified: tuple[Any, ...] | None = None
         self._stopped = False
 
     @property
@@ -232,6 +235,12 @@ class Watcher:
         self._listeners.add(listener)
         return lambda: self._listeners.discard(listener)
 
+    @callback
+    def async_listen_zigbee(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
+        """Call the listener after every change of what the page says about Zigbee: who has the radio, why the standby does not, and how old the copy is."""
+        self._zigbee_listeners.add(listener)
+        return lambda: self._zigbee_listeners.discard(listener)
+
     async def async_hello(self, primary: Primary) -> None:
         if primary != self.primary:
             self._probe = None
@@ -253,7 +262,21 @@ class Watcher:
 
     async def async_set_zigbee(self, record: ZigbeeRecord | None) -> None:
         self.zigbee = record
+        self.zigbee_changed()
         await self._async_save()
+
+    @callback
+    def zigbee_changed(self) -> None:
+        """Call the listeners for Zigbee, unless nothing has changed for them. The takeover must not depend on them.
+
+        The others are not called. This can happen when heartbeats are overdue but the watch has not looked yet whether that is an outage, and the sensor would become unknown in between.
+        """
+        radio = (self.radio.holding, self.radio.warning, self.radio.given_up) if self.radio else None
+        if (current := (radio, self.zigbee and self.zigbee.made)) == self._zigbee_notified:
+            return
+        self._zigbee_notified = current
+        for listener in list(self._zigbee_listeners):
+            self._safely(listener, "The page may be out of date about Zigbee")
 
     @callback
     def set_alarms(self, noted: list[str], announced: list[str]) -> None:
@@ -385,3 +408,10 @@ class Watcher:
     def _stop(self) -> None:
         self._stopped = True
         self.outbox.stop()
+
+
+@callback
+def async_get_watcher(hass: HomeAssistant, *, starting: bool = False) -> Watcher | None:
+    """The watcher of the running standby role, if this instance has it. With starting, also while Lifeboat is being set up or unloaded, when the takeover may be at work already."""
+    entries = hass.config_entries.async_entries(DOMAIN) if starting else hass.config_entries.async_loaded_entries(DOMAIN)
+    return next((data for entry in entries if isinstance(data := getattr(entry, "runtime_data", None), Watcher)), None)
