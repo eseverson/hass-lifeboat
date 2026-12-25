@@ -69,7 +69,7 @@ _FAILED: Final = "The standby could not take over the Zigbee radio: see the log 
 
 # Why it is not even trying to get the radio, for the user.
 _NO_ROUTER: Final = "The router does not answer, so the standby cannot tell whether the main server is still down"
-_PORT_OPEN: Final = "The main server answers again, so the standby stays away from the Zigbee radio"
+_PORT_OPEN: Final = "The main server may be starting again, so the standby leaves the Zigbee radio to it"
 _STILL_STOPPING: Final = "ZHA has not stopped on the standby yet. If this does not change, restart Home Assistant there"
 
 # Why there was no test, or how it ended.
@@ -301,6 +301,11 @@ class Radio:
         self._watcher.zigbee_changed()
 
     @callback
+    def _note_port_open(self) -> None:
+        """Note that the standby lets go of the radio because of the primary's port. That is certain after one look, and the page follows at once."""
+        self._seen = self._obstacle = _PORT_OPEN
+
+    @callback
     def _decide(self, probe: Probe | None) -> None:
         """Take the radio, let go of it, or leave everything as it is. Nothing in here waits, so that two looks at the same time do not lead to two attempts."""
         wanted, enabled = self._is_wanted(), self._is_enabled()
@@ -314,6 +319,8 @@ class Radio:
             return
         if enabled or _running(self._attempt):
             if not wanted or probe is None or probe.primary_port_open:
+                if wanted and probe is not None and probe.primary_port_open:
+                    self._note_port_open()
                 self._let_go()
             elif not self.holding and not _running(self._attempt) and not async_is_stopping(self.hass):
                 # Somebody has enabled it by hand, or the standby crashed while it had the radio.
@@ -562,7 +569,11 @@ class Radio:
             return
         primary = self._watcher.primary
         probe = await self._async_look(primary) if self._is_wanted() else None
-        if probe is None or probe.primary_port_open or not probe.router_ok or not self._is_wanted() or primary != self._watcher.primary:
+        if probe is None or not self._is_wanted() or primary != self._watcher.primary:
+            raise _CalledOff
+        if probe.primary_port_open:
+            self._note_port_open()
+        if probe.primary_port_open or not probe.router_ok:
             raise _CalledOff
 
     async def _async_be_let_in(self, entry: ConfigEntry) -> None:
@@ -600,7 +611,10 @@ class Radio:
         self._losing = True
         try:
             async_stop_zha(self.hass)
-            is_back = not self._is_wanted() or await self._watcher.async_port_open(self._watcher.primary)
+            is_back = not self._is_wanted()
+            if not is_back and await self._watcher.async_port_open(self._watcher.primary):
+                is_back = True
+                self._note_port_open()
         except Exception:
             _LOGGER.exception("Could not look whether the main server is back after the Zigbee radio was lost")
             is_back = False

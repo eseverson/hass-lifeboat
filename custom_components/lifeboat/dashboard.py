@@ -9,12 +9,14 @@ from typing import Any, override
 from homeassistant.components import frontend
 from homeassistant.components.lovelace.const import LOVELACE_DATA, MODE_YAML
 from homeassistant.components.lovelace.dashboard import LovelaceConfig
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryChange
 from homeassistant.const import ATTR_RESTORED, EVENT_STATE_CHANGED
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_point_in_utc_time, async_track_time_change
 from homeassistant.helpers.json import cached_json_fragment, json_fragment
 from homeassistant.util import dt as dt_util
@@ -103,6 +105,11 @@ def _name(hass: HomeAssistant, entity_id: str, entry: er.RegistryEntry | None) -
 def _is_restored(state: State | None) -> bool:
     """Whether a state only stands in for one: Home Assistant writes it for an entity that is registered but that its integration has not added, as while ZHA starts."""
     return state is not None and bool(state.attributes.get(ATTR_RESTORED))
+
+
+def _is_disabled(entry: ConfigEntry | None) -> bool:
+    """Whether an integration has stopped here, or is about to. Until it has, its entities are still there."""
+    return entry is not None and entry.disabled_by is not None
 
 
 def _literal(text: str) -> str:
@@ -198,7 +205,7 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
         area_id = (entry.area_id if entry else None) or (device.area_id if device else None)
         area = areas.async_get_area(area_id) if area_id else None
         if entry and entry.platform == ZIGBEE:
-            if (state := hass.states.get(entity_id)) is None or _is_restored(state):
+            if (state := hass.states.get(entity_id)) is None or _is_restored(state) or _is_disabled(hass.config_entries.async_get_entry(entry.config_entry_id or "")):
                 if not async_stays_disabled(hass, entry):
                     name = (device and (device.name_by_user or device.name)) or _name(hass, entity_id, entry)
                     waiting.setdefault(device.id if device else entity_id, (entry, name, area.name if area else None))
@@ -225,8 +232,9 @@ class LifeboatDashboard(LovelaceConfig):
     def __init__(self, hass: HomeAssistant, watcher: Watcher) -> None:
         super().__init__(hass, URL_PATH, {"mode": MODE_YAML, "title": TITLE, "icon": ICON, "show_in_sidebar": True, "require_admin": False})
         self._watcher = watcher
-        # What open browsers were last told about.
-        self._built = self._build()
+        # What open browsers were last told about, or None if not all of them have listened, and when that was.
+        self._built: dict[str, Any] | None = self._build()
+        self._told = float("-inf")
 
     @property
     @override
@@ -250,7 +258,21 @@ class LifeboatDashboard(LovelaceConfig):
         """Make open browsers reload the page if it is no longer what it was."""
         if (config := self._build()) != self._built:
             self._built = config
-            self._config_updated()
+            self._tell()
+
+    @callback
+    def async_refresh_now(self) -> bool:
+        """The same without a delay, if that is of use: not if the browsers have only just been told of another change. Returns whether they were told of this one. Those that have loaded the page a moment ago ignore it, so async_refresh() has to follow."""
+        if self.hass.loop.time() - self._told < REFRESH_COOLDOWN or self._build() == self._built:
+            return False
+        self._built = None
+        self._tell()
+        return True
+
+    @callback
+    def _tell(self) -> None:
+        self._told = self.hass.loop.time()
+        self._config_updated()
 
     def _build(self) -> dict[str, Any]:
         primary, radio, copy = self._watcher.primary, self._watcher.radio, self._watcher.zigbee
@@ -275,6 +297,15 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         debouncer.async_schedule_call()
 
     @callback
+    def entry_changed(_change: ConfigEntryChange, changed_entry: ConfigEntry) -> None:
+        """List the Zigbee devices instead of offering them as soon as ZHA begins to stop. A second later they are gone, and a tile would only say that there is no such entity."""
+        if changed_entry.domain == ZIGBEE and _is_disabled(changed_entry):
+            if dashboard.async_refresh_now():
+                # The next one has to come after the time in which browsers ignore it.
+                debouncer.async_cancel()
+            debouncer.async_schedule_call()
+
+    @callback
     def appears_or_disappears(data: dict[str, Any]) -> bool:
         # Nearly every state change is neither, so that is ruled out before the list is searched. For ZHA, a restored state is none.
         old, new = data["old_state"], data["new_state"]
@@ -292,6 +323,7 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         entry.async_on_unload(hass.bus.async_listen(event_type, changed))
     for event_filter in (appears_or_disappears, renamed):
         entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, changed, event_filter=event_filter))
+    entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, entry_changed))
     # From midnight on, an outage that began before it is given with its day.
     entry.async_on_unload(async_track_time_change(hass, changed, hour=0, minute=0, second=0))
 

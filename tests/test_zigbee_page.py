@@ -17,9 +17,11 @@ import pytest
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.components.lovelace.const import LOVELACE_DATA
 from homeassistant.components.zha.helpers import get_zha_data
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.importlib import async_import_module
@@ -82,20 +84,41 @@ def leak(stage: Scene) -> Iterator[None]:
 
 
 class Browser:
-    """A page that somebody has left open: it is loaded once, and then only when Home Assistant says that it has changed."""
+    """A page that somebody has left open: it is loaded once, and then only when Home Assistant says that it has changed.
+
+    Like the real one, it takes the first such word in the two seconds after it has loaded the page for an echo of its own, and ignores it.
+    """
 
     def __init__(self, scene: Scene) -> None:
         self._scene = scene
+        # How often it was told that the page has changed, and how often it has loaded it again because of that.
+        self.told = 0
         self.reloads = 0
         self.config: dict[str, Any] = {}
+        self._ignores_until = 0.0
 
     async def load(self) -> None:
         self.config = await self._scene.hass.data[LOVELACE_DATA].dashboards["lifeboat"].async_load(False)
+        self._ignores_until = self._scene.clock.now + 2
 
     async def changed(self, event: Event) -> None:
-        if event.data["url_path"] == "lifeboat":
-            self.reloads += 1
-            await self.load()
+        if event.data["url_path"] != "lifeboat":
+            return
+        self.told += 1
+        if self._scene.clock.now < self._ignores_until:
+            self._ignores_until = 0
+            return
+        self.reloads += 1
+        self._ignores_until = float("inf")
+        # The way to the server and back.
+        await asyncio.sleep(0.05)
+        await self.load()
+
+    async def watch(self, seconds: float) -> None:
+        """Let time pass, in which the page never offers a device that it says at the same time does not exist."""
+        for _ in range(round(seconds * 10)):
+            await self._scene.clock.advance(0.1)
+            assert [entity_id for entity_id in self.tiles if self._scene.hass.states.get(entity_id) is None] == []
 
     async def wait(self) -> Browser:
         """Give the page the 3 s that it takes to follow a change."""
@@ -199,6 +222,97 @@ async def test_the_page_is_rebuilt_when_the_radio_changes_hands(scene: Scene, br
     await scene.clock.advance(60)
     assert (browser.waiting, browser.tiles, browser.why) == (NAME, [], (ALSO,))
     assert [card["type"] for card in sections(browser.config)[0]] == ["tile"]
+
+
+@pytest.mark.parametrize("sign", ["port", "heartbeat", "loss", "disabled by hand"])
+async def test_the_page_changes_before_the_devices_are_gone(scene: Scene, browser: Browser, sign: str) -> None:
+    """Without the usual delay. In that time, each tile would say that its entity does not exist."""
+    await scene.outage()
+    await browser.watch(30)
+    assert browser.tiles == [LEAK]
+    scene.zha.unloads = 1
+    match sign:
+        case "port":
+            scene.primary.boot()
+            await scene.clock.until(lambda: not scene.runner.holding, 6)
+            expected = NOT_AVAILABLE, (f"Zigbee devices cannot be controlled: {PORT_OPEN}.",)
+        case "heartbeat":
+            await scene.primary.beat()
+            expected = ALSO, ()
+        case "loss":
+            scene.radio.open[0].drop()
+            expected = NOT_YET, ()
+        case "disabled by hand":
+            scene.hass.async_create_task(scene.hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER))
+            expected = NOT_YET, ()
+    await browser.watch(0.4)
+    # ZHA has not even stopped yet.
+    assert scene.entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS and scene.hass.states.get(LEAK) is not None
+    for _ in range(2):
+        assert (browser.waiting, browser.tiles, browser.why[0]) == (NAME, [], expected[0])
+        assert tuple(browser.notes if sign != "heartbeat" else ()) == expected[1]
+        await browser.watch(4)
+
+
+@pytest.mark.parametrize("end", ["heartbeat", "end of a test"])
+async def test_a_page_that_was_just_loaded_follows_with_the_usual_delay(scene: Scene, browser: Browser, end: str) -> None:
+    """The browser ignores what it is told at once, so it has to be told again, also if nothing has changed since."""
+    if end == "heartbeat":
+        await scene.outage()
+    else:
+        scene.primary.release()
+        # The sensor does not answer, so this goes on for minutes.
+        test = asyncio.create_task(scene.ask("lifeboat/test_zigbee_takeover", entities=[{"key": "leak", "entity_id": LEAK}]))
+        await scene.clock.until(lambda: scene.entry.state is ConfigEntryState.LOADED)
+    await scene.clock.advance(30)
+    await browser.load()
+    await scene.clock.advance(1)
+    told = browser.told
+    if end == "heartbeat":
+        await scene.primary.beat()
+    else:
+        scene.runner.end_test()
+    await scene.clock.advance(0.1)
+    assert (browser.told, browser.tiles) == (told + 1, [LEAK])
+    await scene.clock.advance(3)
+    assert (browser.told, browser.waiting, browser.tiles) == (told + 2, NAME, [])
+    if end != "heartbeat":
+        assert test.result()["code"] == "zigbee_failed"
+
+
+async def test_what_changes_right_after_that_is_not_lost(scene: Scene, browser: Browser) -> None:
+    """The browser has just loaded the page again, so the next word must not come before it listens."""
+    device_id, areas = er.async_get(scene.hass).async_get(LEAK).device_id, ar.async_get(scene.hass)
+    other = dr.async_get(scene.hass).async_get_or_create(config_entry_id=ENTRY_ID, identifiers={("zha", "cc:dd")}, name=NAME)
+    er.async_get(scene.hass).async_get_or_create("light", "zha", "other", suggested_object_id="other", config_entry=scene.entry, device_id=other.id)
+    await scene.watcher.async_set_shown([LEAK, "light.other"])
+    await scene.outage()
+    await scene.clock.advance(30)
+    # This alone would be shown 3 s later.
+    dr.async_get(scene.hass).async_update_device(device_id, area_id=areas.async_create("Kitchen").id)
+    await scene.clock.advance(2)
+    await scene.primary.beat()
+    await scene.clock.advance(0.5)
+    assert browser.waiting == f"{NAME} (Kitchen), {NAME}"
+    dr.async_get(scene.hass).async_update_device(other.id, area_id=areas.async_create("Attic").id)
+    await scene.clock.advance(5)
+    assert browser.waiting == f"{NAME} (Kitchen), {NAME} (Attic)"
+
+
+async def test_a_page_that_has_just_followed_is_not_told_at_once(scene: Scene, browser: Browser) -> None:
+    """Each browser that has it open would ignore that."""
+    await scene.outage()
+    await browser.wait()
+    reloads = browser.reloads
+    dr.async_get(scene.hass).async_update_device(er.async_get(scene.hass).async_get(LEAK).device_id, area_id=ar.async_get(scene.hass).async_create("Kitchen").id)
+    await scene.clock.until(lambda: browser.reloads > reloads)
+    await scene.clock.advance(1)
+    told = browser.told
+    await scene.primary.beat()
+    await scene.clock.advance(1)
+    assert browser.told == told
+    await scene.clock.advance(1.5)
+    assert (browser.told, browser.waiting, browser.tiles) == (told + 1, NAME, [])
 
 
 async def test_during_an_attempt_the_devices_stay_where_they_are(scene: Scene, browser: Browser) -> None:
@@ -351,8 +465,10 @@ async def test_during_a_takeover_test_the_page_offers_what_works(scene: Scene, b
     await scene.clock.advance(20)
     assert (browser.waiting, browser.tiles) == (None, [LEAK])
     assert [card["type"] for card in sections(browser.config)[0]] == ["tile"]
-    await scene.clock.run(test, 300)
-    assert ((await browser.wait()).waiting, browser.why, browser.tiles) == (NAME, (ALSO,), [])
+    while not test.done():
+        await browser.watch(1)
+    await browser.watch(4)
+    assert (browser.waiting, browser.why, browser.tiles) == (NAME, (ALSO,), [])
 
 
 async def test_the_page_says_that_it_has_given_up_when_the_reason_stays_the_same(scene: Scene, browser: Browser) -> None:

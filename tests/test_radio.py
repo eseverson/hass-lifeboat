@@ -35,7 +35,7 @@ STORE = "lifeboat.standby"
 HOUR = 3600
 LEAK = "binary_sensor.kitchen_sink_water"
 NO_ROUTER = "The router does not answer, so the standby cannot tell whether the main server is still down"
-PORT_OPEN = "The main server answers again, so the standby stays away from the Zigbee radio"
+PORT_OPEN = "The main server may be starting again, so the standby leaves the Zigbee radio to it"
 
 
 @pytest.fixture
@@ -387,6 +387,30 @@ async def test_it_says_what_it_waits_for(scene: Scene, world: World) -> None:
     await scene.clock.until(lambda: scene.runner.holding, 200)
 
 
+@pytest.mark.parametrize("busy", ["holding", "starting", "probing", "losing"])
+async def test_what_lets_go_for_the_port_says_so_at_once(scene: Scene, world: World, busy: str) -> None:
+    """There is nothing to wait for: a port that answers does so for a reason, unlike a router that does not."""
+    scene.zha.loads = 10
+    scene.primary.crash()
+    await scene.clock.until(lambda: {"holding": scene.runner.holding, "starting": scene.zha.starts, "probing": scene.radio.probes, "losing": scene.runner.holding}[busy], 300)
+    if busy != "probing":
+        # Right after a look, so that there is no other one before the end of what is looked at here. An attempt begins with one.
+        looks = len(world.probed)
+        await scene.clock.until(lambda: len(world.probed) > looks)
+    assert scene.runner.warning is None
+    world.open_hosts.add("primary.test")
+    if busy == "losing":
+        # As a gate does it, which has seen the port open.
+        scene.radio.open[0].drop()
+        await scene.clock.advance(0.25)
+    else:
+        await scene.clock.until(lambda: scene.entry.disabled_by is not None and not scene.runner.is_busy, 8)
+    assert scene.runner.warning == PORT_OPEN
+    assert scene.watcher.zigbee.losses == 0
+    await scene.clock.advance(60)
+    assert scene.runner.warning == PORT_OPEN and scene.is_off
+
+
 async def test_with_the_radio_the_router_does_not_matter(scene: Scene, world: World) -> None:
     await scene.outage()
     world.open_hosts.discard("router.test")
@@ -711,7 +735,7 @@ async def test_whoever_shows_this_sees_each_change(scene: Scene, world: World) -
         assert seen[-1] == (True, None, False)
         world.open_hosts.add("primary.test")
         await scene.clock.advance(6)
-        assert seen[-1] == (False, None, False)
+        assert seen[-1] == (False, PORT_OPEN, False)
 
 
 async def test_a_loss_is_no_longer_holding_while_it_is_looked_into(scene: Scene, world: World) -> None:
