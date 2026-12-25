@@ -22,8 +22,8 @@ _LOGGER = logging.getLogger(__name__)
 # The slot of the messages about the primary, each of which replaces the last.
 OUTAGE: Final = "outage"
 
-# With these, nothing has been sent yet. Others can also be about what was sent: a server can hang up on it, and what requests raises for an answer like "bad request" is an OSError too.
-_NOT_CONNECTED: Final = (aiohttp.ClientConnectorError, ConnectionRefusedError, socket.gaierror)
+# With the first three nothing has been sent yet, and a timeout says nothing about what was sent. Others can be about that: a server can hang up on it, and what requests raises for an answer like "bad request" is an OSError too.
+_NO_REJECTION: Final = (aiohttp.ClientConnectorError, ConnectionRefusedError, socket.gaierror, TimeoutError)
 
 
 # Told apart by identity: two messages can say the same.
@@ -61,12 +61,17 @@ async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
         return
 
 
-def _has_not_connected(error: BaseException) -> bool:
-    """Whether an action has not even reached its service. Integrations raise errors of their own, but mostly say what caused them."""
+def _is_no_rejection(error: BaseException) -> bool:
+    """Whether an action has failed for another reason than what it was given. Integrations raise errors of their own, but mostly say what caused them."""
+    seen: set[int] = set()
     cause: BaseException | None = error
-    while cause is not None and not isinstance(cause, _NOT_CONNECTED):
+    # An error can be its own cause, also by way of others.
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, _NO_REJECTION):
+            return True
+        seen.add(id(cause))
         cause = cause.__cause__
-    return cause is not None
+    return False
 
 
 async def _async_notify(hass: HomeAssistant, action: str, payload: dict[str, Any], urgent: dict[str, Any] | None = None) -> None:
@@ -80,7 +85,7 @@ async def _async_notify(hass: HomeAssistant, action: str, payload: dict[str, Any
                 return
             except Exception as err:
                 # None of these is about the data, and after a timeout the message may even have arrived. The first is the limit above or the end of the delivery, which an action can turn into an error of its own.
-                if asyncio.current_task().cancelling() or isinstance(err, TimeoutError) or _has_not_connected(err):
+                if asyncio.current_task().cancelling() or _is_no_rejection(err):
                     raise
                 _LOGGER.debug("Could not notify through %s with urgent data, trying without: %s", action, str(err) or type(err).__name__)
         await hass.services.async_call(domain, service, payload, blocking=True)

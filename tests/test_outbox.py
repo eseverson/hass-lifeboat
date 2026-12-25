@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import signal
 import socket
 from contextlib import suppress
 from typing import Any
@@ -326,6 +327,27 @@ def caused_by(cause: Exception) -> HomeAssistantError:
     return error
 
 
+def in_a_loop(*errors: Exception) -> Exception:
+    """The first of these errors, each caused by the next and the last by the first."""
+    for error, cause in zip(errors, (*errors[1:], errors[0]), strict=True):
+        error.__cause__ = cause
+    return errors[0]
+
+
+@pytest.fixture
+def within_seconds():
+    """Interrupt a loop without an await, which no timeout of asyncio could end."""
+
+    def interrupt(*_: Any) -> None:
+        raise AssertionError("This would have gone on forever")
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 5)
+    yield
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)
+
+
 NOT_CONNECTED = aiohttp.ClientConnectorError(Mock(), OSError("no route to host"))
 REJECTED = aiohttp.ClientResponseError(Mock(), (), status=400)
 
@@ -338,12 +360,17 @@ REJECTED = aiohttp.ClientResponseError(Mock(), (), status=400)
         (caused_by(ConnectionRefusedError()), False),
         (caused_by(socket.gaierror()), False),
         (TimeoutError(), False),
+        (caused_by(TimeoutError()), False),
         (REJECTED, True),
         (caused_by(REJECTED), True),
         # It may have been the data that made the other side hang up.
         (caused_by(aiohttp.ServerDisconnectedError()), True),
+        (in_a_loop(HomeAssistantError("itself")), True),
+        (in_a_loop(HomeAssistantError("a"), RuntimeError("b")), True),
+        (in_a_loop(HomeAssistantError("a"), RuntimeError("b"), ConnectionRefusedError()), False),
     ],
 )
+@pytest.mark.usefixtures("within_seconds")
 async def test_the_message_goes_without_the_urgent_data_only_if_that_may_be_the_reason(hass: HomeAssistant, outbox: Outbox, world: World, error: Exception, rejection: bool) -> None:
     calls: list[dict[str, Any]] = []
 
