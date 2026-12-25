@@ -88,6 +88,9 @@ REASON_NO_TEST: Final = "The standby could not test the device"
 REASON_NO_ANSWER: Final = "The standby got no answer from the device"
 REASON_UPDATE: Final = "Update Lifeboat on the standby"
 REASON_STARTING: Final = "Home Assistant is still starting on the standby"
+# These two are also on the standby's page.
+REASON_NO_RADIO: Final = "Lifeboat could not start what takes over the Zigbee radio on the standby: see the log there"
+REASON_NO_COPY: Final = "The standby has no usable copy of the Zigbee network"
 
 # How long the standby has to find the same thing wrong with its alerts until the user is told, in seconds. Right after its start, the action of a phone can still be missing.
 ALERT_REPORTED_AFTER: Final = 900

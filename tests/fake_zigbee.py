@@ -368,7 +368,7 @@ class FakePrimary:
             asyncio.get_running_loop().call_later(self._radio.forgets_after, self._connection.close)
 
     def vanish(self) -> None:
-        """It keeps running, with the radio, but the standby does not see it any more, for example because it has another address."""
+        """It keeps running, with the radio, but a fault in the network separates it from the standby, while both still reach the router and the radio."""
         self.seen = False
         self._world.open_hosts.discard("primary.test")
 

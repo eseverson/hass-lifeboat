@@ -4,16 +4,19 @@
 # ruff: noqa: F401, F811
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from math import ceil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.components.lovelace.const import LOVELACE_DATA
+from homeassistant.components.zha.helpers import get_zha_data
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -26,17 +29,17 @@ from pytest_homeassistant.common import MockConfigEntry, MockUser
 from custom_components.lifeboat.const import DOMAIN, PRIMARY_SENSOR
 from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.radio import Radio
-from custom_components.lifeboat.zigbee import async_prepare
+from custom_components.lifeboat.zigbee import async_is_missing, async_prepare
 
 from .conftest import World
 from .fake_zigbee import Clock
 from .test_dashboard import ALSO, NOT_AVAILABLE, NOT_YET, TRYING, alert, plain, sections, tiles, under_the_alert
-from .test_radio import HOUR, LEAK, Scene, hass_config_dir, scene, second, stage, start, usb
-from .test_zigbee import network
+from .test_radio import HOUR, LEAK, NO_ROUTER, PORT_OPEN, Scene, hass_config_dir, scene, second, stage, start, usb
+from .test_zigbee import ENTRY_ID, network
 
 DAY = 24 * HOUR
 NAME = "Kitchen Sink Water"
-GIVEN_UP = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
+GIVEN_UP = "Lifeboat has failed several times to use the Zigbee radio and has stopped trying."
 CLOSED = "Last reason: The Zigbee radio at 192.0.2.9 has closed the connection: something else may be using it."
 IN_USE = "Something else may be using it."
 BEFORE_RETRY = 'Make sure that the main server is really down, then press "Try again".'
@@ -145,6 +148,14 @@ async def copy(scene: Scene, tmp_path: Path, made: float) -> None:
     await async_prepare(scene.hass, scene.watcher, network(tmp_path, made=made))
 
 
+@contextmanager
+def zha_has(hass: HomeAssistant, *devices: str, groups: Sequence[str] = ()) -> Iterator[None]:
+    """ZHA runs on the standby and has these."""
+    gateway = SimpleNamespace(device_proxies=dict.fromkeys(devices), group_proxies={number: SimpleNamespace(device_identifier=group) for number, group in enumerate(groups)})
+    with patch.object(get_zha_data(hass), "gateway_proxy", gateway):
+        yield
+
+
 def clock_time(timestamp: float) -> str:
     return f"{dt_util.as_local(dt_util.utc_from_timestamp(timestamp)):%H:%M}"
 
@@ -246,6 +257,102 @@ async def test_the_page_says_why_the_radio_cannot_be_used(scene: Scene, browser:
     await scene.clock.until(lambda: scene.runner.holding, 1000)
     [age] = (await browser.wait()).notes
     assert age.startswith("Zigbee states are from")
+
+
+@pytest.mark.parametrize("reason", [NO_ROUTER, PORT_OPEN])
+async def test_an_open_page_follows_what_keeps_the_standby_from_trying(scene: Scene, browser: Browser, world: World, reason: str) -> None:
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 300)
+    assert (await browser.wait()).why == (NOT_YET, TRYING)
+    reloads = browser.reloads
+    (world.open_hosts.discard if reason == NO_ROUTER else world.open_hosts.add)("router.test" if reason == NO_ROUTER else "primary.test")
+    await scene.clock.advance(600)
+    assert (browser.waiting, browser.why, browser.notes) == (NAME, (NOT_AVAILABLE,), [f"Zigbee devices cannot be controlled: {reason}."])
+    assert browser.reloads == reloads + 1
+    (world.open_hosts.add if reason == NO_ROUTER else world.open_hosts.discard)("router.test" if reason == NO_ROUTER else "primary.test")
+    await scene.clock.advance(15)
+    assert (browser.why, browser.notes, browser.reloads) == ((NOT_YET, TRYING), [], reloads + 2)
+    await scene.clock.until(lambda: scene.runner.holding, 200)
+
+
+async def test_a_damaged_copy_is_named_at_the_first_attempt(scene: Scene, browser: Browser) -> None:
+    Path(scene.hass.config.path("zigbee.db")).write_bytes(b"This is a text. " * 1000)
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 300)
+    await scene.clock.advance(30)
+    assert (browser.why, browser.notes) == ((NOT_AVAILABLE,), ["Zigbee devices cannot be controlled: The copy of the Zigbee network is damaged."])
+
+
+async def test_without_the_runner_the_page_says_so(scene: Scene, browser: Browser) -> None:
+    with patch.object(Radio, "async_start", side_effect=ValueError("broken")):
+        await scene.reload()
+    assert scene.runner is None
+    await scene.clock.advance(60)
+    await browser.load()
+    assert browser.why == (ALSO,)
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 300)
+    assert (await browser.wait()).why == (NOT_AVAILABLE,)
+    assert browser.notes == ["Zigbee devices cannot be controlled: Lifeboat could not start what takes over the Zigbee radio on the standby: see the log there."]
+
+
+async def test_without_a_copy_the_page_says_so(scene: Scene, browser: Browser) -> None:
+    """Only if something still is on the page: what the primary takes back leaves it."""
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 300)
+    await scene.watcher.async_set_zigbee(None)
+    assert (await browser.wait()).why == (NOT_AVAILABLE,)
+    assert browser.notes == ["Zigbee devices cannot be controlled: The standby has no usable copy of the Zigbee network."]
+
+
+async def test_a_device_that_is_not_in_the_copy(scene: Scene, browser: Browser) -> None:
+    """The primary has described it, but crashed before it could send a copy with it."""
+    devices, entities = dr.async_get(scene.hass), er.async_get(scene.hass)
+    late = devices.async_get_or_create(config_entry_id=ENTRY_ID, identifiers={("zha", "cc:dd")}, name="Late")
+    entities.async_get_or_create("light", "zha", "late", suggested_object_id="late", config_entry=scene.entry, device_id=late.id)
+    await scene.watcher.async_set_shown([LEAK, "light.late"])
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.zha.starts, 300)
+    assert (await browser.wait()).why == (NOT_YET, TRYING)
+    with zha_has(scene.hass, "aa:bb"):
+        await scene.clock.until(lambda: scene.runner.holding)
+        assert (await browser.wait()).tiles == [LEAK]
+        assert (browser.waiting, browser.why) == ("Late", (NOT_AVAILABLE, "These devices are not in the standby's copy of the Zigbee network."))
+
+
+async def test_which_devices_are_not_in_the_copy(scene: Scene, caplog: pytest.LogCaptureFixture) -> None:
+    hass, devices, entities = scene.hass, dr.async_get(scene.hass), er.async_get(scene.hass)
+
+    def entity(unique_id: str, device_id: str | None) -> er.RegistryEntry:
+        return entities.async_get_or_create("light", "zha", unique_id, config_entry=scene.entry, device_id=device_id)
+
+    def device(identifier: str) -> dr.DeviceEntry:
+        return devices.async_get_or_create(config_entry_id=ENTRY_ID, identifiers={("zha", identifier)})
+
+    whole, group = device("aa:bb"), device("group 1")
+    part = devices.async_get_or_create_child(config_entry_id=ENTRY_ID, identifiers={("zha", "aa:bb-2")}, parent_device_id=whole.id)
+    known = [entity("whole", whole.id), entity("part", part.id), entity("group", group.id)]
+    unknown = entity("late", device("cc:dd").id)
+    # Nothing can be said about one without a device.
+    loose = entity("loose", None)
+    with zha_has(hass, "aa:bb", groups=["group 1"]):
+        assert [entry.unique_id for entry in (*known, unknown, loose) if async_is_missing(hass, entry)] == ["late"]
+    # Nor while ZHA does not run, or if it keeps its devices elsewhere one day.
+    assert not async_is_missing(hass, unknown)
+    with patch("homeassistant.components.zha.helpers.get_zha_data", return_value=SimpleNamespace(gateway_proxy=object())):
+        assert not async_is_missing(hass, unknown)
+
+
+async def test_during_a_takeover_test_the_page_offers_what_works(scene: Scene, browser: Browser) -> None:
+    """The primary is up, so there is no word of an outage. What the standby can control in these minutes can be controlled."""
+    scene.primary.release()
+    test = asyncio.create_task(scene.ask("lifeboat/test_zigbee_takeover", entities=[{"key": "leak", "entity_id": LEAK}]))
+    await scene.clock.until(lambda: scene.radio.users == ["standby"], 60)
+    await scene.clock.advance(20)
+    assert (browser.waiting, browser.tiles) == (None, [LEAK])
+    assert [card["type"] for card in sections(browser.config)[0]] == ["tile"]
+    await scene.clock.run(test, 300)
+    assert ((await browser.wait()).waiting, browser.why, browser.tiles) == (NAME, (ALSO,), [])
 
 
 async def test_the_page_says_that_it_has_given_up_when_the_reason_stays_the_same(scene: Scene, browser: Browser) -> None:

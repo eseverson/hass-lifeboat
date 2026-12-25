@@ -22,7 +22,7 @@ from pytest_homeassistant.common import MockConfigEntry, async_test_home_assista
 from custom_components.lifeboat.const import CALL_TIMEOUT, RADIO_FREE_LIMIT, RADIO_FREE_TIMEOUT
 from custom_components.lifeboat.keeper import Keeper
 from custom_components.lifeboat.link import StandbyError, StandbyUnavailable
-from custom_components.lifeboat.outage import Status
+from custom_components.lifeboat.outage import Probe, Status
 from custom_components.lifeboat.radio import Radio
 from custom_components.lifeboat.watch import Watcher
 from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, async_prepare, pack, store
@@ -34,6 +34,8 @@ from .test_zigbee import DATA, ENTRY_ID, OPTIONS, db, network
 STORE = "lifeboat.standby"
 HOUR = 3600
 LEAK = "binary_sensor.kitchen_sink_water"
+NO_ROUTER = "The router does not answer, so the standby cannot tell whether the main server is still down"
+PORT_OPEN = "The main server answers again, so the standby stays away from the Zigbee radio"
 
 
 @pytest.fixture
@@ -332,7 +334,111 @@ async def test_the_port_is_checked_again_right_before(scene: Scene, world: World
     assert len(world.probed) - probed <= 2
     await scene.clock.advance(60)
     assert scene.zha.starts == 0 and scene.is_off
-    assert (scene.watcher.zigbee.losses, scene.runner.warning) == (0, None)
+    assert scene.watcher.zigbee.losses == 0
+    assert scene.runner.warning == {"port": PORT_OPEN, "router": NO_ROUTER}.get(answer)
+
+
+# What keeps the standby from trying.
+
+
+async def test_it_says_what_it_waits_for(scene: Scene, world: World) -> None:
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 300)
+    for host, is_there, reason in (("router.test", False, NO_ROUTER), ("primary.test", True, PORT_OPEN)):
+        (world.open_hosts.add if is_there else world.open_hosts.discard)(host)
+        await scene.clock.advance(11)
+        assert scene.runner.warning == reason
+        await scene.clock.advance(600)
+        assert (scene.runner.warning, scene.radio.probes) == (reason, [])
+        (world.open_hosts.discard if is_there else world.open_hosts.add)(host)
+        # From now on it waits only for itself.
+        await scene.clock.advance(11)
+        assert scene.runner.warning is None and not scene.runner.holding
+    await scene.clock.until(lambda: scene.runner.holding, 200)
+
+
+async def test_with_the_radio_the_router_does_not_matter(scene: Scene, world: World) -> None:
+    await scene.outage()
+    world.open_hosts.discard("router.test")
+    await scene.clock.advance(60)
+    assert scene.runner.holding and scene.runner.warning is None
+
+
+async def test_during_an_attempt_the_router_does_not_matter(scene: Scene, world: World) -> None:
+    """The primary was seen to be away right before ZHA was enabled, and nothing stops ZHA after that."""
+    scene.zha.loads = 60
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.zha.starts, 300)
+    world.open_hosts.discard("router.test")
+    for _ in range(11):
+        await scene.clock.advance(5)
+        assert (scene.runner.warning, scene.runner.holding) == (None, False)
+    await scene.clock.until(lambda: scene.runner.holding, 30)
+    assert scene.zha.starts == 1
+
+
+async def test_during_an_attempt_the_port_does(scene: Scene, world: World) -> None:
+    scene.zha.loads = 60
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.zha.starts, 300)
+    world.open_hosts.add("primary.test")
+    await scene.clock.advance(11)
+    assert scene.is_off and scene.runner.warning == PORT_OPEN
+
+
+async def test_one_look_alone_changes_nothing_that_is_said(scene: Scene) -> None:
+    """A router can miss an answer."""
+    scene.radio.probed = ConnectionRefusedError()
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.radio.probes, 300)
+    said = ""
+    # Where there is an x, the router does not answer.
+    for look in ".x.x.xx.x..xx":
+        with patch.object(scene.runner, "_async_look", return_value=Probe(primary_port_open=False, router_ok=look == ".")):
+            await scene.clock.advance(5)
+        said += "x" if scene.runner.warning == NO_ROUTER else "."
+    assert said == "......xxxx..x"
+
+
+async def test_a_zha_that_takes_long_to_stop(scene: Scene) -> None:
+    """Until it has, there is no other attempt."""
+    await scene.outage()
+    scene.zha.unloads = 60
+    scene.radio.open[0].drop()
+    await scene.clock.advance(4)
+    assert scene.runner.warning is None
+    await scene.clock.advance(20)
+    assert "has not stopped" in scene.runner.warning
+    await scene.clock.advance(50)
+    assert scene.runner.warning is None
+    scene.zha.unloads = 0.5
+    await scene.clock.until(lambda: scene.runner.holding, 90)
+
+
+async def test_after_giving_up_the_last_loss_is_the_reason(scene: Scene, world: World) -> None:
+    """Without the router there would be no attempt either, but that is not why it has stopped."""
+    scene.radio.probed = 1.0
+    scene.primary.crash()
+    await scene.clock.advance(HOUR)
+    reason = scene.runner.warning
+    assert scene.runner.given_up and "closed the connection" in reason
+    world.open_hosts.discard("router.test")
+    await scene.clock.advance(60)
+    assert scene.runner.warning == reason
+
+
+@pytest.mark.parametrize("fault", ["copy", "own ZHA", "entry"])
+async def test_what_will_not_go_away_is_said_at_once(scene: Scene, database: Path, fault: str) -> None:
+    match fault:
+        case "copy":
+            database.unlink()
+        case "own ZHA":
+            MockConfigEntry(domain="zha", data=DATA).add_to_hass(scene.hass)
+        case "entry":
+            await scene.hass.config_entries.async_remove(ENTRY_ID)
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 300)
+    await scene.clock.until(lambda: scene.runner.warning, 25)
 
 
 async def test_only_one_attempt_at_a_time(scene: Scene) -> None:

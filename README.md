@@ -25,7 +25,7 @@ You run a second, small Home Assistant (the *standby*) on separate hardware, suc
 
 "Home" stands for the name of your main server. Tapping a notification opens the **Lifeboat** page on the standby. The page asks for confirmation before it unlocks a door or presses a button. Except for Zigbee devices, it also works while the main server is running.
 
-During an outage, the standby also alerts you when a labeled safety sensor detects water, smoke, gas, carbon monoxide or heat ("Water detected: Kitchen Sink"), and again when the sensor has been clear for a minute ("No more water: Kitchen Sink"). If a sensor turns on before the standby has noticed the outage, its alert arrives together with "Home is down". A sensor that was already on before the outage causes no alert.
+During an outage, the standby also alerts you when a labeled safety sensor detects water, smoke, gas, carbon monoxide or heat ("Water detected: Kitchen Sink"), and again when the sensor has been clear for a minute ("No more water: Kitchen Sink"). If a sensor turns on before the standby has noticed the outage, its alert arrives together with "Home is down". A sensor that was already on before the outage causes no alert. Zigbee sensors differ, see [What to expect](#what-to-expect).
 
 The standby is not a copy of your main server. It has none of its automations, history or dashboards.
 
@@ -123,13 +123,15 @@ A Zigbee radio can serve only one server at a time. The standby therefore keeps 
 
 Do not set up or enable ZHA on the standby yourself. When you label the first Zigbee device, Lifeboat adds ZHA there within a few minutes and leaves it disabled until it is needed. It takes up about 80 MB of memory. The standby cannot have a Zigbee network of its own.
 
+Update Home Assistant on the standby along with the main server. It cannot use a copy from a newer version of ZHA.
+
 Optionally, a [gate](docs/zigbee-gate.md) in front of the radio makes sure that the two servers never use it at the same time.
 
 ### Test the takeover
 
-A Zigbee device counts as covered only after a takeover has worked for it, either in this test or in a real outage. Run the test once you have labeled your devices, and again after changes to the radio or your quirks.
+A Zigbee device counts as covered only after a takeover has worked for it, either in this test or in a real outage. Run the test once you have labeled your devices, and again after you change your quirks, the radio or its address.
 
-On the main server, signed in as an administrator, run **Test Zigbee takeover** (`lifeboat.test_zigbee_takeover`) under **Settings > Tools > Actions**. The standby takes over the radio, checks the devices and gives the radio back. **Zigbee does not work on the main server in the meantime,** for up to 5 minutes. Nothing is switched, but you get an alert for each Zigbee safety sensor that is on. The response lists every labeled Zigbee device, with a reason for any that did not work. Battery-powered devices sleep most of the time, so the test only checks that the standby has them.
+On the main server, signed in as an administrator, run **Test Zigbee takeover** (`lifeboat.test_zigbee_takeover`) under **Settings > Tools > Actions**. The standby takes over the radio, checks the devices and gives the radio back. **Zigbee does not work on the main server in the meantime,** for up to 5 minutes plus the time that ZHA needs to start again. Do not reload or enable ZHA there yourself while the test is running. Nothing is switched, but you get an alert for each Zigbee safety sensor that is on. If a leak begins during the test, only the standby alerts you, and automations on the main server do not react to it. The response lists the labeled Zigbee devices, with a reason for any that did not work. Battery-powered devices sleep most of the time, so the test only checks that the standby has them.
 
 A successful takeover counts for 90 days. After that, or when the copy on the standby is 3 hours old, the devices are no longer covered, and Lifeboat reports this under Repairs.
 
@@ -137,9 +139,9 @@ A successful takeover counts for 90 days. After that, or when the copy on the st
 
 - **While the main server is running,** the page only lists the names of the Zigbee devices, at the bottom.
 - **The takeover** begins about 3 minutes after a crash, or 10 minutes after a normal shutdown, and is complete once ZHA has started on the standby. Until then, Zigbee does not work at all, and the page lists the devices under "Not available yet".
-- **States** are from the copy until the device reports again, even that of a lock. The copy is renewed every hour, and within about a minute after you add or remove a device. The page says when it was made, and warns you if that was more than a day ago.
+- **States** are from the copy until the device reports again, even that of a lock. The copy is renewed every hour, and within about a minute after you add or remove a device. A device added after the last copy is missing during an outage. The page says when the copy was made, and warns you if that was more than a day ago.
 - **Alerts** are sent for every Zigbee safety sensor that shows as on after the takeover, even if it was already on before the outage or has cleared since the copy was made. A leak that begins between the crash and the takeover is missed until the sensor reports it again. If the standby restarts during the outage, "No more water" may not be sent.
-- **If the standby cannot use the radio,** the page shows the reason after three attempts, and the standby tries again every 15 minutes. After losing the radio three times, it stops trying, because something else may be using the radio. Make sure that the main server is really down, then press **Try again** on the page. The action `lifeboat.retry_zigbee_takeover` on the standby does the same.
+- **If the standby cannot use the radio,** the page shows the reason after three attempts at the latest, and the standby tries again every 15 minutes. It stops trying after three failures, whether ZHA did not start or lost the radio, because something else may be using the radio. Attempts that get no connection do not count. Make sure that the main server is really down, then press **Try again** on the page. The action `lifeboat.retry_zigbee_takeover` on the standby does the same.
 - **After the outage,** battery-powered sensors show their old state on the main server until they report again. Pair new devices only on the main server, because nothing is copied back to it.
 
 ## Repair issues

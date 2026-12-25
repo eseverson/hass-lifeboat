@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 from time import monotonic
 from time import time as wall_time
 from typing import Any, Final
@@ -66,6 +67,11 @@ _LOST: Final = "The connection to the Zigbee radio was lost"
 _TOO_SLOW: Final = f"ZHA did not start on the standby within {RADIO_TAKE_LIMIT // 60} minutes"
 _FAILED: Final = "The standby could not take over the Zigbee radio: see the log there"
 
+# Why it is not even trying to get the radio, for the user.
+_NO_ROUTER: Final = "The router does not answer, so the standby cannot tell whether the main server is still down"
+_PORT_OPEN: Final = "The main server answers again, so the standby stays away from the Zigbee radio"
+_STILL_STOPPING: Final = "ZHA has not stopped on the standby yet. If this does not change, restart Home Assistant there"
+
 # Why there was no test, or how it ended.
 _NOT_NOW: Final = "The standby is using the Zigbee radio already, or is about to: try again in a few minutes"
 _ENDED: Final = "The standby has ended the test early, because the main server connected again or shut down, or because Lifeboat stops there"
@@ -73,7 +79,11 @@ _NOT_READY: Final = "The standby was not ready to take over the Zigbee radio in 
 
 
 class _NotAdmitted(Exception):
-    """The radio was not even reached, so nobody was disturbed. The text is for the user."""
+    """The radio was not even reached, so nobody was disturbed. The text is for the user. It is lasting if the next attempt can only end the same way until somebody does something about it."""
+
+    def __init__(self, reason: str, *, lasting: bool = True) -> None:
+        super().__init__(reason)
+        self.lasting = lasting
 
 
 class _Lost(Exception):
@@ -113,6 +123,9 @@ class Radio:
         # When the standby began to take the radio, on the wall clock. What ZHA has heard since then counts.
         self._since = wall_time()
         self._stopped = False
+        # What keeps it from trying, and what the last look alone has found.
+        self._obstacle: str | None = None
+        self._seen: str | None = None
         # The reason that is in the log already, and whether an error of the checks is, and one of noting the proof.
         self._logged: str | None = None
         self._failing = False
@@ -130,8 +143,10 @@ class Radio:
 
     @property
     def warning(self) -> str | None:
-        """Why the standby does not get the radio, once that is worth a warning. After a restart it is None at first, also if it has given up."""
-        return self._takeover.warning
+        """Why the standby does not get the radio, or is not even trying to, once that is worth a warning. After a restart it is None at first, also if it has given up."""
+        if self.holding or self.given_up:
+            return self._takeover.warning
+        return self._obstacle or self._takeover.warning
 
     @property
     def given_up(self) -> bool:
@@ -254,6 +269,7 @@ class Radio:
             probe = await self._async_look(primary)
         if not self._stopped and primary == self._watcher.primary:
             self._decide(probe)
+            self._note_obstacle(probe)
         if self.holding:
             await self._async_note_proof()
 
@@ -262,6 +278,22 @@ class Radio:
         if await self._watcher.async_port_open(primary):
             return Probe(primary_port_open=True, router_ok=True)
         return Probe(primary_port_open=False, router_ok=await self._watcher.async_router_ok(primary))
+
+    @callback
+    def _note_obstacle(self, probe: Probe | None) -> None:
+        """Note what keeps the standby from trying to get the radio while the primary is down. It counts once two looks in a row agree, because a router can miss an answer. An attempt that is under way looks for the router itself, before ZHA is enabled."""
+        found = None
+        if self._is_wanted() and probe is not None:
+            if probe.primary_port_open:
+                found = _PORT_OPEN
+            elif not probe.router_ok and not _running(self._attempt):
+                found = _NO_ROUTER
+            elif async_is_stopping(self.hass):
+                found = _STILL_STOPPING
+        if found == self._seen:
+            self._obstacle = found
+        self._seen = found
+        self._watcher.zigbee_changed()
 
     @callback
     def _decide(self, probe: Probe | None) -> None:
@@ -431,7 +463,7 @@ class Radio:
             self._takeover.let_go(monotonic())
         except _NotAdmitted as err:
             async_stop_zha(self.hass)
-            self._failed(self._takeover.not_admitted, str(err))
+            self._failed(partial(self._takeover.not_admitted, lasting=err.lasting), str(err))
         except _Lost as err:
             await self._async_lose(str(err))
         except Exception:
@@ -527,11 +559,11 @@ class Radio:
         try:
             closed_after = await tcp_closed_after(address.hostname, address.port, RADIO_PROBE)
         except (OSError, UnicodeError) as err:
-            raise _NotAdmitted(f"The Zigbee radio at {address.hostname} does not accept a connection from the standby") from err
+            raise _NotAdmitted(f"The Zigbee radio at {address.hostname} does not accept a connection from the standby", lasting=False) from err
         if closed_after is None:
             return
         if closed_after <= RADIO_REFUSED_WITHIN:
-            raise _NotAdmitted(f"The Zigbee radio at {address.hostname} closes a connection from the standby at once: it may be in use, or not allow the standby's address")
+            raise _NotAdmitted(f"The Zigbee radio at {address.hostname} closes a connection from the standby at once: it may be in use, or not allow the standby's address", lasting=False)
         # A radio that drops its first client for a second one lets the standby in, until the primary, which had the radio, connects again.
         raise _Lost(f"The Zigbee radio at {address.hostname} has closed the connection: something else may be using it")
 

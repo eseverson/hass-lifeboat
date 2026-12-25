@@ -59,6 +59,20 @@ def test_the_third_failure_in_a_row_warns() -> None:
     assert takeover.warning is None
 
 
+def test_a_reason_that_lasts_warns_at_once() -> None:
+    takeover = Takeover(0)
+    takeover.not_admitted(0, "own ZHA", lasting=True)
+    assert takeover.warning == "own ZHA"
+    # It is tried again as after any other failure.
+    assert not takeover.may_take(59, **FREE) and takeover.may_take(60, **FREE)
+    # What is said stays true.
+    takeover.not_admitted(60, "closed")
+    assert takeover.warning == "closed"
+    takeover.taken(400)
+    takeover.not_admitted(500, "closed")
+    assert takeover.warning is None
+
+
 def test_it_gives_up_after_three_losses() -> None:
     def given_up() -> Takeover:
         takeover = Takeover(0)

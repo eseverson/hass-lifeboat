@@ -856,6 +856,26 @@ def async_answered(hass: HomeAssistant, unique_id: str, since: float) -> bool:
     return None not in behind and all((device.last_seen or 0) > since for devices in behind for device in devices)
 
 
+@callback
+def async_is_missing(hass: HomeAssistant, entry: er.RegistryEntry) -> bool:
+    """Whether the device or the group of an entity is not in the network with which ZHA runs here. False if that cannot be told."""
+    devices = dr.async_get(hass)
+    device = devices.async_get(entry.device_id) if entry.device_id else None
+    if isinstance(device, dr.ChildDeviceEntry):
+        # ZHA knows the whole of which this is a part.
+        device = devices.async_get(device.parent_device_id)
+    try:
+        from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
+
+        if device is None or (gateway := get_zha_data(hass).gateway_proxy) is None:
+            return False
+        known = {*map(str, gateway.device_proxies), *(group.device_identifier for group in gateway.group_proxies.values())}
+    except Exception:
+        # Of any type: a later ZHA may have these things elsewhere, and the page has to work without them.
+        return False
+    return known.isdisjoint(identifier for domain, identifier in device.identifiers if domain == ZHA)
+
+
 async def async_ask_silent(hass: HomeAssistant, unique_ids: Collection[str], since: float) -> None:
     """Ask the devices behind these entities for their manufacturer if they are always awake and ZHA has not heard from them since that time. ZHA only does that once, after its start, and the user can have turned it off. Nothing is written or switched. Who answers shows in async_answered()."""
     from zha.application.helpers import safe_read  # noqa: PLC0415
