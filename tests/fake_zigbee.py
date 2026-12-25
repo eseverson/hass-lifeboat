@@ -1,7 +1,7 @@
 """A Zigbee radio on the network, the two servers that want it, and a clock that lets hours of that pass in a moment."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Literal
 
 from homeassistant.config_entries import ConfigEntry
@@ -271,11 +271,12 @@ class Hosts(set[str]):
         super().discard(host)
 
 
-class StandbyZHA:
-    """ZHA on the standby. The component is Home Assistant's own, except for what uses the radio: these two take the place of its async_setup_entry and async_unload_entry."""
+class FakeZHA:
+    """ZHA on one of the servers. The component is Home Assistant's own, except for what uses the radio: these two take the place of its async_setup_entry and async_unload_entry."""
 
-    def __init__(self, radio: FakeRadio) -> None:
+    def __init__(self, radio: FakeRadio, who: str = "standby") -> None:
         self.radio = radio
+        self.who = who
         # How often it was started.
         self.starts = 0
         # Before it connects, it loads quirks and its database.
@@ -290,7 +291,7 @@ class StandbyZHA:
         self.starts += 1
         await asyncio.sleep(self.loads)
         try:
-            connection = self.radio.connect("standby")
+            connection = self.radio.connect(self.who)
         except OSError as err:
             raise ConfigEntryNotReady from err
         try:
@@ -343,8 +344,6 @@ class FakePrimary:
         self.speaks_after: float | None = 20
         # How long its ZHA takes to connect again after a loss.
         self.reconnects_after = 1.0
-        # Whether its ZHA waits for the next try, because it did not get the radio.
-        self._waits = False
 
     @property
     def has_radio(self) -> bool:
@@ -378,15 +377,6 @@ class FakePrimary:
         if (watcher := self._watcher()) is not None and self.seen:
             await watcher.async_hello(Primary("noir", "primary.test", 8123, "router.test"))
 
-    async def take_back[T](self, ask: Callable[[], Awaitable[T]]) -> T:
-        """What its Lifeboat does once it has reached the standby: ask for the radio, and then reload a ZHA that waits. Returns the answer."""
-        await self.greet()
-        answer = await ask()
-        if self._waits:
-            self._zha.cancel()
-            self._zha = asyncio.create_task(self._run_zha())
-        return answer
-
     async def beat(self) -> None:
         if (watcher := self._watcher()) is not None and self.seen:
             await watcher.async_heartbeat()
@@ -407,7 +397,6 @@ class FakePrimary:
     async def _run_zha(self) -> None:
         tries = 0
         while True:
-            self._waits = False
             try:
                 self._connection = self._radio.connect("primary")
                 try:
@@ -417,7 +406,6 @@ class FakePrimary:
                     raise
             except OSError:
                 # As Home Assistant does for an integration that is not ready.
-                self._waits = True
                 await asyncio.sleep(min(5 * 2**tries, 600))
                 tries += 1
                 continue

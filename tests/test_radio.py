@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -14,18 +14,21 @@ from unittest.mock import patch
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import CoreState, HomeAssistant, ServiceCall, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.entity_platform import EntityPlatform, async_get_platforms
 from homeassistant.setup import async_set_domains_to_be_loaded, async_setup_component
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_test_home_assistant, mock_component
 
 from custom_components.lifeboat.const import RADIO_FREE_LIMIT, RADIO_FREE_TIMEOUT
+from custom_components.lifeboat.keeper import Keeper
+from custom_components.lifeboat.link import StandbyError, StandbyUnavailable
 from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.radio import Radio
 from custom_components.lifeboat.watch import Watcher
 from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, async_prepare, pack, store
 
 from .conftest import World
-from .fake_zigbee import SECONDS, Clock, FakePrimary, FakeRadio, Hosts, Second, StandbyZHA
+from .fake_zigbee import SECONDS, Clock, FakePrimary, FakeRadio, FakeZHA, Hosts, Second
 from .test_zigbee import DATA, ENTRY_ID, db, network
 
 STORE = "lifeboat.standby"
@@ -64,7 +67,7 @@ class Scene:
     hass: HomeAssistant
     clock: Clock
     radio: FakeRadio
-    zha: StandbyZHA
+    zha: FakeZHA
     lifeboat: MockConfigEntry
     # Titles of the messages on the phone, with the time.
     phone: list[tuple[float, str]]
@@ -115,6 +118,61 @@ class Scene:
         return await answer
 
 
+@dataclass
+class MainServer:
+    """The primary's side of the return as it really is. FakePrimary has only the outside of that server."""
+
+    keeper: Keeper
+    zha: MockConfigEntry
+    hass: HomeAssistant
+
+    @property
+    def problem(self) -> str | None:
+        """Why the standby may still be using the radio, as Repairs shows it."""
+        issue = ir.async_get(self.hass).async_get_issue("lifeboat", "zigbee_radio_not_free")
+        return issue and issue.translation_placeholders["reason"]
+
+
+@asynccontextmanager
+async def main_server(scene: Scene) -> AsyncIterator[MainServer]:
+    """A Home Assistant of its own with a ZHA for the same radio, and a keeper whose questions arrive at the standby at once."""
+    zha = FakeZHA(scene.radio, "primary")
+
+    def on(hass: HomeAssistant) -> FakeZHA:
+        return scene.zha if hass is scene.hass else zha
+
+    async def call(command: str, *, timeout: float) -> dict[str, Any]:
+        assert command == "lifeboat/free_radio"
+        try:
+            async with asyncio.timeout(timeout):
+                reply = await scene.ask()
+        except TimeoutError:
+            raise StandbyUnavailable("The standby did not answer in time") from None
+        if "code" in reply:
+            raise StandbyError(**reply)
+        return reply
+
+    with (
+        patch("homeassistant.components.zha.async_setup_entry", lambda hass, entry: on(hass).setup_entry(hass, entry)),
+        patch("homeassistant.components.zha.async_unload_entry", lambda hass, entry: on(hass).unload_entry(hass, entry)),
+    ):
+        async with async_test_home_assistant() as hass:
+            # The real one registers something for the whole process, which works only once.
+            mock_component(hass, "usb")
+            entry = MockConfigEntry(domain="zha", data=DATA, version=5, minor_version=2)
+            lifeboat = MockConfigEntry(domain="lifeboat", data={"role": "primary", "label": "critical"})
+            for added in (entry, lifeboat):
+                added.add_to_hass(hass)
+            keeper = Keeper(hass, lifeboat, SimpleNamespace(connected=True, call=call))
+            try:
+                yield MainServer(keeper, entry, hass)
+            finally:
+                keeper.halt()
+                if entry.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
+                    await scene.clock.run(hass.config_entries.async_unload(entry.entry_id))
+                await scene.clock.run(hass.async_stop(force=True))
+
+
 @contextmanager
 def without_power(world: World) -> Iterator[None]:
     """A computer that is off refuses nothing, it just does not answer, and that takes a while to find out."""
@@ -145,7 +203,7 @@ async def stage(hass: HomeAssistant, world: World, second: Second) -> AsyncItera
     with Clock(hass, world) as clock:
         radio = FakeRadio(second, lambda: clock.now)
         world.open_hosts = Hosts(world.open_hosts, radio)
-        zha = StandbyZHA(radio)
+        zha = FakeZHA(radio)
         scene = Scene(hass, clock, radio, zha, lifeboat, phone)
         scene.primary = FakePrimary(world, radio, lambda: scene.watcher)
         with (
@@ -1262,21 +1320,41 @@ async def test_a_primary_whose_return_is_not_seen_in_time(scene: Scene, world: W
 
 
 @pytest.mark.parametrize("second", SECONDS)
-async def test_a_primary_that_asks_gets_the_radio_at_once(scene: Scene, world: World, second: Second) -> None:
+async def test_a_primary_that_asks_gets_the_radio_at_once(scene: Scene, second: Second) -> None:
     """The standby does not see its web port, for example because its address has changed, and its ZHA tries less and less often."""
     await scene.outage()
-    scene.primary.speaks_after = None
-    scene.primary.boot()
-    world.open_hosts.discard("primary.test")
-    await scene.clock.advance(100)
-    # Where the radio serves whoever came last, or both, its ZHA did not have to wait.
-    assert scene.primary.has_radio is (second in ("drop_first", "accept_both"))
-    returned = scene.clock.now
-    assert await scene.clock.run(scene.primary.take_back(scene.ask)) == {"held": second not in ("drop_first", "accept_both")}
-    await scene.clock.until(lambda: scene.primary.has_radio, 5)
-    assert scene.is_off and scene.radio.since(returned) == 0
-    await scene.clock.advance(170)
-    assert scene.primary.has_radio and scene.radio.since(returned) == 0
+    async with main_server(scene) as main:
+        assert await scene.clock.run(main.hass.config_entries.async_setup(main.zha.entry_id)) is (second in ("drop_first", "accept_both"))
+        await scene.clock.advance(100)
+        # Where the radio serves whoever came last, or both, its ZHA did not have to wait.
+        waits = second not in ("drop_first", "accept_both")
+        assert main.zha.state is (ConfigEntryState.SETUP_RETRY if waits else ConfigEntryState.LOADED)
+        assert scene.runner.holding is waits
+        returned = scene.clock.now
+        await scene.primary.greet()
+        assert await scene.clock.run(main.keeper._take_radio_back()) is None
+        assert scene.is_off and "standby" not in scene.radio.users
+        await scene.clock.until(lambda: main.zha.state is ConfigEntryState.LOADED, 10)
+        await scene.clock.advance(170)
+        assert scene.radio.users == ["primary"] and main.zha.state is ConfigEntryState.LOADED
+        assert (scene.radio.since(returned), scene.radio.since(returned, "primary")) == (0, 1 if waits else 0)
+        assert main.problem is None
+
+
+@pytest.mark.parametrize("second", ["gate"])
+async def test_a_primary_whose_question_comes_to_nothing_asks_again(scene: Scene) -> None:
+    """The standby needs longer to stop ZHA than it has for the answer."""
+    await scene.outage()
+    scene.zha.unloads = 100
+    async with main_server(scene) as main:
+        assert not await scene.clock.run(main.hass.config_entries.async_setup(main.zha.entry_id))
+        reason = await scene.clock.run(main.keeper._take_radio_back(), RADIO_FREE_TIMEOUT)
+        # The standby's own words, because it gives up before the primary does.
+        assert "has not stopped on the standby within 60 seconds" in reason
+        assert main.problem == reason
+        await scene.clock.until(lambda: main.problem is None, 61)
+        await scene.clock.until(lambda: main.zha.state is ConfigEntryState.LOADED, 10)
+        assert scene.radio.users == ["primary"] and scene.is_off
 
 
 # What must not depend on any of this.
