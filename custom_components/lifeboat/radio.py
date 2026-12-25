@@ -119,21 +119,22 @@ class Radio:
         # If the caller is canceled, this goes on.
         return await asyncio.shield(self._let_go())
 
-    async def async_try_again(self) -> None:
-        """Forget the failures because the user asks for that, and look at once whether the standby may have the radio.
+    async def async_try_again(self) -> bool:
+        """Forget the failures because the user asks for that, and look at once whether the standby may have the radio. Returns False if it has done nothing.
 
         Only while the primary is down and seen to be away. At any other time this would do nothing but spare the standby the wait in a later outage.
         """
         primary = self._watcher.primary
         if not self._is_wanted():
-            return
+            return False
         probe = await self._async_look(primary)
         if self._stopped or not self._is_wanted() or primary != self._watcher.primary:
-            return
-        if probe.router_ok and not probe.primary_port_open:
+            return False
+        if is_away := probe.router_ok and not probe.primary_port_open:
             self._takeover.try_again(monotonic())
             self._save()
         self._decide(probe)
+        return is_away
 
     @callback
     def heard(self) -> None:

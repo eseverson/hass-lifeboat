@@ -46,7 +46,8 @@ def _register_retry(hass: HomeAssistant) -> None:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_standby")
         if watcher.radio is None:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="no_takeover")
-        await watcher.radio.async_try_again()
+        if not await watcher.radio.async_try_again():
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="takeover_not_due")
 
     hass.services.async_register(DOMAIN, RETRY_ZIGBEE_TAKEOVER, retry_zigbee_takeover, vol.Schema({}))
 

@@ -16,7 +16,7 @@ from homeassistant.components.binary_sensor import BinarySensorDeviceClass, Bina
 from homeassistant.components.lovelace.const import LOVELACE_DATA
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Context, Event, HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.importlib import async_import_module
@@ -456,6 +456,31 @@ async def test_try_again_on_a_primary(hass: HomeAssistant, primary_entry: MockCo
         await hass.services.async_call(DOMAIN, "retry_zigbee_takeover", {}, blocking=True)
     assert str(error.value) == "Lifeboat is not running as the standby on this Home Assistant instance"
     assert await hass.config_entries.async_unload(primary_entry.entry_id)
+
+
+@pytest.mark.parametrize(("has_zigbee", "why"), [(True, "the primary is up"), (True, "the router is away"), (False, "there is no copy"), (True, None)])
+async def test_try_again_says_if_it_does_nothing(house: Scene, world: World, why: str | None) -> None:
+    async def press() -> None:
+        await house.hass.services.async_call(DOMAIN, "retry_zigbee_takeover", {}, blocking=True)
+
+    if why != "the primary is up":
+        house.radio.probed = 1.0
+        house.primary.crash()
+        await house.clock.advance(HOUR)
+        house.radio.probed = None
+    if why == "the router is away":
+        world.open_hosts.discard("router.test")
+    given_up = house.runner.given_up
+    assert given_up is (why in ("the router is away", None))
+    if why is None:
+        await house.clock.run(press())
+        await house.clock.until(lambda: house.runner.holding, 15)
+        return
+    with pytest.raises(ServiceValidationError) as error:
+        await house.clock.run(press())
+    assert error.value.translation_key == "takeover_not_due"
+    assert all(reason in str(error.value) for reason in ("main server", "router", "copy"))
+    assert house.runner.given_up is given_up
 
 
 async def test_try_again_without_the_runner(stage: Scene) -> None:

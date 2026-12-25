@@ -338,7 +338,7 @@ async def test_no_zigbee_no_radio(stage: Scene) -> None:
     """Most standbys have nothing to do with Zigbee."""
     assert await stage.hass.config_entries.async_setup(stage.lifeboat.entry_id)
     # There is not even a primary yet.
-    await stage.runner.async_try_again()
+    assert await stage.runner.async_try_again() is False
     stage.primary.boot()
     await stage.clock.advance(60)
     stage.primary.crash()
@@ -522,7 +522,7 @@ async def test_try_again(scene: Scene) -> None:
     await scene.clock.advance(HOUR)
     assert scene.runner.given_up
     scene.radio.probed = None
-    await scene.runner.async_try_again()
+    assert await scene.runner.async_try_again() is True
     assert (scene.runner.given_up, scene.runner.warning, scene.watcher.zigbee.losses) == (False, None, 0)
     await scene.clock.until(lambda: scene.runner.holding, 15)
 
@@ -548,7 +548,7 @@ async def test_try_again_while_zha_is_still_stopping(scene: Scene, caplog: pytes
 
 
 async def test_try_again_does_not_take_it_from_a_primary_that_is_there(scene: Scene) -> None:
-    await scene.runner.async_try_again()
+    assert await scene.runner.async_try_again() is False
     await scene.clock.advance(HOUR)
     assert scene.zha.starts == 0 and scene.radio.probes == []
 
@@ -567,7 +567,7 @@ async def test_try_again_only_counts_while_the_primary_is_seen_to_be_away(scene:
         scene.primary.boot()
         await scene.clock.advance(20)
         assert scene.watcher.status is (Status.UP if when == "it is up" else Status.DOWN)
-        await scene.runner.async_try_again()
+        assert await scene.runner.async_try_again() is False
     else:
         if when == "the router is away":
             world.open_hosts.discard("router.test")
@@ -577,6 +577,7 @@ async def test_try_again_only_counts_while_the_primary_is_seen_to_be_away(scene:
             if when == "it speaks meanwhile":
                 await scene.primary.beat()
             await scene.clock.until(asked.done)
+        assert asked.result() is False
         scene.primary.boot()
     assert scene.watcher.zigbee.losses == (0 if when in ("it is up", "it speaks meanwhile") else 1)
     await scene.clock.advance(300)
