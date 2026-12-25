@@ -14,6 +14,7 @@ from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, ROLE_PRIMARY
 from .coverage import Coverage, coverage_store
 from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_actions, keeper_store
 from .link import StandbyLink
+from .updates import async_withhold_updates
 from .watch import LifeboatConfigEntry, Watcher, standby_store
 
 _LOGGER = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | Pr
     entry.runtime_data = watcher
     await _async_add_page(hass, entry)
     _check_notify_actions(hass, entry)
+    entry.async_on_unload(async_withhold_updates(hass))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, STANDBY_PLATFORMS)
     return True

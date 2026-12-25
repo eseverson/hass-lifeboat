@@ -27,6 +27,8 @@ You run a second, small Home Assistant (the *standby*) on separate hardware, suc
 
 The standby is not a copy of your main server. It has none of its automations, history or dashboards.
 
+The standby does not offer firmware updates for your devices. Install them from the main server.
+
 ## Supported devices
 
 | Type | Requirements |
