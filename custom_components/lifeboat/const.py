@@ -123,3 +123,5 @@ ZIGBEE_TEST_STANDBY_LIMIT: Final = 240
 
 # The device classes of the binary sensors that are announced during an outage.
 SAFETY_CLASSES: Final = frozenset({"moisture", "smoke", "gas", "carbon_monoxide", "heat"})
+# How long one of them has to be off until that is announced, in seconds. If it turns on again before that, it is still the same alarm.
+SAFETY_CLEAR_AFTER: Final = 60

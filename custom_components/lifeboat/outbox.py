@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -29,11 +29,13 @@ class _Message:
     payload: dict[str, Any]
     # Those that have not accepted it.
     actions: list[str]
+    # What to add to its data, for the actions that can make something of it.
+    urgent: dict[str, Any] = field(default_factory=dict)
 
 
-def compose(title: str, text: str, **data: Any) -> dict[str, Any]:
+def compose(title: str, text: str) -> dict[str, Any]:
     """A message that opens the page when tapped."""
-    return {"title": title, "message": text, "data": {"url": DASHBOARD_PATH, "clickAction": DASHBOARD_PATH, **data}}
+    return {"title": title, "message": text, "data": {"url": DASHBOARD_PATH, "clickAction": DASHBOARD_PATH}}
 
 
 async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
@@ -76,12 +78,18 @@ class Outbox:
         self._deliveries: dict[str, dict[str, asyncio.Task[None]]] = {}
 
     @callback
-    def send(self, slot: str, payload: dict[str, Any], *, replace: bool = False) -> None:
-        """Send a message after those of its slot that are still being sent, or in their place. It is up to the caller to have it saved."""
+    def send(self, slot: str, payload: dict[str, Any], *, urgent: dict[str, Any] | None = None, replace: bool = False, unless_pending: bool = False) -> None:
+        """Send a message after those of its slot that are still being sent, or in their place. It is up to the caller to have it saved.
+
+        With unless_pending, an action that has not accepted the same message yet does not get it twice: that one stands, and what was to follow it is dropped.
+        """
         if replace:
             self._cancel(slot)
-        if actions := list(self.entry.options.get(CONF_NOTIFY_ACTIONS, [])):
-            self._pending.setdefault(slot, []).append(_Message(payload, actions))
+        actions = list(self.entry.options.get(CONF_NOTIFY_ACTIONS, []))
+        if unless_pending:
+            actions = [action for action in actions if not self._still_to_come(slot, payload, action)]
+        if actions:
+            self._pending.setdefault(slot, []).append(_Message(payload, actions, urgent or {}))
             self._deliver(slot)
 
     @callback
@@ -97,8 +105,9 @@ class Outbox:
         pending = dict(stored.get("pending_by_slot", {}))
         if outage := stored.get("pending"):
             pending[OUTAGE] = [outage]
-        for slot, messages in pending.items():
-            self._pending[slot] = [_Message(message["payload"], list(message["actions"])) for message in messages]
+        self._pending = {slot: [_Message(message["payload"], list(message["actions"]), message.get("urgent", {})) for message in messages] for slot, messages in pending.items()}
+        # Only then, because a delivery can end at once, and what is saved after it has to be complete.
+        for slot in pending:
             self._deliver(slot)
 
     @callback
@@ -115,6 +124,26 @@ class Outbox:
         self._pending.pop(slot, None)
 
     @callback
+    def _still_to_come(self, slot: str, payload: dict[str, Any], action: str) -> bool:
+        """Whether an action has yet to accept this very message. If so, what was to follow it is dropped for this action."""
+        waiting = [message for message in self._pending.get(slot, []) if action in message.actions]
+        for position, message in enumerate(waiting):
+            if message.payload == payload:
+                for later in waiting[position + 1 :]:
+                    self._settle(slot, later, action)
+                return True
+        return False
+
+    @callback
+    def _settle(self, slot: str, message: _Message, action: str) -> None:
+        """Take a message off the list of an action."""
+        message.actions.remove(action)
+        if not message.actions:
+            self._pending[slot].remove(message)
+        if not self._pending[slot]:
+            del self._pending[slot]
+
+    @callback
     def _deliver(self, slot: str) -> None:
         """Have a task send what is pending in a slot to each of the actions concerned."""
         deliveries = self._deliveries.setdefault(slot, {})
@@ -125,30 +154,39 @@ class Outbox:
     async def _async_deliver(self, slot: str, action: str) -> None:
         """Send one notify action what is pending for it in a slot."""
         while message := next((message for message in self._pending.get(slot, []) if action in message.actions), None):
-            await self._async_insist(action, message.payload)
+            await self._async_insist(action, message)
             # A newer message may have replaced this one while the call was finishing. That one has a task of its own.
             if message not in self._pending.get(slot, []):
                 return
-            message.actions.remove(action)
-            if not message.actions:
-                self._pending[slot].remove(message)
-            if not self._pending[slot]:
-                del self._pending[slot]
+            self._settle(slot, message, action)
             await self._save()
 
-    async def _async_insist(self, action: str, payload: dict[str, Any]) -> None:
+    async def _async_insist(self, action: str, message: _Message) -> None:
         """Call one notify action until it succeeds or is no longer wanted."""
         level = logging.WARNING
         # An action removed from the options while its alert was still pending is given up on.
         while action in self.entry.options.get(CONF_NOTIFY_ACTIONS, []):
             try:
-                await _async_notify(self.hass, action, payload)
+                await self._async_hand_over(action, message)
                 break
             # Whatever went wrong, the alert must still get out.
             except Exception as err:  # noqa: BLE001
                 _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, str(err) or type(err).__name__)
                 level = logging.DEBUG
             await asyncio.sleep(NOTIFY_RETRY)
+
+    async def _async_hand_over(self, action: str, message: _Message) -> None:
+        """Call one notify action with the urgent data of a message, and without if it does not take that: some know other priorities."""
+        if message.urgent:
+            try:
+                await _async_notify(self.hass, action, {**message.payload, "data": {**message.payload.get("data", {}), **message.urgent}})
+                return
+            except TimeoutError:
+                # It has nothing to do with the data, and the message may even have arrived.
+                raise
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Could not notify through %s with urgent data, trying without: %s", action, str(err) or type(err).__name__)
+        await _async_notify(self.hass, action, message.payload)
 
     async def async_try(self, payload: dict[str, Any]) -> list[str]:
         """Call every notify action once, beside the messages that are still being sent: those are neither replaced nor held up. Returns what went wrong, for the user to read."""

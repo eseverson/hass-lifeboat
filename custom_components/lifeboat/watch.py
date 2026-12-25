@@ -94,7 +94,8 @@ class Watcher:
         self.shown: list[str] = []
         # The config entries that Lifeboat created here. Only these are deleted when the primary takes a device back.
         self.created: list[str] = []
-        # The safety sensors of which was said in this outage that they have turned on, and not yet that they are off again.
+        # The safety sensors that have turned on since the primary was last heard from: those of which this has not been said yet, and those of which it has, but not that they are off again.
+        self.noted: list[str] = []
         self.announced: list[str] = []
         # Wall-clock time of the last change between reachable and down.
         self.since: float | None = None
@@ -152,6 +153,7 @@ class Watcher:
             self.since = data["since"]
             self.shown = data.get("shown", [])
             self.created = data.get("created", [])
+            self.noted = data.get("noted", [])
             self.announced = data.get("announced", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), _status(data["status"]), self._down_since)
@@ -160,7 +162,7 @@ class Watcher:
         self.entry.async_on_unload(self._stop)
         if data:
             self.outbox.resume(data)
-        self.safety.start()
+        self._safely(self.safety.start)
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -172,12 +174,13 @@ class Watcher:
         if primary != self.primary:
             self._probe = None
         self.primary = primary
-        self.safety.heard()
+        self._safely(self.safety.heard)
         self._notify()
         await self._async_save()
 
     async def async_set_shown(self, shown: list[str]) -> None:
         self.shown = list(shown)
+        self._safely(self.safety.shown_changed)
         self._notify()
         await self._async_save()
 
@@ -186,21 +189,21 @@ class Watcher:
         await self._async_save()
 
     @callback
-    def set_announced(self, announced: list[str]) -> None:
-        """Remember these sensors, and save them along with the messages about them."""
-        self.announced = announced
+    def set_alarms(self, noted: list[str], announced: list[str]) -> None:
+        """Remember the alarms, and save them along with the messages about them."""
+        self.noted, self.announced = noted, announced
         self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
 
     async def async_heartbeat(self) -> None:
         self._heard = monotonic()
-        self.safety.heard()
+        self._safely(self.safety.heard)
         await self._async_apply(self._detector.heartbeat(self._heard))
 
     @callback
     def async_goodbye(self) -> None:
         self._detector.goodbye(monotonic())
         self._heard = None
-        self.safety.heard()
+        self._safely(self.safety.heard)
         self._notify()
 
     async def _async_tick(self, _now: datetime | None) -> None:
@@ -230,9 +233,17 @@ class Watcher:
         if event is not None:
             self._announce(event, outage_started, now)
         if event is Event.WENT_DOWN:
-            self.safety.went_down()
+            self._safely(self.safety.went_down)
         self._notify()
         await self._async_save()
+
+    @callback
+    def _safely(self, call: Callable[[], None]) -> None:
+        """Call into the safety alerts, which the outage alert has to work without."""
+        try:
+            call()
+        except Exception:
+            _LOGGER.exception("The alerts about leaks, smoke and gas do not work. Outages are announced all the same")
 
     def _listened_to(self) -> tuple[Any, ...]:
         return self.status, self.visible_status, self.since, self.primary, tuple(self.shown)
@@ -254,6 +265,7 @@ class Watcher:
             "primary": asdict(self.primary) if self.primary else None,
             "shown": self.shown,
             "created": self.created,
+            "noted": self.noted,
             "announced": self.announced,
             **self.outbox.stored(),
         }

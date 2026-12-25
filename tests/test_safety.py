@@ -4,13 +4,17 @@ from typing import Any
 
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.lifeboat.const import SAFETY_CLASSES
+from custom_components.lifeboat.safety import SafetyWatch
 
 from .conftest import HELLO, World
 from .fake_matter import FakeMatterHelpers
+from .fake_standby import until
 from .home import Home
+from .test_outbox import Slow
 from .test_watch import Push, go_down, titles
 
 SINK = "binary_sensor.kitchen_sink_water"
@@ -103,12 +107,60 @@ async def test_one_that_trips_and_clears_before_the_declaration(hass: HomeAssist
     assert phone[2].data == {"title": NO_MORE, "message": "Kitchen. Noticed by the standby while noir is down.", "data": DATA}
 
 
+async def test_one_that_clears_shortly_before_the_declaration(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
+    await go_down(hass, world, 20)
+    await sink.turn("on")
+    await world.advance(hass, 130)
+    await sink.turn("off")
+    await world.advance(hass, 30)
+    await world.advance(hass, 29)
+    assert titles(phone) == ["noir is down", DETECTED]
+    await world.advance(hass, 1)
+    assert titles(phone) == ["noir is down", DETECTED, NO_MORE]
+
+
 async def test_one_that_trips_and_clears_during_the_outage(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
     await go_down(hass, world)
-    for state, title in (("on", DETECTED), ("off", NO_MORE), ("on", DETECTED)):
-        await sink.turn(state)
-        assert phone[-1].data["title"] == title
-    assert len(phone) == 4
+    await sink.turn("on")
+    assert titles(phone) == ["noir is down", DETECTED]
+    await sink.turn("off")
+    await world.advance(hass, 59)
+    assert titles(phone) == ["noir is down", DETECTED]
+    await world.advance(hass, 1)
+    assert titles(phone) == ["noir is down", DETECTED, NO_MORE]
+    await sink.turn("on")
+    assert titles(phone) == ["noir is down", DETECTED, NO_MORE, DETECTED]
+
+
+async def test_off_for_less_than_a_minute_is_still_the_same_alarm(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
+    await go_down(hass, world)
+    for _ in range(3):
+        await sink.turn("on")
+        await world.advance(hass, 30)
+        await sink.turn("off")
+        await world.advance(hass, 59)
+    assert titles(phone) == ["noir is down", DETECTED]
+    # Its last word was off.
+    await sink.turn("unavailable")
+    await world.advance(hass, 1)
+    assert titles(phone) == ["noir is down", DETECTED, NO_MORE]
+
+
+async def test_two_that_clear_one_after_the_other(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
+    await sink.share("binary_sensor.boiler", "Boiler")
+    await go_down(hass, world)
+    for entity_id in (SINK, "binary_sensor.boiler"):
+        await sink.turn("on", entity_id)
+    phone.clear()
+    await sink.turn("off", "binary_sensor.boiler")
+    await world.advance(hass, 40)
+    await sink.turn("off")
+    await world.advance(hass, 20)
+    assert titles(phone) == ["No more water: Boiler"]
+    await world.advance(hass, 39)
+    assert len(phone) == 1
+    await world.advance(hass, 1)
+    assert titles(phone) == ["No more water: Boiler", NO_MORE]
 
 
 @pytest.mark.parametrize("sign", ["lifeboat/heartbeat", "lifeboat/goodbye", HELLO], ids=["heartbeat", "goodbye", "hello"])
@@ -145,8 +197,27 @@ async def test_what_happened_since_the_link_broke_is_told_with_the_outage(hass: 
         await sink.turn(state)
     assert not phone
     await go_down(hass, world, 15)
-    # That it was wet is known, and how often it changed since is not worth a message each.
+    # That it was wet is known.
+    assert titles(phone) == ["noir is down"]
+    await world.advance(hass, 45)
     assert titles(phone) == ["noir is down", NO_MORE]
+
+
+async def test_a_new_alarm_after_the_link_broke(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
+    await go_down(hass, world)
+    await sink.turn("on")
+    world.open_hosts.add("primary.test")
+    await world.advance(hass, 1)
+    await world.advance(hass, 870)
+    # It is dry for a while, but by the time that this counts, nothing is announced any more.
+    await sink.turn("off")
+    await world.advance(hass, 30)
+    await world.advance(hass, 60)
+    await sink.turn("on")
+    assert titles(phone) == ["noir is down", DETECTED, "Lifeboat lost contact with noir"]
+    phone.clear()
+    await go_down(hass, world, 15)
+    assert titles(phone) == ["noir is down", DETECTED]
 
 
 async def test_on_unavailable_on_is_no_new_alarm(hass: HomeAssistant, sink: Sensors, primary, world: World, phone) -> None:
@@ -201,6 +272,7 @@ async def test_all_five_classes_and_no_other(hass: HomeAssistant, sensors: Senso
     for state, which in (("on", 0), ("off", 1)):
         for entity_id in everything:
             await sensors.turn(state, entity_id)
+        await world.advance(hass, 60)
         assert titles(phone) == [f"{texts[which]}: The {device_class}" for device_class, texts in THINGS.items()]
         phone.clear()
 
@@ -213,6 +285,7 @@ async def test_the_class_can_be_in_the_registry_only(hass: HomeAssistant, sink: 
     # What the user made of it counts.
     home.entities.async_update_entity(SINK, device_class="door")
     await sink.turn("off")
+    await world.advance(hass, 60)
     assert len(phone) == 2
 
 
@@ -232,6 +305,12 @@ async def test_off_is_announced_only_after_on(hass: HomeAssistant, standby: Mock
     assert titles(phone) == ["noir is down", DETECTED]
     await sink.turn("off", "binary_sensor.boiler")
     await sink.turn("off")
+    await world.advance(hass, 30)
+    # From here on it counts again.
+    await restart(hass, standby)
+    await world.advance(hass, 59)
+    assert titles(phone) == ["noir is down", DETECTED]
+    await world.advance(hass, 1)
     assert titles(phone) == ["noir is down", DETECTED, NO_MORE]
 
 
@@ -245,7 +324,32 @@ async def test_what_a_sensor_did_during_a_restart_of_the_standby(hass: HomeAssis
     await sink.turn(state)
     assert await hass.config_entries.async_setup(standby.entry_id)
     await hass.async_block_till_done()
+    assert titles(phone) == ([DETECTED] if state == "on" else [])
+    await world.advance(hass, 60)
     assert titles(phone) == [DETECTED if state == "on" else NO_MORE]
+
+
+async def test_what_was_noted_before_a_restart_of_the_standby(hass: HomeAssistant, standby: MockConfigEntry, sink: Sensors, primary, world: World, phone) -> None:
+    await go_down(hass, world, 20)
+    await sink.turn("on")
+    assert await hass.config_entries.async_unload(standby.entry_id)
+    # It is asleep, or its integration does not start.
+    await sink.turn(None)
+    assert await hass.config_entries.async_setup(standby.entry_id)
+    await go_down(hass, world, 600)
+    assert titles(phone) == ["noir is down", DETECTED]
+    await primary("lifeboat/heartbeat")
+    phone.clear()
+
+    # Forgotten in the store as well.
+    await sink.turn("off")
+    await sink.turn("on")
+    await primary("lifeboat/heartbeat")
+    assert await hass.config_entries.async_unload(standby.entry_id)
+    await sink.turn(None)
+    assert await hass.config_entries.async_setup(standby.entry_id)
+    await go_down(hass, world, 600)
+    assert titles(phone) == ["noir is down"]
 
 
 async def test_a_sensor_that_is_on_when_the_standby_starts_after_a_power_cut(hass: HomeAssistant, standby: MockConfigEntry, sink: Sensors, primary, world: World, phone) -> None:
@@ -291,6 +395,7 @@ async def test_the_next_outage_starts_afresh(hass: HomeAssistant, sink: Sensors,
     phone.clear()
     await go_down(hass, world)
     await sink.turn("off", "binary_sensor.boiler")
+    await world.advance(hass, 60)
     assert titles(phone) == ["noir is down"]
     await sink.turn("on")
     assert titles(phone) == ["noir is down", DETECTED]
@@ -299,21 +404,46 @@ async def test_the_next_outage_starts_afresh(hass: HomeAssistant, sink: Sensors,
 async def test_a_sensor_that_keeps_changing_does_not_pile_up_messages(hass: HomeAssistant, sink: Sensors, world: World) -> None:
     push = Push(hass, "phone")
     await go_down(hass, world)
-    for state in ("on", "off") * 5:
-        await sink.turn(state)
+    for _ in range(3):
+        await sink.turn("on")
+        await sink.turn("off")
+        await world.advance(hass, 60)
     push.reachable = True
     await world.advance(hass, 60)
-    assert push.delivered == ["noir is down", DETECTED, NO_MORE]
+    # That of the outage has a slot of its own.
+    push.delivered.remove("noir is down")
+    assert push.delivered == [DETECTED, NO_MORE]
 
 
-async def test_a_sensor_that_was_not_shown_all_the_time(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
-    # On before it is labeled.
+async def test_a_sensor_that_keeps_changing_does_not_keep_a_slow_action_from_getting_the_alarm(hass: HomeAssistant, sink: Sensors, world: World) -> None:
+    push = Push(hass, "phone")
+    await go_down(hass, world)
+    await sink.turn("on")
+    await sink.turn("off")
+    # The second try is under way when the sensor has been off long enough.
+    slow = Slow(hass, "phone")
+    await world.advance(hass, 60)
+    for state in ("on", "off") * 10:
+        await sink.turn(state)
+    # One for the outage and one for the alarm.
+    assert (slow.calls, slow.canceled) == (2, 0)
+    slow.go.set()
+    await until(lambda: len(slow.accepted) == 2)
+    assert (sorted(slow.accepted), push.delivered) == ([DETECTED, "noir is down"], [])
+
+
+async def test_a_sensor_that_is_on_when_it_is_labeled(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
     await sink.describe(SINK)
     await sink.turn("on")
     await sink.describe()
     await sink.turn("unavailable")
     await sink.turn("on")
-    # Off before it is labeled again.
+    await go_down(hass, world)
+    assert titles(phone) == ["noir is down"]
+
+
+async def test_a_sensor_that_turned_off_while_it_was_not_labeled(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
+    await sink.turn("on")
     await sink.describe(SINK)
     await sink.turn("off")
     await sink.describe()
@@ -321,6 +451,25 @@ async def test_a_sensor_that_was_not_shown_all_the_time(hass: HomeAssistant, sin
     assert titles(phone) == ["noir is down"]
     await sink.turn("on")
     assert titles(phone) == ["noir is down", DETECTED]
+
+
+async def test_what_was_known_of_a_sensor_is_forgotten_when_it_is_taken_off_the_page(hass: HomeAssistant, sink: Sensors, primary, world: World, phone) -> None:
+    await sink.turn("on")
+    await primary("lifeboat/heartbeat")
+    await sink.describe(SINK)
+    await sink.turn("off")
+    await sink.turn("unavailable")
+    await sink.describe()
+    await go_down(hass, world)
+    await sink.turn("on")
+    assert titles(phone) == ["noir is down", DETECTED]
+
+
+async def test_an_alarm_is_not_announced_once_its_sensor_has_been_taken_off_the_page(hass: HomeAssistant, sink: Sensors, world: World, phone) -> None:
+    await sink.turn("on")
+    await sink.describe(SINK)
+    await go_down(hass, world)
+    assert titles(phone) == ["noir is down"]
 
 
 async def test_a_sensor_deleted_before_the_declaration(hass: HomeAssistant, sink: Sensors, home: Home, world: World, phone) -> None:
@@ -345,4 +494,47 @@ async def test_a_sensor_without_an_area_and_a_primary_without_a_name(hass: HomeA
     hass_storage["lifeboat.standby"]["data"]["primary"] = None
     assert await hass.config_entries.async_setup(standby.entry_id)
     await sensors.turn("off")
+    await world.advance(hass, 60)
     assert phone[2].data["message"] == "Noticed by the standby while the main server is down."
+
+
+async def test_the_outage_alert_does_not_depend_on_the_safety_alerts(
+    hass: HomeAssistant, standby: MockConfigEntry, sink: Sensors, primary, world: World, phone, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(self: SafetyWatch) -> None:
+        raise RuntimeError("broken")
+
+    for method in ("start", "heard", "went_down", "shown_changed"):
+        monkeypatch.setattr(SafetyWatch, method, broken)
+    await restart(hass, standby)
+    for command in (HELLO, "lifeboat/heartbeat"):
+        assert (await primary(command))["success"]
+    await sink.describe()
+    assert (await primary("lifeboat/goodbye"))["success"]
+    await go_down(hass, world, 600)
+    assert titles(phone) == ["noir is down"]
+    assert hass_storage["lifeboat.standby"]["data"]["status"] == "down"
+    assert hass.states.get("binary_sensor.lifeboat_primary").state == "off"
+    await primary("lifeboat/heartbeat")
+    assert titles(phone) == ["noir is down", "noir is back"]
+    assert "RuntimeError: broken" in caplog.text
+
+
+async def test_a_sensor_that_cannot_be_announced_does_not_cost_the_others_their_alert(
+    hass: HomeAssistant, sink: Sensors, world: World, phone, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await sink.share("binary_sensor.boiler", "Boiler")
+    area_of = er.async_get_effective_area_id
+
+    def broken(hass: HomeAssistant, entry: er.RegistryEntry) -> str | None:
+        if entry.entity_id == SINK:
+            raise RuntimeError("broken")
+        return area_of(hass, entry)
+
+    monkeypatch.setattr(er, "async_get_effective_area_id", broken)
+    await go_down(hass, world, 20)
+    await sink.turn("on")
+    await sink.turn("on", "binary_sensor.boiler")
+    await world.advance(hass, 160)
+    assert titles(phone) == ["noir is down", "Water detected: Boiler"]
+    assert f"Could not announce {SINK}" in caplog.text

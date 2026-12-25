@@ -1,19 +1,25 @@
 """Tell the user about water, smoke, gas, carbon monoxide and heat that the primary is not there to report."""
 
+import logging
+from datetime import datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Final
 
 from homeassistant.const import ATTR_DEVICE_CLASS, EVENT_STATE_CHANGED, STATE_OFF, STATE_ON, Platform
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback, split_entity_id
+from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_call_later
 
-from .const import SAFETY_CLASSES
+from .const import SAFETY_CLASSES, SAFETY_CLEAR_AFTER
 from .naming import async_name
 from .outage import Status
 from .outbox import Outbox, compose
 
 if TYPE_CHECKING:
     from .watch import LifeboatConfigEntry, Watcher
+
+_LOGGER = logging.getLogger(__name__)
 
 # So that a phone wakes up for it, and shows it in spite of a focus mode. There is no time to live of 0, which is often used along with this: it drops the message if the phone is offline.
 _URGENT: Final = {"priority": "high", "channel": "Lifeboat safety", "importance": "high", "push": {"interruption-level": "time-sensitive"}}
@@ -36,7 +42,10 @@ def _hazard(hass: HomeAssistant, entity_id: str) -> str | None:
 
 
 class SafetyWatch:
-    """Follow the safety sensors on the page all the time, and announce in an outage which of them have turned on since the primary was last heard from."""
+    """Follow the safety sensors on the page all the time, and announce in an outage which of them have turned on since the primary was last heard from.
+
+    The alarms are in the watcher, which stores them: noted while it is not known yet that the primary is down, and then announced.
+    """
 
     def __init__(self, hass: HomeAssistant, entry: LifeboatConfigEntry, watcher: Watcher, outbox: Outbox) -> None:
         self.hass = hass
@@ -45,26 +54,26 @@ class SafetyWatch:
         self._outbox = outbox
         # What each sensor said last. It stays through a time in which the sensor is unavailable.
         self._on: dict[str, bool] = {}
-        # Those that have turned on since the primary was last heard from, in that order, until they are announced.
-        self._tripped: list[str] = []
+        # Since when each sensor has been off, on the monotonic clock. Only looked at while it has an alarm, which it gets by turning on.
+        self._off_since: dict[str, float] = {}
+        self._cancel_timer: CALLBACK_TYPE | None = None
 
     @callback
     def start(self) -> None:
         """Go on after a restart."""
         # What is known of the sensors before any of them has said something.
-        self._on = dict.fromkeys(self._watcher.announced, True)
+        self._on = dict.fromkeys((*self._watcher.noted, *self._watcher.announced), True)
         self.entry.async_on_unload(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._changed, event_filter=self._concerns))
+        self.entry.async_on_unload(self._stop_waiting)
         for entity_id in self._watcher.shown:
             self._note(entity_id)
-        if self._watcher.status is Status.DOWN:
-            self._announce()
+        self._announce()
 
     @callback
     def heard(self) -> None:
-        """Forget what was noted: the primary was there to report it."""
-        self._tripped.clear()
-        if self._watcher.announced:
-            self._watcher.set_announced([])
+        """Forget the alarms: the primary was there to report them."""
+        if self._watcher.noted or self._watcher.announced:
+            self._watcher.set_alarms([], [])
 
     @callback
     def went_down(self) -> None:
@@ -72,41 +81,68 @@ class SafetyWatch:
         self._announce()
 
     @callback
+    def shown_changed(self) -> None:
+        """Forget all about the sensors that have left the page. Those that are new there are taken as they are: the primary has just shared them, so it is there."""
+        shown, noted, announced = self._watcher.shown, self._watcher.noted, self._watcher.announced
+        found = {entity_id: self._on.get(entity_id, _is_on(self.hass.states.get(entity_id))) for entity_id in shown}
+        self._on = {entity_id: on for entity_id, on in found.items() if on is not None}
+        if not {*noted, *announced} <= {*shown}:
+            self._watcher.set_alarms([entity_id for entity_id in noted if entity_id in shown], [entity_id for entity_id in announced if entity_id in shown])
+
+    @callback
     def _concerns(self, data: EventStateChangedData) -> bool:
         return data["entity_id"] in self._watcher.shown
 
     @callback
     def _changed(self, event: Event[EventStateChangedData]) -> None:
-        entity_id = event.data["entity_id"]
-        # It may have changed unnoticed while it was not shown.
-        if (before := _is_on(event.data["old_state"])) is not None:
-            self._on[entity_id] = before
-        self._note(entity_id)
-        if self._watcher.status is Status.DOWN:
-            self._announce()
+        self._note(event.data["entity_id"])
+        self._announce()
 
     @callback
     def _note(self, entity_id: str) -> None:
         """Compare what a sensor says with what it said last. If that is not known, on is news: an alert too many is better than one too few."""
-        if (on := _is_on(self.hass.states.get(entity_id))) is None or on is self._on.get(entity_id) or _hazard(self.hass, entity_id) is None:
+        if (on := _is_on(self.hass.states.get(entity_id))) is None or on is self._on.get(entity_id):
             return
         self._on[entity_id] = on
-        if on and entity_id not in self._tripped:
-            self._tripped.append(entity_id)
+        now = monotonic()
+        if not on:
+            self._off_since[entity_id] = now
+            return
+        off_for = now - self._off_since.pop(entity_id, now)
+        noted, announced = self._watcher.noted, self._watcher.announced
+        same_alarm = entity_id in (*noted, *announced) and off_for < SAFETY_CLEAR_AFTER
+        if same_alarm or _hazard(self.hass, entity_id) is None:
+            return
+        # Also one that was announced, if it ended while nothing could be said about it.
+        self._watcher.set_alarms([*(other for other in noted if other != entity_id), entity_id], [other for other in announced if other != entity_id])
 
     @callback
-    def _announce(self) -> None:
-        """Say which sensors have turned on, and which of those that this was said of are off again."""
-        announced = self._watcher.announced
-        news = [entity_id for entity_id in self._tripped if entity_id not in announced]
-        self._tripped.clear()
-        for entity_id in news:
-            self._send(entity_id, on=True)
-        over = [entity_id for entity_id in (*announced, *news) if not self._on[entity_id]]
-        for entity_id in over:
-            self._send(entity_id, on=False)
-        if news or over:
-            self._watcher.set_announced([entity_id for entity_id in (*announced, *news) if entity_id not in over])
+    def _announce(self, _now: datetime | None = None) -> None:
+        """If the primary is down, say which sensors have turned on, and which of those that this was said of have been off for long enough."""
+        self._stop_waiting()
+        if self._watcher.status is not Status.DOWN:
+            return
+        now = monotonic()
+        noted = self._watcher.noted
+        alarms = [*self._watcher.announced, *noted]
+        over = [entity_id for entity_id in alarms if now - self._off_since.get(entity_id, now) >= SAFETY_CLEAR_AFTER]
+        for entity_id, on in (*((entity_id, True) for entity_id in noted), *((entity_id, False) for entity_id in over)):
+            try:
+                self._send(entity_id, on=on)
+            # One sensor must not cost the others their alert.
+            except Exception:
+                _LOGGER.exception("Could not announce %s", entity_id)
+        going_on = [entity_id for entity_id in alarms if entity_id not in over]
+        if noted or over:
+            self._watcher.set_alarms([], going_on)
+        if off_since := [self._off_since[entity_id] for entity_id in going_on if entity_id in self._off_since]:
+            self._cancel_timer = async_call_later(self.hass, min(off_since) + SAFETY_CLEAR_AFTER - now, self._announce)
+
+    @callback
+    def _stop_waiting(self) -> None:
+        if self._cancel_timer:
+            self._cancel_timer()
+            self._cancel_timer = None
 
     @callback
     def _send(self, entity_id: str, *, on: bool) -> None:
@@ -122,5 +158,5 @@ class SafetyWatch:
         text = f"Noticed by the standby while {primary} is down."
         if area:
             text = f"{area.name}. {text}"
-        # If the last alarm has not even got through yet, this one takes its place, so that a sensor that keeps changing does not pile up messages.
-        self._outbox.send(entity_id, compose(title, text, **_URGENT), replace=on)
+        # An alarm that has not even got through yet is not sent again, so that a sensor that keeps changing neither piles up messages nor holds up the one that counts.
+        self._outbox.send(entity_id, compose(title, text), urgent=_URGENT, unless_pending=on)

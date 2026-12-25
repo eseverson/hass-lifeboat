@@ -72,6 +72,7 @@ def world():
         patch("custom_components.lifeboat.watch.wall_time", lambda: world.wall),
         patch("custom_components.lifeboat.watch.tcp_open", world.tcp_open),
         patch("custom_components.lifeboat.outbox.tcp_open", world.tcp_open),
+        patch("custom_components.lifeboat.safety.monotonic", lambda: world.mono),
     ):
         yield world
 
