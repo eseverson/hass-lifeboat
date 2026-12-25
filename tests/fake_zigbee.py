@@ -373,6 +373,15 @@ class FakePrimary:
             if task is not None:
                 task.cancel()
 
+    def release(self) -> None:
+        """Its ZHA is unloaded, while everything else goes on."""
+        self._zha.cancel()
+        self._connection.close()
+
+    def resume(self) -> None:
+        """Its ZHA is set up again."""
+        self._zha = asyncio.create_task(self._run_zha())
+
     async def greet(self) -> None:
         if (watcher := self._watcher()) is not None and self.seen:
             await watcher.async_hello(Primary("noir", "primary.test", 8123, "router.test"))

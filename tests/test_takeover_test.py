@@ -5,6 +5,7 @@
 
 import asyncio
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,12 +14,14 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.components.binary_sensor import BinarySensorEntity
-from homeassistant.config_entries import ConfigEntryDisabler
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, async_prepare
 
 from .conftest import World
@@ -29,6 +32,8 @@ DAY = 86400
 NO_COPY = "The standby has no usable copy of the Zigbee network"
 NOT_PROVEN = "Run the Zigbee takeover test"
 NO_ANSWER = "The standby got no answer from the device"
+LOST = "The connection to the Zigbee radio was lost"
+ENDED = "The standby has ended the test early, because the main server connected again or shut down, or because Lifeboat stops there"
 
 
 @dataclass(eq=False)
@@ -38,14 +43,19 @@ class Device:
     name: str
     ieee: str
     mains: bool = True
+    device_class: str | None = None
     # Whether it answers when it is asked for something. One with a battery sleeps.
     answers: bool = True
     # As ZHA has it: when the device last said something, on the wall clock of the server that heard it.
     last_seen: float | None = None
     # Whether it is in the copy, so that ZHA creates its entity.
     known: bool = True
-    # What Lifeboat has asked it for.
+    # How often Lifeboat has asked it for something.
     reads: int = 0
+    # Whether it is the radio itself, which can be in a group too. It never hears from itself.
+    is_radio: bool = False
+    # Whether ZHA's gateway still knows its entity.
+    linked: bool = True
     # If it is a group.
     members: list[Device] = field(default_factory=list)
     # Its entity while ZHA runs.
@@ -74,10 +84,17 @@ class Presence(BinarySensorEntity):
     def __init__(self, device: Device, now: float) -> None:
         self._attr_unique_id = device.unique_id
         self._attr_device_info = dr.DeviceInfo(identifiers={("zha", device.ieee)}, name=device.name)
+        self._attr_device_class = device.device_class
         self._attr_available = bool(device.members) or (device.last_seen is not None and now - device.last_seen < 2 * HOUR)
 
     def heard(self) -> None:
         self._attr_available = True
+        # Home Assistant does not add one that is disabled.
+        if self.hass is not None:
+            self.async_write_ha_state()
+
+    def report(self, is_on: bool) -> None:
+        self._attr_is_on = is_on
         self.async_write_ha_state()
 
 
@@ -91,6 +108,9 @@ class Network:
         self.hall = Device("Hall", "00:0d:6f:00:0a:90:69:e7")
         self.stove = Device("Stove", "00:12:4b:00:0a:0b:0c:0d")
         self.devices = [self.sink, self.hall, self.stove]
+        # The devices that are being asked at the moment, and the most that were at the same time.
+        self.asked: list[Device] = []
+        self.most_asked = 0
         # How long after its start ZHA asks what has mains power for its state, or None if the user has turned that off.
         self.polls_after: float | None = 5
         for device in self.devices:
@@ -105,7 +125,7 @@ class Network:
         for device in known:
             device.entity = Presence(device, self._world.wall)
         async_add_entities([device.entity for device in known])
-        references = {device.entity_id: SimpleNamespace(entity_data=self._data_of(device)) for device in known}
+        references = {device.entity_id: SimpleNamespace(entity_data=self._data_of(device)) for device in known if device.linked}
         data = get_zha_data(hass)
         data.gateway_proxy = SimpleNamespace(get_entity_reference=references.get)
 
@@ -141,18 +161,28 @@ class Network:
         """The device with only what may be used of it: whatever else is called, as to switch something, is an error."""
 
         class Basic:
-            async def read_attributes(self, attributes: list[str], **_: Any) -> tuple[dict[str, str], dict[str, Any]]:
+            async def read_attributes(self, attributes: list[str], allow_cache: bool = False, only_cache: bool = False, **_: Any) -> tuple[dict[str, str], dict[str, Any]]:
                 assert attributes == ["manufacturer"]
+                if allow_cache or only_cache:
+                    # The database has it, so nobody is asked.
+                    return {"manufacturer": "Acme"}, {}
                 device.reads += 1
-                if not (device.answers and device.mains):
-                    await asyncio.sleep(9)
-                    raise TimeoutError
-                network.hear(device)
+                network.asked.append(device)
+                network.most_asked = max(network.most_asked, len(network.asked))
+                try:
+                    if not (device.answers and device.mains):
+                        # With all of its retries.
+                        await asyncio.sleep(25)
+                        raise TimeoutError
+                    network.hear(device)
+                finally:
+                    network.asked.remove(device)
                 return {"manufacturer": "Acme"}, {}
 
         class ZHADevice:
+            ieee = device.ieee
             is_mains_powered = device.mains
-            is_active_coordinator = False
+            is_active_coordinator = device.is_radio
             basic_cluster = Basic()
 
             @property
@@ -165,7 +195,7 @@ class Network:
     async def describe(self, *devices: Device) -> None:
         """The primary describes what is to be on the page, which registers it on the standby."""
         items = [
-            {"kind": "zha", "standby_ref": [device.unique_id], "identifiers": [["zha", device.ieee]], "name": device.name, "area": None, "entities": [{**device.wanted, "has_entity_name": True, "show": True}]}
+            {"kind": "zha", "standby_ref": [device.unique_id], "identifiers": [["zha", device.ieee]], "name": device.name, "area": None, "entities": [{**device.wanted, "original_device_class": device.device_class, "has_entity_name": True, "show": True}]}
             for device in devices
         ]
         assert await self._scene.clock.run(self._scene.ask("lifeboat/describe", devices=items)) == {"missing": [], "unchecked": []}
@@ -176,6 +206,21 @@ class Network:
         assert reply["evidence"] == "prepared"
         assert not reply["ok"] or reply["confirmed"] == [device.entity_id]
         return reply["ok"], reply.get("reason")
+
+    def begin(self, *devices: Device) -> asyncio.Task[dict[str, Any]]:
+        """The primary has unloaded its ZHA, and asks for the test of these."""
+        self._scene.primary.release()
+        return asyncio.create_task(self._scene.ask("lifeboat/test_zigbee_takeover", entities=[device.wanted for device in devices or self.devices]))
+
+    async def test(self, *devices: Device) -> dict[str, str | None]:
+        """The whole test, after which the primary takes its radio back."""
+        reply = await self._scene.clock.run(self.begin(*devices), 300)
+        # It is free by the time of the answer.
+        assert self._scene.is_off and self._scene.radio.open == [] and self.asked == []
+        self._scene.primary.resume()
+        await self._scene.clock.advance(10)
+        assert self._scene.primary.has_radio and self._scene.primary.losses == 0
+        return reply["results"]
 
     async def prove(self, *devices: Device, at: float | None = None) -> None:
         """As if a takeover had worked for these at that time, or now."""
@@ -331,6 +376,17 @@ async def test_a_device_counts_as_a_whole(scene: Scene, zigbee: Network) -> None
     await scene.outage()
     await scene.clock.advance(600)
     assert scene.watcher.zigbee.proven == {}
+    scene.primary.boot()
+    await scene.clock.advance(120)
+    # A test sees it the same way, whichever of the two comes first.
+    for entities in ([zigbee.hall.wanted, other], [other, zigbee.hall.wanted]):
+        await zigbee.prove(zigbee.hall)
+        scene.primary.release()
+        reply = await scene.clock.run(scene.ask("lifeboat/test_zigbee_takeover", entities=entities), 300)
+        assert reply["results"] == {"binary_sensor.hall": None, "sensor.hall_power": "The standby does not have sensor.hall_power"}
+        assert scene.watcher.zigbee.proven == {}
+        scene.primary.resume()
+        await scene.clock.advance(10)
 
 
 async def test_a_group_answers_once_all_of_its_members_have(scene: Scene, zigbee: Network) -> None:
@@ -375,3 +431,352 @@ async def test_proof_is_about_one_network_and_one_radio(scene: Scene, zigbee: Ne
     (tmp_path / "again").mkdir()
     await async_prepare(scene.hass, scene.watcher, network(tmp_path / "again", **changes))
     assert scene.watcher.zigbee.proven == ({} if change else before)
+
+
+# The test on the standby. The primary is up all the time, only its ZHA is not running.
+
+
+async def test_the_standby_sees_who_answers(scene: Scene, zigbee: Network, world: World) -> None:
+    began, probes = scene.clock.now, len(scene.radio.probes)
+    assert await zigbee.test() == {"binary_sensor.sink": None, "binary_sensor.hall": None, "binary_sensor.stove": None}
+    # As soon as all have answered: 3 s for the probe, about 8 for ZHA, and 5 until it asks what has mains power. The rest is the primary's.
+    assert scene.clock.now - began < 30
+    assert (scene.zha.starts, len(scene.radio.probes) - probes) == (1, 1)
+    # ZHA has asked by itself.
+    assert [device.reads for device in zigbee.devices] == [0, 0, 0]
+    # A test is no outage.
+    assert (scene.titles, scene.runner.warning, scene.runner.given_up, scene.watcher.zigbee.losses) == ([], None, False, 0)
+    assert set(scene.watcher.zigbee.proven) == {device.ieee for device in zigbee.devices}
+    for device in zigbee.devices:
+        assert await zigbee.verdict(device) == (True, None)
+    # And once more.
+    await scene.clock.advance(DAY)
+    zigbee.hear(zigbee.sink)
+    assert set((await zigbee.test()).values()) == {None}
+    assert min(scene.watcher.zigbee.proven.values()) > world.wall - 60
+
+
+async def test_it_names_what_did_not_answer(scene: Scene, zigbee: Network, database: Path) -> None:
+    """A sensor that sleeps is fine, a lamp that says nothing is not, although ZHA has both for available: the primary has just heard from them."""
+    zigbee.stove.answers = False
+    lost, unknown, disabled = Device("Lost", "00:aa"), Device("Unknown", "00:bb"), Device("Disabled", "00:cc", last_seen=zigbee.sink.last_seen)
+    lost.known = False
+    zigbee.devices += [lost, disabled]
+    await zigbee.describe(*zigbee.devices)
+    er.async_get(scene.hass).async_update_entity(disabled.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    await zigbee.prove(*zigbee.devices)
+    began = scene.clock.now
+    assert await zigbee.test(zigbee.sink, zigbee.hall, zigbee.stove, lost, unknown, disabled) == {
+        "binary_sensor.sink": None,
+        "binary_sensor.hall": None,
+        "binary_sensor.stove": NO_ANSWER,
+        "binary_sensor.lost": "The standby does not have binary_sensor.lost",
+        "binary_sensor.unknown": "The standby does not have binary_sensor.unknown",
+        "binary_sensor.disabled": "Disabled on the standby: binary_sensor.disabled",
+    }
+    assert 240 <= scene.clock.now - began < 260
+    # It was asked again and again, but nobody else was.
+    assert zigbee.stove.reads > 5 and zigbee.hall.reads == zigbee.sink.reads == 0
+    # Whatever has worked before, a failed test is newer.
+    assert set(scene.watcher.zigbee.proven) == {zigbee.sink.ieee, zigbee.hall.ieee}
+    assert await zigbee.verdict(zigbee.stove) == (False, NOT_PROVEN)
+
+
+@pytest.mark.parametrize("polls_after", [None, 100])
+async def test_the_standby_asks_what_zha_does_not(scene: Scene, zigbee: Network, polls_after: float | None) -> None:
+    """The user can have turned off that ZHA asks after its start, and it takes long with many devices."""
+    zigbee.polls_after = polls_after
+    began = scene.clock.now
+    assert set((await zigbee.test()).values()) == {None}
+    assert scene.clock.now - began < 45
+    # A sensor that sleeps would not answer.
+    assert (zigbee.sink.reads, zigbee.hall.reads, zigbee.stove.reads) == (0, 1, 1)
+
+
+async def test_the_devices_of_a_group_are_asked(scene: Scene, zigbee: Network) -> None:
+    zigbee.polls_after = None
+    lamps = Device("Lamps", f"{ENTRY_ID}_group_0x0002", members=[zigbee.hall, zigbee.stove, zigbee.sink, Device("Radio", "00:00", is_radio=True, answers=False)])
+    zigbee.devices.append(lamps)
+    await zigbee.describe(lamps)
+    assert await zigbee.test(lamps) == {"binary_sensor.lamps": None}
+    assert (zigbee.sink.reads, zigbee.hall.reads, zigbee.stove.reads) == (0, 1, 1)
+    zigbee.stove.answers = False
+    assert await zigbee.test(lamps) == {"binary_sensor.lamps": NO_ANSWER}
+    # The other one had answered.
+    assert zigbee.hall.reads == 2 and zigbee.stove.reads > 5
+
+
+async def test_many_silent_devices_are_asked_one_after_the_other(scene: Scene, zigbee: Network) -> None:
+    """The network is slow, and it is also there for the answers."""
+    lamps = [Device(f"Lamp{number}", f"00:{number}", answers=False, last_seen=zigbee.hall.last_seen) for number in range(10)]
+    zigbee.devices += lamps
+    await zigbee.describe(*lamps)
+    assert set((await zigbee.test(*lamps)).values()) == {NO_ANSWER}
+    assert zigbee.most_asked == 4
+    # In turn, so nobody is asked again before everybody has been.
+    assert all(1 <= lamp.reads <= 4 for lamp in lamps)
+
+
+@pytest.mark.parametrize("trouble", ["silent for a day", "unknown to ZHA"])
+async def test_an_entity_that_does_not_work(scene: Scene, zigbee: Network, world: World, trouble: str) -> None:
+    if trouble == "silent for a day":
+        zigbee.sink.last_seen = world.wall - DAY
+    else:
+        zigbee.sink.linked = False
+    assert await zigbee.test() == {"binary_sensor.sink": NO_ANSWER, "binary_sensor.hall": None, "binary_sensor.stove": None}
+    assert set(scene.watcher.zigbee.proven) == {zigbee.hall.ieee, zigbee.stove.ieee}
+
+
+async def test_nothing_is_taken_over_for_nothing(scene: Scene, zigbee: Network) -> None:
+    """The radio is only needed if there is something to find out with it."""
+    assert await zigbee.test(Device("Unknown", "00:bb")) == {"binary_sensor.unknown": "The standby does not have binary_sensor.unknown"}
+    assert scene.zha.starts == 0 and scene.radio.probes == []
+
+
+@pytest.mark.parametrize("trouble", ["a device is silent", "ZHA hangs", "ZHA is slow to load"])
+async def test_the_standby_ends_a_test_by_itself(scene: Scene, zigbee: Network, trouble: str) -> None:
+    """Without any message: the primary has crashed, or cannot say anything. Its port still answers."""
+    scene.primary.release()
+    scene.primary.seen = False
+    match trouble:
+        case "a device is silent":
+            zigbee.stove.answers = False
+            reasons, limit = {None, NO_ANSWER}, 240
+        case "ZHA hangs":
+            scene.zha.hangs = True
+            reasons, limit = {"ZHA did not start on the standby within 2 minutes"}, 123
+        case "ZHA is slow to load":
+
+            async def load(*_: Any, **__: Any) -> None:
+                await asyncio.sleep(1000)
+
+            reasons, limit = {"The standby was not ready to take over the Zigbee radio in time"}, 240
+    began = scene.clock.now
+    with patch("custom_components.lifeboat.radio.async_load_zha", load) if trouble == "ZHA is slow to load" else nullcontext():
+        test = zigbee.begin()
+        await scene.clock.advance(limit - 2)
+        assert not test.done()
+        await scene.clock.until(test.done, 5)
+    assert scene.clock.now - began == pytest.approx(limit, abs=2)
+    assert scene.is_off and scene.radio.open == []
+    assert set(test.result()["results"].values()) == reasons
+    await scene.clock.advance(1000)
+
+
+@pytest.mark.parametrize("while_", ["probing", "starting", "waiting"])
+@pytest.mark.parametrize("ending", ["hello", "goodbye", "free_radio", "unload", "shutdown"])
+async def test_what_ends_a_test(scene: Scene, zigbee: Network, ending: str, while_: str) -> None:
+    """The primary has restarted, or wants its radio, or the standby stops. Nobody waits for the result any more, and it says nothing about the devices."""
+    await zigbee.prove(zigbee.hall)
+    proven = scene.watcher.zigbee.proven
+    zigbee.stove.answers = False
+    hass, watcher = scene.hass, scene.watcher
+    test = zigbee.begin()
+    await scene.clock.until(lambda: {"probing": scene.radio.probes, "starting": scene.radio.users, "waiting": scene.entry.state is ConfigEntryState.LOADED}[while_])
+    match ending:
+        case "hello":
+            await scene.primary.greet()
+        case "goodbye":
+            assert await scene.ask("lifeboat/goodbye") == {}
+        case "free_radio":
+            assert await scene.clock.run(scene.ask()) == {"held": True}
+        case "unload":
+            assert await scene.clock.run(hass.config_entries.async_unload(scene.lifeboat.entry_id))
+        case "shutdown":
+            await scene.clock.run(scene.runner.async_stop())
+    await scene.clock.advance(2)
+    assert scene.is_off and scene.radio.open == []
+    assert test.result() == {"code": "zigbee_failed", "message": ENDED}
+    assert watcher.zigbee.proven == proven
+    await scene.clock.advance(600)
+    assert scene.zha.starts <= 1 and scene.radio.users == []
+
+
+async def test_a_heartbeat_does_not_end_a_test(scene: Scene, zigbee: Network) -> None:
+    """The primary is up and says so every 30 s. In an outage, the first one ends the takeover."""
+    zigbee.stove.answers = False
+    test = zigbee.begin()
+    for _ in range(12):
+        await scene.clock.advance(15)
+        await scene.primary.beat()
+        assert not test.done()
+    zigbee.hear(zigbee.stove)
+    assert set((await scene.clock.run(test))["results"].values()) == {None}
+
+
+@pytest.mark.parametrize("unloads", [0, 0.5])
+async def test_a_loss_ends_the_test(scene: Scene, zigbee: Network, unloads: float) -> None:
+    """There is no second attempt. A sensor that is on would be announced once more, and it says enough about the takeover."""
+    scene.zha.unloads = unloads
+    zigbee.stove.answers = False
+    await zigbee.prove(zigbee.stove)
+    test = zigbee.begin()
+    await scene.clock.advance(60)
+    [connection] = scene.radio.open
+    connection.drop()
+    await scene.clock.advance(2)
+    assert test.result()["results"] == {"binary_sensor.sink": None, "binary_sensor.hall": None, "binary_sensor.stove": LOST}
+    assert scene.is_off and scene.radio.open == []
+    await scene.clock.advance(HOUR)
+    assert scene.zha.starts == 1
+    assert (scene.runner.warning, scene.runner.given_up, scene.watcher.zigbee.losses, scene.titles) == (None, False, 0, [])
+    assert set(scene.watcher.zigbee.proven) == {zigbee.sink.ieee, zigbee.hall.ieee}
+
+
+@pytest.mark.parametrize("trouble", ["the radio refuses", "the radio hangs up", "ZHA does not start", "no copy", "no entry", "ZHA of the user's", "unexpected"])
+async def test_why_the_standby_does_not_get_the_radio(scene: Scene, zigbee: Network, database: Path, trouble: str, caplog: pytest.LogCaptureFixture) -> None:
+    """In an outage it would be the same, so each device has the reason. An outage that follows starts with a clean slate all the same."""
+    await zigbee.prove(*zigbee.devices)
+    works = False
+    broken = nullcontext()
+    match trouble:
+        case "the radio refuses":
+            scene.radio.probed = ConnectionRefusedError()
+            reason = "The Zigbee radio at 192.0.2.9 does not accept a connection from the standby"
+        case "the radio hangs up":
+            scene.radio.probed = 1.5
+            reason = "The Zigbee radio at 192.0.2.9 has closed the connection: something else may be using it"
+        case "ZHA does not start":
+            scene.zha.error = ConfigEntryNotReady("The chip does not answer")
+            reason = "ZHA could not start with the Zigbee radio: The chip does not answer"
+        case "no copy":
+            content = database.read_bytes()
+            database.unlink()
+            reason = "There is no copy of the Zigbee network"
+        case "no entry":
+            await scene.hass.config_entries.async_remove(ENTRY_ID)
+            reason, works = "The standby does not have", True
+        case "ZHA of the user's":
+            theirs = MockConfigEntry(domain="zha", data=DATA, disabled_by=ConfigEntryDisabler.USER)
+            theirs.add_to_hass(scene.hass)
+            reason = REASON_OWN_ZHA
+        case "unexpected":
+            broken = patch("custom_components.lifeboat.radio.async_answered", side_effect=AttributeError("moved"))
+            reason = "The standby could not take over the Zigbee radio: see the log there"
+    with broken:
+        for _ in range(4):
+            scene.primary.release()
+            reply = await scene.clock.run(scene.ask("lifeboat/test_zigbee_takeover", entities=[zigbee.hall.wanted, zigbee.stove.wanted]), 300)
+            assert len(reply["results"]) == 2 and all(text.startswith(reason) for text in reply["results"].values())
+            assert scene.entry is None or scene.is_off
+            assert scene.radio.open == []
+            scene.primary.resume()
+            await scene.clock.advance(10)
+    if works:
+        return
+    # What was not asked about keeps its proof.
+    assert set(scene.watcher.zigbee.proven) == {zigbee.sink.ieee}
+    assert (scene.runner.warning, scene.runner.given_up, scene.watcher.zigbee.losses, scene.titles) == (None, False, 0, [])
+    scene.radio.probed = scene.zha.error = None
+    match trouble:
+        case "no copy":
+            database.write_bytes(content)
+        case "ZHA of the user's":
+            await scene.hass.config_entries.async_remove(theirs.entry_id)
+    began = scene.clock.now
+    await scene.outage()
+    assert scene.clock.now - began < 220
+
+
+async def test_a_zha_that_cannot_be_stopped_after_a_test(scene: Scene, zigbee: Network) -> None:
+    """The primary may not get its radio back until the standby has restarted, so that is what the user has to know."""
+    test = zigbee.begin()
+    with patch.object(scene.hass.config_entries, "async_unload_platforms_or_raise", side_effect=ValueError):
+        reply = await scene.clock.run(test)
+    assert scene.entry.state is ConfigEntryState.FAILED_UNLOAD
+    assert reply["code"] == "radio_in_use" and "restart Home Assistant there" in reply["message"]
+
+
+async def test_a_zha_that_stops_slowly_after_a_test(scene: Scene, zigbee: Network) -> None:
+    """The primary does not wait for longer than 5 minutes in all."""
+    zigbee.stove.answers = False
+    scene.zha.unloads = 200
+    test = zigbee.begin()
+    began = scene.clock.now
+    await scene.clock.until(test.done, 400)
+    assert scene.clock.now - began <= 301
+    assert test.result() == {"code": "radio_in_use", "message": "ZHA, Home Assistant's Zigbee integration, has not stopped on the standby within 60 seconds"}
+    await scene.clock.advance(200)
+    assert scene.is_off
+
+
+@pytest.mark.parametrize("trouble", ["outage", "holding", "another test", "enabled by hand", "starting", "stopping", "no runner"])
+async def test_no_test_at_the_wrong_time(scene: Scene, zigbee: Network, trouble: str) -> None:
+    reason = "The standby is using the Zigbee radio already, or is about to: try again in a few minutes"
+    code, other = "zigbee_failed", None
+    match trouble:
+        case "outage":
+            scene.primary.crash()
+            await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 300)
+        case "holding":
+            await scene.outage()
+        case "another test":
+            zigbee.stove.answers = False
+            other = zigbee.begin()
+            # It has not enabled ZHA yet.
+            await scene.clock.advance(1)
+        case "enabled by hand":
+            await scene.enable()
+        case "starting":
+            scene.hass.set_state(CoreState.starting)
+            code, reason = "not_ready", "Home Assistant is still starting on the standby"
+        case "stopping":
+            # Home Assistant shuts down, and what lets go of the radio then is over.
+            await scene.clock.run(scene.runner.async_stop())
+        case "no runner":
+            runner, scene.watcher.radio = scene.watcher.radio, None
+            reason = "Lifeboat could not start what takes over the Zigbee radio on the standby: see the log there"
+    starts = scene.zha.starts
+    async with asyncio.timeout(0):
+        assert await scene.ask("lifeboat/test_zigbee_takeover", entities=[zigbee.hall.wanted]) == {"code": code, "message": reason}
+    assert scene.zha.starts == starts
+    scene.hass.set_state(CoreState.running)
+    match trouble:
+        case "holding":
+            await scene.clock.advance(600)
+            assert scene.runner.holding
+        case "another test":
+            assert (await scene.clock.run(other, 300))["results"]["binary_sensor.hall"] is None
+        case "no runner":
+            scene.watcher.radio = runner
+
+
+@pytest.mark.parametrize("after", [2, 30])
+async def test_an_outage_that_begins_during_a_test(scene: Scene, zigbee: Network, after: float) -> None:
+    """The primary dies in the middle of it. That is an outage like any other, once it is one."""
+    zigbee.stove.answers = False
+    test = zigbee.begin()
+    await scene.clock.advance(after)
+    scene.primary.crash()
+    crashed = scene.clock.now
+    await scene.clock.until(lambda: scene.watcher.status is Status.DOWN, 200)
+    assert not test.done() and scene.titles == ["noir is down"]
+    await scene.clock.until(lambda: scene.runner.holding, 60)
+    assert scene.clock.now - crashed < 220
+    assert test.result() == {"code": "zigbee_failed", "message": ENDED}
+    assert (scene.runner.warning, scene.watcher.zigbee.losses, scene.zha.starts) == (None, 0, 2)
+    await scene.clock.advance(HOUR)
+    assert scene.runner.holding and scene.zha.starts == 2
+
+
+async def test_a_test_does_not_hold_up_a_later_outage(scene: Scene, zigbee: Network) -> None:
+    await zigbee.test()
+    scene.primary.crash()
+    crashed = scene.clock.now
+    await scene.clock.until(lambda: scene.runner.holding, 300)
+    assert scene.clock.now - crashed < 220
+
+
+async def test_a_sensor_that_is_on_is_announced_during_a_test(scene: Scene, zigbee: Network) -> None:
+    """While the standby has the radio, nobody else would hear a leak."""
+    zigbee.sink.device_class = "moisture"
+    await zigbee.describe(*zigbee.devices)
+    zigbee.stove.answers = False
+    test = zigbee.begin()
+    await scene.clock.advance(60)
+    assert scene.titles == []
+    zigbee.sink.entity.report(True)
+    await scene.clock.settle()
+    assert scene.titles == ["Water detected: Sink"]
+    zigbee.hear(zigbee.stove)
+    await scene.clock.run(test)

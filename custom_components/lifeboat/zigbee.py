@@ -8,7 +8,7 @@ import logging
 import os
 import sqlite3
 import zlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Collection, Iterable, Mapping
 from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from ipaddress import ip_address
@@ -30,7 +30,7 @@ from homeassistant.requirements import async_get_integration_with_requirements
 from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
 
-from .const import CONF_ADDRESS, DOMAIN, SETUP_TIMEOUT
+from .const import CONF_ADDRESS, DOMAIN, RADIO_FREE_LIMIT, SETUP_TIMEOUT
 from .watch import Watcher, ZigbeeRecord, async_get_watcher
 
 # ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
@@ -41,6 +41,9 @@ ZHA: Final = "zha"
 
 REASON_OWN_ZHA: Final = "The standby has a Zigbee integration of its own, which Lifeboat leaves alone"
 REASON_STUCK: Final = "ZHA could not be stopped on the standby, and may still be using the Zigbee radio: restart Home Assistant there"
+# Why the standby may still be using the Zigbee radio, for the user of the primary.
+REASON_ZHA_RUNS: Final = "ZHA, Home Assistant's Zigbee integration, could not be stopped on the standby: see the log there, or restart Home Assistant there"
+REASON_ZHA_SLOW: Final = f"ZHA, Home Assistant's Zigbee integration, has not stopped on the standby within {RADIO_FREE_LIMIT} seconds"
 
 # Why the primary cannot share its network.
 _PLUGGED_IN: Final = "The Zigbee radio is plugged into this server, where the standby cannot reach it"
@@ -75,6 +78,9 @@ _LOGS: Final = ("-wal", "-shm")
 # The states of an entry in which ZHA may use the radio.
 _MAY_USE_RADIO: Final = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.FAILED_UNLOAD)
 
+# How many devices are asked at the same time.
+_ASKED_AT_ONCE: Final = 4
+
 # How often ZHA is disabled in a row, if something enables it again each time while it stops.
 _STOP_TRIES: Final = 5
 
@@ -91,6 +97,10 @@ _ENABLED_AGAIN: HassKey[bool] = HassKey("lifeboat_zigbee_enabled_again")
 
 class ZigbeeFailed(Exception):
     """Something about the Zigbee network could not be done. The text is for the user and never quotes what was sent, which contains the key of the network."""
+
+
+class RadioInUse(ZigbeeFailed):
+    """ZHA could not be stopped on the standby, so the primary may not get the radio."""
 
 
 class NetworkInUse(ZigbeeFailed):
@@ -541,6 +551,15 @@ def async_stop_zha(hass: HomeAssistant) -> asyncio.Task[bool]:
     return hass.data[_STOPPING]
 
 
+async def async_why_in_use(stopping: Awaitable[bool]) -> str | None:
+    """Wait until ZHA has stopped, which goes on if that takes too long, and return why it may still be using the radio, or None."""
+    try:
+        async with asyncio.timeout(RADIO_FREE_LIMIT):
+            return None if await asyncio.shield(stopping) else REASON_ZHA_RUNS
+    except TimeoutError:
+        return REASON_ZHA_SLOW
+
+
 async def _async_stop_zha(hass: HomeAssistant) -> bool:
     """Disable the entry, and return whether ZHA has stopped. If somebody enables it while it stops, Home Assistant starts it again as part of the same reload, so one try may not be enough."""
     for _ in range(_STOP_TRIES):
@@ -765,7 +784,23 @@ def async_answered(hass: HomeAssistant, unique_id: str, since: float) -> bool:
     entries = _entries(hass, unique_id)
     if not entries or any((state := hass.states.get(entry.entity_id)) is None or state.state == STATE_UNAVAILABLE for entry in entries):
         return False
-    return all((device.last_seen or 0) > since for entry in entries for device in _mains_devices(hass, entry.entity_id))
+    behind = [_mains_devices(hass, entry.entity_id) for entry in entries]
+    return None not in behind and all((device.last_seen or 0) > since for devices in behind for device in devices)
+
+
+async def async_ask_silent(hass: HomeAssistant, unique_ids: Collection[str], since: float) -> None:
+    """Ask the devices behind these entities for their manufacturer if they are always awake and ZHA has not heard from them since that time. ZHA only does that once, after its start, and the user can have turned it off. Nothing is written or switched. Who answers shows in async_answered()."""
+    from zha.application.helpers import safe_read  # noqa: PLC0415
+
+    devices = {device.ieee: device for unique_id in unique_ids for entry in _entries(hass, unique_id) for device in _mains_devices(hass, entry.entity_id) or ()}
+    # Each question waits for many seconds if there is no answer, and too many at once would keep the network busy.
+    limit = asyncio.Semaphore(_ASKED_AT_ONCE)
+
+    async def ask(device: Any) -> None:
+        async with limit:
+            await safe_read(device.basic_cluster, ["manufacturer"], allow_cache=False)
+
+    await asyncio.gather(*(ask(device) for device in devices.values() if (device.last_seen or 0) <= since))
 
 
 @callback
@@ -775,11 +810,13 @@ def _entries(hass: HomeAssistant, unique_id: str) -> list[er.RegistryEntry]:
 
 
 @callback
-def _mains_devices(hass: HomeAssistant, entity_id: str) -> list[Any]:
-    """The devices behind an entity of the running ZHA that are always awake: its own, or the members of its group."""
-    from homeassistant.components.zha.helpers import get_zha_gateway_proxy  # noqa: PLC0415
+def _mains_devices(hass: HomeAssistant, entity_id: str) -> list[Any] | None:
+    """The devices behind an entity that are always awake: its own, or the members of its group. None if ZHA does not have the entity, or does not run."""
+    from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
 
-    data = get_zha_gateway_proxy(hass).get_entity_reference(entity_id).entity_data
+    if (gateway := get_zha_data(hass).gateway_proxy) is None or (reference := gateway.get_entity_reference(entity_id)) is None:
+        return None
+    data = reference.entity_data
     devices = [member.device for member in data.group_proxy.group.members] if data.is_group_entity else [data.device_proxy.device]
     return [device for device in devices if device.is_mains_powered and not device.is_active_coordinator]
 

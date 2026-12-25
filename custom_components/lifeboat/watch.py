@@ -243,6 +243,8 @@ class Watcher:
             self._probe = None
         self.primary = primary
         self._safely(self.safety.heard)
+        # It has a new connection, so nobody waits for the result of a test any more.
+        self._end_test()
         self._radio_heard()
         self._notify()
         await self._async_save()
@@ -292,6 +294,8 @@ class Watcher:
         self._detector.goodbye(monotonic())
         self._heard = None
         self._safely(self.safety.heard)
+        # After a restart, its ZHA wants the radio before Lifeboat says hello.
+        self._end_test()
         self._notify()
 
     async def _async_tick(self, _now: datetime | None) -> None:
@@ -343,6 +347,12 @@ class Watcher:
         """Pass on a sign of life by the primary, which ends a takeover."""
         if self.radio is not None:
             self._safely(self.radio.heard, "The Zigbee takeover does not work")
+
+    @callback
+    def _end_test(self) -> None:
+        """End a test of the Zigbee takeover, if there is one."""
+        if self.radio is not None:
+            self._safely(self.radio.end_test, "The Zigbee takeover does not work")
 
     def _listened_to(self) -> tuple[Any, ...]:
         return self.status, self.visible_status, self.since, self.primary, tuple(self.shown)
