@@ -84,6 +84,8 @@ LOSS_REPORTED_AFTER: Final = 900
 
 # Why a device is not covered, as either role may have to say it.
 REASON_NO_MATTER: Final = "Matter is not running on the standby"
+REASON_NO_TEST: Final = "The standby could not test the device"
+REASON_NO_ANSWER: Final = "The standby got no answer from the device"
 REASON_UPDATE: Final = "Update Lifeboat on the standby"
 REASON_STARTING: Final = "Home Assistant is still starting on the standby"
 
@@ -142,6 +144,9 @@ RADIO_RELOAD_WITHIN: Final = 120
 # The takeover test, in seconds. The standby ends it before the primary gives up.
 ZIGBEE_TEST_LIMIT: Final = 300
 ZIGBEE_TEST_STANDBY_LIMIT: Final = 240
+# How often the standby looks who has answered, and how often it asks the devices that have not. The first time, ZHA has asked most of them by itself.
+ZIGBEE_TEST_LOOK: Final = 1
+ZIGBEE_TEST_ASK: Final = 10
 
 # The device classes of the binary sensors that are announced during an outage.
 SAFETY_CLASSES: Final = frozenset({"moisture", "smoke", "gas", "carbon_monoxide", "heat"})

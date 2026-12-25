@@ -1,28 +1,61 @@
 """Take over the primary's Zigbee radio while it is down, and let go of it at the first sign that it is back.
 
-The radio serves one controller, and each one resets it when it connects. ZHA connects again at once when it loses the radio, so with ZHA running on both servers neither would work. That is why ZHA is only enabled here in an outage, and disabled as soon as it loses the radio.
+The radio serves one controller, and each one resets it when it connects. ZHA connects again at once when it loses the radio, so with ZHA running on both servers neither would work. That is why ZHA is only enabled here in an outage, or in a test for which the primary has stopped its own, and disabled as soon as it loses the radio.
 """
 
 import asyncio
 import logging
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
 from time import monotonic
+from time import time as wall_time
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import HassJob, HomeAssistant, callback
+from homeassistant.const import ATTR_RESTORED
+from homeassistant.core import HassJob, HomeAssistant, callback, split_entity_id
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import DOMAIN, RADIO_CHECK_INTERVAL, RADIO_PAUSE, RADIO_PROBE, RADIO_REFUSED_WITHIN, RADIO_STOP_LIMIT, RADIO_TAKE_LIMIT
+from .const import (
+    DOMAIN,
+    RADIO_CHECK_INTERVAL,
+    RADIO_PAUSE,
+    RADIO_PROBE,
+    RADIO_REFUSED_WITHIN,
+    RADIO_STOP_LIMIT,
+    RADIO_TAKE_LIMIT,
+    REASON_NO_ANSWER,
+    ZIGBEE_TEST_ASK,
+    ZIGBEE_TEST_LOOK,
+    ZIGBEE_TEST_STANDBY_LIMIT,
+)
+from .naming import async_stays_disabled
 from .network import tcp_closed_after
 from .outage import Probe, Status
 from .takeover import Takeover
 from .watch import LifeboatConfigEntry, Primary, Watcher
-from .zigbee import REASON_OWN_ZHA, REASON_STUCK, ZHA, ZigbeeFailed, async_is_stopping, async_load_zha, async_release_network, async_stop_zha, async_why_unusable, async_zha_entries
+from .zigbee import (
+    REASON_OWN_ZHA,
+    REASON_STUCK,
+    ZHA,
+    RadioInUse,
+    ZigbeeFailed,
+    async_answered,
+    async_ask_silent,
+    async_is_stopping,
+    async_load_zha,
+    async_release_network,
+    async_stop_zha,
+    async_why_in_use,
+    async_why_unusable,
+    async_zha_entries,
+    async_zigbee_id,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +65,11 @@ _NO_ADDRESS: Final = "The address of the Zigbee radio cannot be read from the ZH
 _LOST: Final = "The connection to the Zigbee radio was lost"
 _TOO_SLOW: Final = f"ZHA did not start on the standby within {RADIO_TAKE_LIMIT // 60} minutes"
 _FAILED: Final = "The standby could not take over the Zigbee radio: see the log there"
+
+# Why there was no test, or how it ended.
+_NOT_NOW: Final = "The standby is using the Zigbee radio already, or is about to: try again in a few minutes"
+_ENDED: Final = "The standby has ended the test early, because the main server connected again or shut down, or because Lifeboat stops there"
+_NOT_READY: Final = "The standby was not ready to take over the Zigbee radio in time"
 
 
 class _NotAdmitted(Exception):
@@ -66,15 +104,19 @@ class Radio:
         # What the primary has done while the standby was off is not known, so its port has to stay closed for a while first.
         self._takeover = Takeover(monotonic(), losses=losses, given_up=given_up, must_wait=True)
         self._saved = losses, given_up
-        # Getting the radio, or finding out why it was lost.
-        self._attempt: asyncio.Task[None] | None = None
+        # Getting the radio, or finding out why it was lost, or a whole test.
+        self._attempt: asyncio.Task[Any] | None = None
+        self._testing = False
         self._letting_go: asyncio.Task[bool] | None = None
         # The radio is lost, but it is not known yet whether that was the primary. Only then the state machine learns of it.
         self._losing = False
+        # When the standby began to take the radio, on the wall clock. What ZHA has heard since then counts.
+        self._since = wall_time()
         self._stopped = False
-        # The reason that is in the log already, and whether an error of the checks is.
+        # The reason that is in the log already, and whether an error of the checks is, and one of noting the proof.
         self._logged: str | None = None
         self._failing = False
+        self._noting_fails = False
 
     @property
     def holding(self) -> bool:
@@ -132,12 +174,35 @@ class Radio:
         self._decide(probe)
         return is_away
 
+    async def async_test(self, entities: list[dict[str, Any]]) -> dict[str, str | None]:
+        """Take the radio although the primary is up, which has let go of it, see which devices answer, and let go of it again. Returns why an entity would not work from here, or None if it would, by the ID that the primary has for it. Nothing is switched. Raises ZigbeeFailed if there was no test or it was ended early, and RadioInUse if ZHA could not be stopped afterwards.
+
+        It is no outage, so the state machine learns nothing of it: a failure is only in the result, and there is no second attempt.
+        """
+        if self._stopped or self._is_wanted() or self.is_busy or self._is_enabled():
+            raise ZigbeeFailed(_NOT_NOW)
+        attempt = self._attempt = self.entry.async_create_background_task(self.hass, self._async_test(entities), f"{DOMAIN} takeover test")
+        await asyncio.wait([attempt])
+        if attempt.cancelled():
+            raise ZigbeeFailed(_ENDED)
+        results, in_use = attempt.result()
+        await self._async_note_results(entities, results)
+        if in_use is not None:
+            raise RadioInUse(in_use)
+        return results
+
+    @callback
+    def end_test(self) -> None:
+        """Let go of the radio if this is only a test, because the primary is about to use it."""
+        if self._testing:
+            self._let_go()
+
     @callback
     def heard(self) -> None:
-        """The primary has spoken, so whatever happened in this outage is over."""
+        """The primary has spoken, so whatever happened in this outage is over. A test goes on, because the primary is up all the time then."""
         self._takeover.heard(monotonic())
         self._logged = None
-        if self._is_enabled() or _running(self._attempt):
+        if not self._testing and (self._is_enabled() or _running(self._attempt)):
             self._let_go()
         else:
             # The next outage needs its own quiet time, also if the last one ended with a loss.
@@ -189,6 +254,8 @@ class Radio:
             probe = await self._async_look(primary)
         if not self._stopped and primary == self._watcher.primary:
             self._decide(probe)
+        if self.holding:
+            await self._async_note_proof()
 
     async def _async_look(self, primary: Primary) -> Probe:
         """See whether the primary answers, and if not, whether that means anything. An answer is enough: its ZHA starts a few seconds later, and a router that is away takes that long to say nothing."""
@@ -200,6 +267,14 @@ class Radio:
     def _decide(self, probe: Probe | None) -> None:
         """Take the radio, let go of it, or leave everything as it is. Nothing in here waits, so that two looks at the same time do not lead to two attempts."""
         wanted, enabled = self._is_wanted(), self._is_enabled()
+        if self._testing:
+            if probe is not None:
+                # Only so that it learns of the primary's port and of the time.
+                self._takeover.may_take(monotonic(), down=False, port_open=probe.primary_port_open, router_ok=probe.router_ok)
+            if wanted:
+                # The primary has gone down in the middle of the test. Once ZHA has stopped, this is an outage like any other.
+                self._attempt.cancel()
+            return
         if enabled or _running(self._attempt):
             if not wanted or probe is None or probe.primary_port_open:
                 self._let_go()
@@ -221,8 +296,131 @@ class Radio:
         if may:
             self._try()
 
+    async def _async_test(self, entities: list[dict[str, Any]]) -> tuple[dict[str, str | None], str | None]:
+        """The test itself. Returns the results, and why ZHA may still be using the radio, or None."""
+        self._testing = True
+        try:
+            try:
+                results = await self._async_who_answers(entities)
+            finally:
+                # Also if this is canceled. The primary starts its ZHA as soon as it has the answer.
+                in_use = await async_why_in_use(async_stop_zha(self.hass))
+        finally:
+            self._testing = False
+        return results, in_use
+
+    async def _async_who_answers(self, entities: list[dict[str, Any]]) -> dict[str, str | None]:
+        """Run ZHA until everything has answered, or the time is up."""
+        results: dict[str, str | None] = {}
+        waiting: dict[str, er.RegistryEntry] = {}
+        for wanted in entities:
+            entity_id = wanted["entity_id"]
+            if (entry := self._entity(wanted)) is None:
+                results[entity_id] = f"The standby does not have {entity_id}"
+            elif async_stays_disabled(self.hass, entry):
+                results[entity_id] = f"Disabled on the standby: {entry.entity_id}"
+            else:
+                waiting[entity_id] = entry
+        if not waiting:
+            return results
+        since = self._start_of_proof()
+        reason = _NOT_READY
+        try:
+            async with asyncio.timeout(ZIGBEE_TEST_STANDBY_LIMIT):
+                zha = await self._async_take()
+                reason = REASON_NO_ANSWER
+                await self._async_wait_for(zha, waiting, results, since)
+        except TimeoutError:
+            pass
+        except (_NotAdmitted, _Lost) as err:
+            reason = str(err)
+        except Exception:
+            _LOGGER.exception("Could not test whether the standby can take over the Zigbee radio")
+            reason = _FAILED
+        for entity_id, entry in waiting.items():
+            state = self.hass.states.get(entry.entity_id)
+            # Home Assistant marks what only the registry knows. If ZHA is not running, that goes for everything.
+            is_missing = reason == REASON_NO_ANSWER and (state is None or state.attributes.get(ATTR_RESTORED))
+            results[entity_id] = f"The standby does not have {entity_id}" if is_missing else reason
+        return results
+
+    async def _async_wait_for(self, zha: ConfigEntry, waiting: dict[str, er.RegistryEntry], results: dict[str, str | None], since: float) -> None:
+        """Move the entities from what is waited for to the results as they answer, and return once all have. Raises _Lost if ZHA loses the radio."""
+        lost = asyncio.Event()
+
+        @callback
+        def changed() -> None:
+            if zha.state is not ConfigEntryState.LOADED:
+                # It is being reloaded, and would connect again unless this ends the test before it has stopped.
+                lost.set()
+
+        stop_following = zha.async_on_state_change(changed)
+        asking: asyncio.Task[None] | None = None
+        ask_at = monotonic() + ZIGBEE_TEST_ASK
+        try:
+            while True:
+                for entity_id in [entity_id for entity_id, entry in waiting.items() if async_answered(self.hass, entry.unique_id, since)]:
+                    del waiting[entity_id]
+                    results[entity_id] = None
+                if not waiting:
+                    return
+                if monotonic() >= ask_at and not _running(asking):
+                    asking = self.hass.async_create_background_task(async_ask_silent(self.hass, {entry.unique_id for entry in waiting.values()}, since), f"{DOMAIN} ask Zigbee devices")
+                    ask_at = monotonic() + ZIGBEE_TEST_ASK
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(ZIGBEE_TEST_LOOK):
+                        await lost.wait()
+                if lost.is_set():
+                    raise _Lost(_LOST)
+        finally:
+            stop_following()
+            if asking is not None:
+                asking.cancel()
+
+    async def _async_note_results(self, entities: list[dict[str, Any]], results: dict[str, str | None]) -> None:
+        """Note which of the tested devices work with the standby, and forget it of those that did not this time."""
+        works: dict[str, bool] = {}
+        for wanted in entities:
+            if (entry := self._entity(wanted)) is not None:
+                device = async_zigbee_id(self.hass, entry)
+                works[device] = works.get(device, True) and results[wanted["entity_id"]] is None
+        if (record := self._watcher.zigbee) is not None:
+            proven = {device: when for device, when in record.proven.items() if device not in works}
+            await self._watcher.async_set_zigbee(replace(record, proven=proven | {device: wall_time() for device, worked in works.items() if worked}))
+
+    @callback
+    def _entity(self, wanted: dict[str, Any]) -> er.RegistryEntry | None:
+        """The entity here that the primary names like this."""
+        entities = er.async_get(self.hass)
+        return entities.async_get(entities.async_get_entity_id(split_entity_id(wanted["entity_id"])[0], ZHA, wanted["key"]) or "")
+
+    async def _async_note_proof(self) -> None:
+        """Note which of the devices on the page work with the standby, each once in a takeover. That is as good as a test."""
+        entities = er.async_get(self.hass)
+        by_device: dict[str, list[str]] = {}
+        try:
+            for entity_id in self._watcher.shown:
+                if (entry := entities.async_get(entity_id)) is not None and entry.platform == ZHA:
+                    by_device.setdefault(async_zigbee_id(self.hass, entry), []).append(entry.unique_id)
+            record = self._watcher.zigbee
+            answered = [device for device, unique_ids in by_device.items() if record.proven.get(device, 0) < self._since and all(async_answered(self.hass, unique_id, self._since) for unique_id in unique_ids)]
+        except Exception:
+            # Of any type: a later ZHA may have these things elsewhere.
+            if not self._noting_fails:
+                _LOGGER.exception("Could not note which Zigbee devices work with the standby")
+            self._noting_fails = True
+            return
+        if answered:
+            await self._watcher.async_set_zigbee(replace(record, proven=record.proven | dict.fromkeys(answered, wall_time())))
+
+    @callback
+    def _start_of_proof(self) -> float:
+        """What a device says from now on counts. By the primary's clock, that can be later than now, and the copy has when that heard from the devices."""
+        return max(wall_time(), self._watcher.zigbee.made if self._watcher.zigbee else 0)
+
     @callback
     def _try(self) -> None:
+        self._since = self._start_of_proof()
         self._attempt = self.entry.async_create_background_task(self.hass, self._async_attempt(), f"{DOMAIN} takeover")
 
     async def _async_attempt(self) -> None:
@@ -313,6 +511,9 @@ class Radio:
             raise _NotAdmitted(REASON_STUCK)
         await self._async_probe(entry)
         await asyncio.sleep(RADIO_PAUSE)
+        if self._testing:
+            # The primary is up, but its ZHA is not running.
+            return
         primary = self._watcher.primary
         probe = await self._async_look(primary) if self._is_wanted() else None
         if probe is None or probe.primary_port_open or not probe.router_ok or not self._is_wanted() or primary != self._watcher.primary:

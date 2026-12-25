@@ -152,6 +152,8 @@ class FakeRadio:
         self.open: list[Connection] = []
         # When a controller has connected, and which one. Lifeboat's silent probe is none, because it disturbs nobody.
         self.connections: list[tuple[float, str]] = []
+        # How often somebody has come while another one was still connected.
+        self.clashes = 0
         # When there was a silent probe.
         self.probes: list[float] = []
         # How long the radio needs to be ready after a reset.
@@ -193,6 +195,7 @@ class FakeRadio:
 
     def connect(self, who: str) -> Connection:
         """Connect as the TCP server of the radio has it."""
+        self.clashes += bool(self.open)
         if self.open and self.second == "refuse":
             raise ConnectionRefusedError
         if self.second == "drop_first":
@@ -221,6 +224,7 @@ class FakeRadio:
         """In place of asyncio.open_connection, which Lifeboat uses to see whether the radio lets it in. ZHA has ways of its own."""
         assert (host, port) == (RADIO, PORT)
         self.probes.append(self._now())
+        self.clashes += bool(self.open)
         if isinstance(self.probed, OSError):
             raise self.probed
         if self.open and self.second == "refuse":
@@ -372,6 +376,15 @@ class FakePrimary:
         for task in (self._booting, self._zha, self._lifeboat):
             if task is not None:
                 task.cancel()
+
+    def release(self) -> None:
+        """Its ZHA is unloaded, while everything else goes on."""
+        self._zha.cancel()
+        self._connection.close()
+
+    def resume(self) -> None:
+        """Its ZHA is set up again."""
+        self._zha = asyncio.create_task(self._run_zha())
 
     async def greet(self) -> None:
         if (watcher := self._watcher()) is not None and self.seen:

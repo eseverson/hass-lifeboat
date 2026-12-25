@@ -8,7 +8,7 @@ import logging
 import os
 import sqlite3
 import zlib
-from collections.abc import Iterable
+from collections.abc import Awaitable, Collection, Iterable, Mapping
 from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from ipaddress import ip_address
@@ -20,14 +20,17 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryDisabler, ConfigEntryState, UnknownEntry
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
 from homeassistant.requirements import async_get_integration_with_requirements
 from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
 
-from .const import CONF_ADDRESS, DOMAIN, SETUP_TIMEOUT
+from .const import CONF_ADDRESS, DOMAIN, RADIO_FREE_LIMIT, RADIO_TAKE_LIMIT, SETUP_TIMEOUT
 from .watch import Watcher, ZigbeeRecord, async_get_watcher
 
 # ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
@@ -38,6 +41,9 @@ ZHA: Final = "zha"
 
 REASON_OWN_ZHA: Final = "The standby has a Zigbee integration of its own, which Lifeboat leaves alone"
 REASON_STUCK: Final = "ZHA could not be stopped on the standby, and may still be using the Zigbee radio: restart Home Assistant there"
+# Why the standby may still be using the Zigbee radio, for the user of the primary.
+REASON_ZHA_RUNS: Final = "ZHA, Home Assistant's Zigbee integration, could not be stopped on the standby: see the log there, or restart Home Assistant there"
+REASON_ZHA_SLOW: Final = f"ZHA, Home Assistant's Zigbee integration, has not stopped on the standby within {RADIO_FREE_LIMIT} seconds"
 
 # Why the primary cannot share its network.
 _PLUGGED_IN: Final = "The Zigbee radio is plugged into this server, where the standby cannot reach it"
@@ -72,6 +78,9 @@ _LOGS: Final = ("-wal", "-shm")
 # The states of an entry in which ZHA may use the radio.
 _MAY_USE_RADIO: Final = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS, ConfigEntryState.FAILED_UNLOAD)
 
+# How many devices are asked at the same time.
+_ASKED_AT_ONCE: Final = 4
+
 # How often ZHA is disabled in a row, if something enables it again each time while it stops.
 _STOP_TRIES: Final = 5
 
@@ -85,9 +94,16 @@ _REPORTED: HassKey[bool] = HassKey("lifeboat_zigbee_reported")
 _STOPPING: HassKey[asyncio.Task[bool]] = HassKey("lifeboat_zigbee_stopping")
 _ENABLED_AGAIN: HassKey[bool] = HassKey("lifeboat_zigbee_enabled_again")
 
+# This server's ZHA while it is stopped for a test. It outlasts Lifeboat's entry, which can be reloaded meanwhile.
+_PAUSED: HassKey[PausedZHA] = HassKey("lifeboat_zigbee_paused")
+
 
 class ZigbeeFailed(Exception):
     """Something about the Zigbee network could not be done. The text is for the user and never quotes what was sent, which contains the key of the network."""
+
+
+class RadioInUse(ZigbeeFailed):
+    """ZHA could not be stopped on the standby, so the primary may not get the radio."""
 
 
 class NetworkInUse(ZigbeeFailed):
@@ -456,6 +472,71 @@ def async_reload_once_waiting(hass: HomeAssistant, limit: float) -> CALLBACK_TYP
     return stop
 
 
+@callback
+def async_why_not_handed_over(hass: HomeAssistant) -> str | None:
+    """Why the standby cannot have this server's Zigbee radio for a while, or None if nothing speaks against it."""
+    return async_why_not_shared(hass) or (_NOT_RUNNING if _running_entry(hass) is None else None)
+
+
+class PausedZHA:
+    """This server's ZHA, stopped so that the standby can have the radio. It is only unloaded, not disabled, so that Home Assistant starts it as usual after a restart. When the time is up it is set up again, whatever has become of the standby and of Lifeboat by then."""
+
+    def __init__(self, hass: HomeAssistant, limit: float) -> None:
+        """Start the clock. ZHA has to be running."""
+        self._hass = hass
+        self._entry = _running_entry(hass)
+        self._until = hass.loop.time() + limit
+        # Whether ZHA is being started again, or has been.
+        self.is_over = False
+        self._is_back = asyncio.Event()
+        # Before ZHA is stopped, so that nothing can keep it from coming back.
+        self._cancel = async_call_later(hass, limit, self.start)
+        hass.data[_PAUSED] = self
+
+    @property
+    def left(self) -> float:
+        """How long it can stay stopped, in seconds."""
+        return max(0, self._until - self._hass.loop.time())
+
+    async def async_stop(self) -> bool:
+        """Unload ZHA, and return whether it has stopped. If it has not, Home Assistant cannot start it again either. Whoever stops waiting for this does not end it."""
+        return await asyncio.shield(self._hass.async_create_task(self._hass.config_entries.async_unload(self._entry.entry_id), f"{DOMAIN} stop ZHA"))
+
+    @callback
+    def start(self, *_: Any) -> None:
+        """Start ZHA again, but only once: what becomes of it after that is up to the user."""
+        if not self.is_over:
+            self.is_over = True
+            self._cancel()
+            self._hass.async_create_task(self._async_start(), f"{DOMAIN} start ZHA")
+
+    async def _async_start(self) -> None:
+        entry = self._entry
+        try:
+            # It may not have stopped yet.
+            async with entry.setup_lock:
+                pass
+            is_there = self._hass.config_entries.async_get_entry(entry.entry_id) is entry
+            # The user may have deleted it in the meantime, or started it already. If it is disabled by now, Home Assistant leaves it alone.
+            if is_there and entry.state is ConfigEntryState.NOT_LOADED and self._hass.is_running:
+                await self._hass.config_entries.async_setup(entry.entry_id)
+        finally:
+            self._is_back.set()
+
+    async def async_wait(self) -> None:
+        """Wait until ZHA has started again, or has at least tried, after which Home Assistant goes on trying."""
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self.left + RADIO_TAKE_LIMIT):
+                await self._is_back.wait()
+
+
+@callback
+def async_resume_zha(hass: HomeAssistant) -> None:
+    """Start this server's ZHA if it is stopped for the standby, which does not need the radio any more."""
+    if (paused := hass.data.get(_PAUSED)) is not None:
+        paused.start()
+
+
 # On the standby.
 
 
@@ -536,6 +617,15 @@ def async_stop_zha(hass: HomeAssistant) -> asyncio.Task[bool]:
     if not async_is_stopping(hass):
         hass.data[_STOPPING] = hass.async_create_task(_async_stop_zha(hass), f"{DOMAIN} stop ZHA")
     return hass.data[_STOPPING]
+
+
+async def async_why_in_use(stopping: Awaitable[bool]) -> str | None:
+    """Wait until ZHA has stopped, which goes on if that takes too long, and return why it may still be using the radio, or None."""
+    try:
+        async with asyncio.timeout(RADIO_FREE_LIMIT):
+            return None if await asyncio.shield(stopping) else REASON_ZHA_RUNS
+    except TimeoutError:
+        return REASON_ZHA_SLOW
 
 
 async def _async_stop_zha(hass: HomeAssistant) -> bool:
@@ -674,6 +764,8 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
                 await watcher.async_set_zigbee(before and replace(watcher.zigbee, copies=before.copies))
                 await _async_put_back(hass, aside, database)
             raise
+        # The devices have been paired with this network, and what stands before the radio has let the standby in.
+        is_same = entry is not None and entry.entry_id == shared.entry_id and (entry.unique_id, _radio(entry.data)) == (shared.unique_id, _radio(shared.data))
         if entry is not None and entry.entry_id == shared.entry_id:
             hass.config_entries.async_update_entry(
                 entry, title=shared.title, unique_id=shared.unique_id, version=shared.version, minor_version=shared.minor_version, data=shared.data, options=shared.options
@@ -687,7 +779,7 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
     # Read again, because it can have changed meanwhile. What it says about another network does not apply to this one.
     if (record := watcher.zigbee) is None or record.entry_id != shared.entry_id:
         record = ZigbeeRecord(shared.entry_id, shared.made)
-    await watcher.async_set_zigbee(replace(record, made=shared.made, copies=_recorded(hass, [database, *left])))
+    await watcher.async_set_zigbee(replace(record, made=shared.made, proven=record.proven if is_same else {}, copies=_recorded(hass, [database, *left])))
     if entry is None:
         await hass.config_entries.async_add(
             ConfigEntry(
@@ -707,6 +799,12 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
                 subentries_data=(),
             )
         )
+
+
+def _radio(data: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Which radio an entry of ZHA's is for."""
+    device = data.get("device")
+    return data.get("radio_type"), device.get("path") if isinstance(device, Mapping) else device
 
 
 async def _async_set_aside(hass: HomeAssistant, database: Path) -> Path | None:
@@ -739,6 +837,56 @@ async def async_why_unusable(hass: HomeAssistant) -> str | None:
         watcher = async_get_watcher(hass, starting=True)
         copies = _copies(hass, watcher) if watcher is not None and watcher.zigbee is not None else []
         return await hass.async_add_executor_job(_why_not_copy, database, newest, copies)
+
+
+@callback
+def async_zigbee_id(hass: HomeAssistant, entry: er.RegistryEntry) -> str:
+    """What identifies the device or the group of an entity in the Zigbee network, also after the device has left it and come back."""
+    device = dr.async_get(hass).async_get(entry.device_id) if entry.device_id else None
+    return next((identifier for domain, identifier in sorted(device.identifiers) if domain == ZHA), entry.unique_id) if device else entry.unique_id
+
+
+@callback
+def async_answered(hass: HomeAssistant, unique_id: str, since: float) -> bool:
+    """Whether ZHA has heard from what is behind an entity since that time, on the wall clock. An entity alone does not tell: ZHA takes a device for available for hours after it last spoke, and a group always. What runs on a battery sleeps, so that has to do for it."""
+    entries = _entries(hass, unique_id)
+    if not entries or any((state := hass.states.get(entry.entity_id)) is None or state.state == STATE_UNAVAILABLE for entry in entries):
+        return False
+    behind = [_mains_devices(hass, entry.entity_id) for entry in entries]
+    return None not in behind and all((device.last_seen or 0) > since for devices in behind for device in devices)
+
+
+async def async_ask_silent(hass: HomeAssistant, unique_ids: Collection[str], since: float) -> None:
+    """Ask the devices behind these entities for their manufacturer if they are always awake and ZHA has not heard from them since that time. ZHA only does that once, after its start, and the user can have turned it off. Nothing is written or switched. Who answers shows in async_answered()."""
+    from zha.application.helpers import safe_read  # noqa: PLC0415
+
+    devices = {device.ieee: device for unique_id in unique_ids for entry in _entries(hass, unique_id) for device in _mains_devices(hass, entry.entity_id) or ()}
+    # Each question waits for many seconds if there is no answer, and too many at once would keep the network busy.
+    limit = asyncio.Semaphore(_ASKED_AT_ONCE)
+
+    async def ask(device: Any) -> None:
+        async with limit:
+            await safe_read(device.basic_cluster, ["manufacturer"], allow_cache=False)
+
+    await asyncio.gather(*(ask(device) for device in devices.values() if (device.last_seen or 0) <= since))
+
+
+@callback
+def _entries(hass: HomeAssistant, unique_id: str) -> list[er.RegistryEntry]:
+    """The entities with a unique ID. It is only unique within each domain."""
+    return [entry for entry in er.async_get(hass).entities.values() if entry.platform == ZHA and entry.unique_id == unique_id and not entry.disabled]
+
+
+@callback
+def _mains_devices(hass: HomeAssistant, entity_id: str) -> list[Any] | None:
+    """The devices behind an entity that are always awake: its own, or the members of its group. None if ZHA does not have the entity, or does not run."""
+    from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
+
+    if (gateway := get_zha_data(hass).gateway_proxy) is None or (reference := gateway.get_entity_reference(entity_id)) is None:
+        return None
+    data = reference.entity_data
+    devices = [member.device for member in data.group_proxy.group.members] if data.is_group_entity else [data.device_proxy.device]
+    return [device for device in devices if device.is_mains_powered and not device.is_active_coordinator]
 
 
 async def async_release_network(hass: HomeAssistant, watcher: Watcher) -> None:

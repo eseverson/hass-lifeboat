@@ -42,9 +42,11 @@ class Household:
         self.absent: set[str] = set()
         # Whether the standby has a copy of the Zigbee network, and with it the entry that its devices are registered for.
         self.has_zigbee = False
+        # Whether a takeover of the Zigbee radio has worked there.
+        self.is_proven = False
         # How much time has passed with later(), in seconds, for a test that gives the code a clock.
         self.passed = 0.0
-        commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "prepare_zigbee": self._prepare_zigbee, "release_zigbee": self._release_zigbee, "describe": self._describe, "test": self._test}
+        commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "prepare_zigbee": self._prepare_zigbee, "release_zigbee": self._release_zigbee, "test_zigbee_takeover": self._test_takeover, "describe": self._describe, "test": self._test}
         server.replies.update({f"lifeboat/{command}": reply for command, reply in commands.items()})
 
     @property
@@ -104,11 +106,12 @@ class Household:
         await self.pauses.end()
         await until(lambda: self.entry.runtime_data.link.connected)
 
-    async def later(self, seconds: float) -> None:
-        """Let time pass, and give what was due then a moment to finish."""
+    async def later(self, seconds: float, *, settle: bool = True) -> None:
+        """Let time pass, and give what was due then a moment to finish. While an action runs, nothing settles until it ends."""
         self.passed += seconds
         async_fire_time_changed(self.hass, dt_util.utcnow() + timedelta(seconds=seconds))
-        await self.hass.async_block_till_done()
+        if settle:
+            await self.hass.async_block_till_done()
         await asyncio.sleep(0.05)
 
     def sent(self, command: str) -> list[dict[str, Any]]:
@@ -167,6 +170,10 @@ class Household:
         self.has_zigbee = False
         return {}
 
+    def _test_takeover(self, message: dict[str, Any]) -> dict[str, Any]:
+        self.is_proven = True
+        return {"results": {entity["entity_id"]: None for entity in message["entities"]}}
+
     @property
     def _matter_runs(self) -> bool:
         return self.server.replies["lifeboat/hello"]["matter_fabric"] is not None
@@ -190,7 +197,7 @@ class Household:
         return {"missing": missing, "unchecked": unchecked}
 
     def _test(self, message: dict[str, Any]) -> dict[str, Any]:
-        result = {"evidence": "live" if message["kind"] == Kind.MATTER else "mirrored"}
+        result = {"evidence": {Kind.MATTER: "live", Kind.ZHA: "prepared"}.get(message["kind"], "mirrored")}
         reason = self._why_not(message)
         return {"ok": False, **result, "reason": reason} if reason else {"ok": True, **result, "confirmed": [entity["entity_id"] for entity in message.get("entities", ())]}
 
@@ -205,4 +212,6 @@ class Household:
                 return f"The standby does not have {entity['entity_id']}"
             if entity["entity_id"] not in self.page:
                 return f"Not on the standby's page: {entity['entity_id']}"
+        if message["kind"] == Kind.ZHA and not self.is_proven:
+            return "Run the Zigbee takeover test"
         return None

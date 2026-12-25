@@ -7,3 +7,4 @@ remove_orphaned_pairing:
           integration: matter
 retry_zigbee_takeover:
 send_test_alert:
+test_zigbee_takeover:

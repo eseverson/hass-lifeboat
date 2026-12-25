@@ -238,6 +238,13 @@ def async_entities_of(hass: HomeAssistant, kind: str, refs: Collection[str]) -> 
     return sorted((entry for entry in er.async_get(hass).entities.values() if entry.platform == kind and _belongs(entry, refs, fabric)), key=lambda entry: entry.entity_id)
 
 
+@callback
+def async_stays_disabled(hass: HomeAssistant, entry: er.RegistryEntry) -> bool:
+    """Whether an entity would not work either once its config entry is enabled, because it or its device is disabled for another reason."""
+    device = dr.async_get(hass).async_get(entry.device_id) if entry.device_id else None
+    return entry.disabled_by not in (None, er.RegistryEntryDisabler.CONFIG_ENTRY) or (device is not None and device.disabled_by not in (None, dr.DeviceEntryDisabler.CONFIG_ENTRY))
+
+
 def _belongs(entry: er.RegistryEntry, refs: Collection[str], fabric: str | None) -> bool:
     """Whether an entity of this instance is of a device that the primary refers to like this. Without a fabric, Matter is not running and only the node counts."""
     if entry.platform in ENTRY_KINDS:
