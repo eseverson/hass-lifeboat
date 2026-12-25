@@ -160,6 +160,12 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         # The unique IDs of the labeled Zigbee safety sensors by entity ID, and those that were on in the last copy.
         self._safety_sensors: dict[str, str] = {}
         self._alarms_sent: list[str] = []
+        # Held during a command to the standby about the Zigbee network or its radio.
+        self._zigbee_call = asyncio.Lock()
+        # Why the standby may still be using the radio, and what cancels the next question about that, and the wait for this server's ZHA.
+        self._radio_problem: str | None = None
+        self._cancel_ask: CALLBACK_TYPE | None = None
+        self._cancel_reload: CALLBACK_TYPE | None = None
         # The label whose absence releases a device.
         self._label: Label | None = None
         # What had that label, as registry IDs by device ID. It tells a part that is missing from one whose label was taken off.
@@ -175,7 +181,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         # Held by whatever changes pairings or records.
         self._lock = asyncio.Lock()
         self._due = False
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
         self._failures: dict[str, int] = {}
         # Devices waiting to be paired again after a failure, with what cancels the wait.
         self._waiting: dict[str, CALLBACK_TYPE] = {}
@@ -199,6 +205,8 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
             self._label = self._read_label(data.get("label"))
             self._carriers = data.get("carriers", {})
             self._network = load_network(data.get("zigbee"))
+        # Before the run that a connection starts, because that can send a copy, which takes the standby minutes.
+        self.entry.async_on_unload(self.link.on_connected(self._async_ask_for_radio))
         self.entry.async_on_unload(self.link.on_connected(self._async_describe_anew))
         for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
             self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
@@ -230,7 +238,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
     def halt(self) -> None:
         """Start nothing any more, and cancel what is running. A pairing in flight goes on at the standby, and is found there the next time."""
         self._stopped = True
-        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe, self._cancel_copy, self._cancel_retry):
+        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe, self._cancel_copy, self._cancel_retry, self._cancel_ask, self._cancel_reload):
             if cancel is not None:
                 cancel()
         for task in self._tasks:
@@ -282,7 +290,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
             self._run_in_background(self.reconcile())
 
     @callback
-    def _run_in_background(self, job: Coroutine[Any, Any, None]) -> None:
+    def _run_in_background(self, job: Coroutine[Any, Any, Any]) -> None:
         task = self.entry.async_create_background_task(self.hass, job, f"{DOMAIN} keeper")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)

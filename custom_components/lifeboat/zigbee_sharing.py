@@ -1,5 +1,6 @@
 """The keeper's part for Zigbee: have the standby keep a copy of the network for as long as a Zigbee device has the label."""
 
+import asyncio
 import logging
 from abc import ABC, abstractmethod
 from collections import deque
@@ -18,6 +19,9 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 
 from .const import (
     ENTRY_TIMEOUT,
+    RADIO_ASK_AGAIN,
+    RADIO_FREE_TIMEOUT,
+    RADIO_RELOAD_WITHIN,
     REASON_UPDATE,
     RETRY_AFTER,
     ZIGBEE_CHANGE_COPIES,
@@ -32,7 +36,7 @@ from .entry_sharing import REASON_NOT_CONNECTED
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter_sharing import REASON_UNEXPECTED, Refused
 from .plan import Adopted, Kind, Target, safety_class
-from .zigbee import ZigbeeFailed, async_fingerprint, async_make_copy, async_why_not_shared
+from .zigbee import ZigbeeFailed, async_fingerprint, async_make_copy, async_reload_once_waiting, async_why_not_shared
 
 if TYPE_CHECKING:
     from .keeper import PrimaryConfigEntry
@@ -40,6 +44,10 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 NOT_RELEASED_ISSUE: Final = "zigbee_not_released"
+RADIO_ISSUE: Final = "zigbee_radio_not_free"
+
+# The errors of a standby that cannot have the radio: a version without Zigbee, one that the link does not talk to, and a server that is no standby.
+_WITHOUT_RADIO: Final = ("unknown_command", "protocol", "not_standby")
 
 REASON_TOO_LARGE: Final = "The Zigbee network is too large to be copied to the standby"
 
@@ -95,12 +103,16 @@ class ZigbeeSharing(ABC):
     _fingerprint: str | None
     _safety_sensors: dict[str, str]
     _alarms_sent: list[str]
+    _zigbee_call: asyncio.Lock
+    _radio_problem: str | None
+    _cancel_ask: CALLBACK_TYPE | None
+    _cancel_reload: CALLBACK_TYPE | None
 
     @abstractmethod
     def _follow_up(self) -> None: ...
 
     @abstractmethod
-    def _run_in_background(self, job: Coroutine[Any, Any, None]) -> None: ...
+    def _run_in_background(self, job: Coroutine[Any, Any, Any]) -> None: ...
 
     @abstractmethod
     async def _copy_again(self) -> None: ...
@@ -119,6 +131,52 @@ class ZigbeeSharing(ABC):
 
     @abstractmethod
     def _clear_issue(self, issue_id: str) -> None: ...
+
+    # Taking the radio back.
+
+    @callback
+    def _async_ask_for_radio(self, *_: Any) -> None:
+        if not self._stopped:
+            self._run_in_background(self._take_radio_back())
+
+    async def _take_radio_back(self) -> str | None:
+        """Have the standby let go of the Zigbee radio, which it may have taken in an outage, and start this server's own ZHA if that is waiting for it. Returns why the standby may still be using the radio, or None.
+
+        It does not wait for the keeper's lock, because a copy that is being made holds that for long. The standby still gets one command about Zigbee after the other.
+        """
+        async with self._zigbee_call:
+            for cancel in (self._cancel_ask, self._cancel_reload):
+                if cancel is not None:
+                    cancel()
+            self._cancel_ask = self._cancel_reload = None
+            try:
+                reply = await self.link.call("lifeboat/free_radio", timeout=RADIO_FREE_TIMEOUT)
+            except (StandbyUnavailable, StandbyError) as err:
+                return self._note_radio_in_use(err)
+            self._radio_problem = None
+            self._clear_issue(RADIO_ISSUE)
+            if reply.get("held"):
+                _LOGGER.info("The standby has let go of the Zigbee radio")
+            self._cancel_reload = async_reload_once_waiting(self.hass, RADIO_RELOAD_WITHIN)
+            return None
+
+    @callback
+    def _note_radio_in_use(self, err: StandbyUnavailable | StandbyError) -> str | None:
+        """Show why the standby may still be using the radio, and ask again soon. Meanwhile, ZHA goes on trying by itself."""
+        if isinstance(err, StandbyError) and err.code in _WITHOUT_RADIO:
+            self._radio_problem = None
+            self._clear_issue(RADIO_ISSUE)
+            return None
+        reason = describe_error(err)
+        if not self.link.connected:
+            # The next connection asks again, and Repairs already shows a standby that stays away.
+            return reason
+        if reason != self._radio_problem:
+            _LOGGER.warning("The standby may still be using the Zigbee radio: %s", reason)
+        self._radio_problem = reason
+        self._raise_issue(RADIO_ISSUE, RADIO_ISSUE, {"reason": reason})
+        self._cancel_ask = async_call_later(self.hass, RADIO_ASK_AGAIN, self._async_ask_for_radio)
+        return reason
 
     # When to make a copy.
 
@@ -305,21 +363,25 @@ class ZigbeeSharing(ABC):
         shared = await async_make_copy(self.hass, alarms)
         if len(shared.token) > ZIGBEE_COPY_MAX:
             raise Refused(REASON_TOO_LARGE)
-        before = self._network
-        # First, because the standby can have the copy even if its reply never arrives.
-        self._network = NetworkRecord(shared.entry_id)
-        await self._async_save()
-        self._copy_sent = monotonic()
-        if is_change:
-            self._change_copies.append(self._copy_sent)
-        try:
-            await self.link.call("lifeboat/prepare_zigbee", timeout=ENTRY_TIMEOUT, **shared.as_fields())
-        except StandbyError as err:
-            if err.code == "unknown_command":
-                # It has not looked at what was sent, and once it is updated, it gets a copy as soon as it connects.
-                self._network, self._copy_sent = before, None
-                raise Refused(REASON_UPDATE) from None
-            raise
+        async with self._zigbee_call:
+            if not self.link.connected:
+                # Lost while this waited. What was not sent does not count, so the next connection gets a copy at once.
+                raise StandbyUnavailable(REASON_NOT_CONNECTED)
+            before = self._network
+            # First, because the standby can have the copy even if its reply never arrives.
+            self._network = NetworkRecord(shared.entry_id)
+            await self._async_save()
+            self._copy_sent = monotonic()
+            if is_change:
+                self._change_copies.append(self._copy_sent)
+            try:
+                await self.link.call("lifeboat/prepare_zigbee", timeout=ENTRY_TIMEOUT, **shared.as_fields())
+            except StandbyError as err:
+                if err.code == "unknown_command":
+                    # It has not looked at what was sent, and once it is updated, it gets a copy as soon as it connects.
+                    self._network, self._copy_sent = before, None
+                    raise Refused(REASON_UPDATE) from None
+                raise
         self.zigbee_copied = shared.made
         self._alarms_sent = alarms
 
@@ -328,7 +390,8 @@ class ZigbeeSharing(ABC):
         self.zigbee_copied = None
         try:
             # As long as for a copy: the standby finishes one that it is storing, and Home Assistant loads ZHA to delete the entry, which can include installing it. One that is not that far yet, the standby refuses from now on.
-            await self.link.call("lifeboat/release_zigbee", timeout=ENTRY_TIMEOUT)
+            async with self._zigbee_call:
+                await self.link.call("lifeboat/release_zigbee", timeout=ENTRY_TIMEOUT)
         except (StandbyUnavailable, StandbyError) as err:
             if self._network_problem != (reason := describe_error(err)):
                 _LOGGER.warning("The standby may still have a copy of the Zigbee network: %s", reason)

@@ -22,7 +22,7 @@ from .network import tcp_closed_after
 from .outage import Probe, Status
 from .takeover import Takeover
 from .watch import LifeboatConfigEntry, Primary, Watcher
-from .zigbee import REASON_OWN_ZHA, ZHA, ZigbeeFailed, _async_load, _entries, async_release_network, async_why_unusable
+from .zigbee import REASON_OWN_ZHA, ZHA, ZigbeeFailed, async_load_zha, async_release_network, async_why_unusable, async_zha_entries
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +89,11 @@ class Radio:
     def holding(self) -> bool:
         """Whether ZHA runs here with the radio."""
         return self._takeover.holding and not self._losing
+
+    @property
+    def is_busy(self) -> bool:
+        """Whether ZHA may be using the radio here: it has it, is getting it, or has not stopped yet."""
+        return self.holding or _running(self._attempt) or _running(self._letting_go) or self._is_stopping()
 
     @property
     def warning(self) -> str | None:
@@ -165,7 +170,7 @@ class Radio:
 
     async def _async_delete_orphan(self) -> None:
         """Delete a ZHA entry of Lifeboat's that nothing is known about any more, as after a power cut right after it was released. This begins before the primary can send a new copy, which then waits for it."""
-        if self._watcher.zigbee is not None or _entries(self.hass)[0] is None:
+        if self._watcher.zigbee is not None or async_zha_entries(self.hass)[0] is None:
             return
         try:
             await async_release_network(self.hass, self._watcher)
@@ -182,7 +187,7 @@ class Radio:
 
     @callback
     def _is_enabled(self) -> bool:
-        entry, _ = _entries(self.hass)
+        entry, _ = async_zha_entries(self.hass)
         return entry is not None and entry.disabled_by is None
 
     @callback
@@ -259,12 +264,12 @@ class Radio:
     async def _async_take(self) -> ConfigEntry:
         """Have ZHA run with the radio, and return its entry. Raises _NotAdmitted, _Lost or _CalledOff."""
         # Comes first, because the copy makes way for theirs, which would be the wrong reason.
-        if _entries(self.hass)[1]:
+        if async_zha_entries(self.hass)[1]:
             raise _NotAdmitted(REASON_OWN_ZHA)
         # If this is cut off, that goes on: Home Assistant would take a start of ZHA's component that was cut off for its result until it restarts.
         if reason := await asyncio.shield(self.hass.async_create_task(self._async_why_not(), f"{DOMAIN} copy")):
             raise _NotAdmitted(reason)
-        entry, _ = _entries(self.hass)
+        entry, _ = async_zha_entries(self.hass)
         if entry is None:
             raise _NotAdmitted(_NO_ENTRY)
         if entry.disabled_by is not None:
@@ -287,7 +292,7 @@ class Radio:
         """Why ZHA must not be enabled here, or None if it can be."""
         try:
             # Only once ZHA's component runs, it is known which database it uses. The radio is not contacted for that, unless the entry is enabled already.
-            await _async_load(self.hass, start=True)
+            await async_load_zha(self.hass, start=True)
         except ZigbeeFailed as err:
             return str(err)
         return await async_why_unusable(self.hass)
@@ -415,7 +420,7 @@ class Radio:
     async def _async_disable(self) -> bool:
         """Disable the entry, and return whether ZHA has stopped. If somebody enables it while it stops, Home Assistant starts it again as part of the same reload, so one try may not be enough."""
         for _ in range(_STOP_TRIES):
-            entry, _ = _entries(self.hass)
+            entry, _ = async_zha_entries(self.hass)
             if entry is None:
                 return True
             was_enabled = entry.disabled_by is None

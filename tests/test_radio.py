@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from homeassistant.helpers.entity_platform import EntityPlatform, async_get_plat
 from homeassistant.setup import async_set_domains_to_be_loaded, async_setup_component
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.lifeboat.const import RADIO_FREE_LIMIT, RADIO_FREE_TIMEOUT
 from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.radio import Radio
 from custom_components.lifeboat.watch import Watcher
@@ -103,6 +105,14 @@ class Scene:
 
     async def reload(self) -> None:
         assert await self.clock.run(self.hass.config_entries.async_reload(self.lifeboat.entry_id))
+
+    async def ask(self) -> dict[str, Any]:
+        """The primary asks for the radio with lifeboat/free_radio. Returns the result or the error. Without a network in between, because that would not follow the simulated time."""
+        answer = asyncio.get_running_loop().create_future()
+        connection = SimpleNamespace(user=SimpleNamespace(is_admin=True), send_result=lambda _, result: answer.set_result(result), send_error=lambda _, code, message: answer.set_result({"code": code, "message": message}))
+        command, _ = self.hass.data["websocket_api"]["lifeboat/free_radio"]
+        command(self.hass, connection, {"id": 1, "type": "lifeboat/free_radio"})
+        return await answer
 
 
 @contextmanager
@@ -690,6 +700,62 @@ async def test_letting_go_says_whether_zha_has_stopped(scene: Scene) -> None:
     assert await scene.runner.async_let_go() is True
 
 
+@pytest.mark.parametrize("greets", [False, True])
+async def test_the_primary_gets_its_answer_once_the_radio_is_free(scene: Scene, greets: bool) -> None:
+    """It says hello right before that, which makes the standby let go already."""
+    await scene.outage()
+    scene.zha.unloads = 7
+    if greets:
+        await scene.primary.greet()
+    asked = asyncio.ensure_future(scene.ask())
+    await scene.clock.advance(6.9)
+    assert not asked.done() and scene.radio.users == ["standby"]
+    await scene.clock.until(asked.done, 1)
+    assert asked.result() == {"held": True}
+    assert scene.is_off and scene.radio.users == []
+    # Nothing has changed since, so this does not take any time.
+    assert await scene.ask() == {"held": False}
+    assert scene.watcher.zigbee.losses == 0
+
+
+async def test_the_answer_waits_for_an_attempt_that_is_under_way(scene: Scene) -> None:
+    scene.primary.crash()
+    await scene.clock.until(lambda: scene.radio.users == ["standby"], 300)
+    assert not scene.runner.holding
+    assert await scene.clock.run(scene.ask(), 5) == {"held": True}
+    assert scene.is_off and scene.radio.users == []
+
+
+@pytest.mark.parametrize("trouble", ["it fails to stop", "it does not stop", "it is enabled again"])
+async def test_a_radio_that_is_not_free_is_no_answer_but_an_error(scene: Scene, world: World, trouble: str) -> None:
+    """The primary would start its ZHA on the strength of an answer, and it must not wait forever for one."""
+    await scene.outage()
+
+    @callback
+    def enable() -> None:
+        if trouble == "it is enabled again" and scene.entry.disabled_by is not None:
+            scene.hass.async_create_task(scene.hass.config_entries.async_set_disabled_by(ENTRY_ID, None))
+
+    stop = scene.entry.async_on_state_change(enable)
+    # Until the answer, it would start more often than Lifeboat stops it in a row.
+    scene.zha.loads, scene.radio.takes = 0.1, 0.1
+    scene.zha.unloads = 10000 if trouble == "it does not stop" else 0.5
+    error = ValueError if trouble == "it fails to stop" else None
+    world.open_hosts.add("primary.test")
+    with patch.object(scene.hass.config_entries, "async_unload_platforms_or_raise", wraps=scene.hass.config_entries.async_unload_platforms_or_raise, side_effect=error):
+        started = scene.clock.now
+        reply = await scene.clock.run(scene.ask(), RADIO_FREE_TIMEOUT)
+        assert reply["code"] == "radio_in_use" and "ZHA" in reply["message"]
+        assert scene.clock.now - started <= RADIO_FREE_LIMIT + 1
+    stop()
+    if trouble == "it fails to stop":
+        return
+    # It goes on after that, so a later question gets the right answer.
+    await scene.clock.advance(10000)
+    assert await scene.clock.run(scene.ask()) == {"held": False}
+    assert scene.is_off and scene.radio.users == []
+
+
 @pytest.mark.parametrize("after", [0.5, 3, 6.9])
 @pytest.mark.parametrize("lost", [False, True])
 async def test_somebody_enables_zha_while_it_stops(scene: Scene, lost: bool, after: float) -> None:
@@ -1195,6 +1261,24 @@ async def test_a_primary_whose_return_is_not_seen_in_time(scene: Scene, world: W
     assert scene.is_off
 
 
+@pytest.mark.parametrize("second", SECONDS)
+async def test_a_primary_that_asks_gets_the_radio_at_once(scene: Scene, world: World, second: Second) -> None:
+    """The standby does not see its web port, for example because its address has changed, and its ZHA tries less and less often."""
+    await scene.outage()
+    scene.primary.speaks_after = None
+    scene.primary.boot()
+    world.open_hosts.discard("primary.test")
+    await scene.clock.advance(100)
+    # Where the radio serves whoever came last, or both, its ZHA did not have to wait.
+    assert scene.primary.has_radio is (second in ("drop_first", "accept_both"))
+    returned = scene.clock.now
+    assert await scene.clock.run(scene.primary.take_back(scene.ask)) == {"held": second not in ("drop_first", "accept_both")}
+    await scene.clock.until(lambda: scene.primary.has_radio, 5)
+    assert scene.is_off and scene.radio.since(returned) == 0
+    await scene.clock.advance(170)
+    assert scene.primary.has_radio and scene.radio.since(returned) == 0
+
+
 # What must not depend on any of this.
 
 
@@ -1235,6 +1319,16 @@ async def test_the_watch_starts_without_the_radio(stage: Scene) -> None:
     await stage.clock.advance(300)
     assert stage.titles == ["noir is down"]
     assert stage.watcher.radio is None
+    assert await stage.ask() == {"held": False}
+
+
+async def test_a_crashed_standby_without_the_runner_does_not_call_the_radio_free(stage: Scene, hass_storage: dict[str, Any], tmp_path: Path) -> None:
+    """Home Assistant has started ZHA there, and nothing of Lifeboat's stops it."""
+    with patch.object(Radio, "async_start", side_effect=ValueError("broken")):
+        await start(stage, hass_storage, tmp_path)
+    assert stage.radio.users == ["standby"]
+    assert (await stage.ask())["code"] == "radio_in_use"
+    await stage.clock.run(stage.hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER))
 
 
 # Removing Lifeboat from the standby.

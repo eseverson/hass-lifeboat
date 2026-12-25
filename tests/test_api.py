@@ -32,7 +32,7 @@ FIND = {"type": "lifeboat/find_matter", "vendor_id": 1, "product_id": 1}
 
 @pytest.mark.parametrize(
     "command",
-    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND, {"type": "lifeboat/adopt_entry", "kind": "wled", "host": "shelf.test", "unique_id": "aabbccddeeff"}, {"type": "lifeboat/release_entry", "entry_id": "1"}, {"type": "lifeboat/prepare_zigbee", "entry_id": "1", "title": "", "version": 5, "minor_version": 2, "data": {}, "made": 1.0, "token": {"database": "", "options": {}}}, {"type": "lifeboat/release_zigbee"}, {"type": "lifeboat/describe", "devices": []}, {"type": "lifeboat/test", "kind": "mqtt", "standby_ref": []}, {"type": "lifeboat/test_alert"}],
+    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND, {"type": "lifeboat/adopt_entry", "kind": "wled", "host": "shelf.test", "unique_id": "aabbccddeeff"}, {"type": "lifeboat/release_entry", "entry_id": "1"}, {"type": "lifeboat/prepare_zigbee", "entry_id": "1", "title": "", "version": 5, "minor_version": 2, "data": {}, "made": 1.0, "token": {"database": "", "options": {}}}, {"type": "lifeboat/release_zigbee"}, {"type": "lifeboat/free_radio"}, {"type": "lifeboat/describe", "devices": []}, {"type": "lifeboat/test", "kind": "mqtt", "standby_ref": []}, {"type": "lifeboat/test_alert"}],
 )
 async def test_commands_need_an_administrator(hass: HomeAssistant, standby: MockConfigEntry, hass_ws_client, hass_read_only_access_token: str, hass_storage: dict[str, Any], command: dict[str, Any]) -> None:
     client = await hass_ws_client(hass, hass_read_only_access_token)
@@ -85,6 +85,11 @@ async def test_hello_persists_across_a_reload(hass: HomeAssistant, standby: Mock
     world.open_hosts.remove("primary.test")
     await world.advance(hass, 600)
     assert [call.data["title"] for call in calls] == ["noir is down"]
+
+
+async def test_a_standby_without_zigbee_does_not_have_the_radio(primary) -> None:
+    """The primary asks each time it connects, whether or not anything of Zigbee is shared."""
+    assert (await primary("lifeboat/free_radio", added_later=1))["result"] == {"held": False}
 
 
 async def test_heartbeat_before_hello_is_refused(primary) -> None:
