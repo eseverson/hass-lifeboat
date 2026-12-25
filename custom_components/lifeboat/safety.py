@@ -57,7 +57,7 @@ class SafetyWatch:
         self._outbox = outbox
         # What each sensor said last here. It stays through a time in which the sensor is unavailable.
         self._on: dict[str, bool] = {}
-        # Since when each sensor has been off, on the monotonic clock, unless that is in doubt. Only looked at while it has an alarm, which it gets by turning on.
+        # Since when each sensor has been off, on the monotonic clock. Only looked at while it has an alarm, which it gets by turning on.
         self._off_since: dict[str, float] = {}
         # The sensors that had an alarm when this started and have not said on since.
         self._not_on_yet: set[str] = set()
@@ -102,8 +102,10 @@ class SafetyWatch:
         self._on = {entity_id: on for entity_id, on in self._on.items() if (entry := entities.async_get(entity_id)) is not None and entry.platform != Kind.ZHA}
 
     @callback
-    def _is_zigbee(self, entity_id: str) -> bool:
-        return (entry := er.async_get(self.hass).async_get(entity_id)) is not None and entry.platform == Kind.ZHA
+    def _is_doubtful(self, entity_id: str) -> bool:
+        """Whether the off of a sensor with an alarm can be from before the alarm: after a power cut, that is what ZHA's database may still have."""
+        entry = er.async_get(self.hass).async_get(entity_id)
+        return entity_id in self._not_on_yet and entry is not None and entry.platform == Kind.ZHA
 
     @callback
     def _alarm_in_copy(self, entity_id: str) -> str | None:
@@ -133,9 +135,7 @@ class SafetyWatch:
         now = monotonic()
         alarm_in_copy = self._alarm_in_copy(entity_id)
         if not on:
-            # After a power cut, ZHA's database can still have the off from before the alarm. No all-clear is better than a false one.
-            if entity_id not in self._not_on_yet or not self._is_zigbee(entity_id):
-                self._off_since[entity_id] = now
+            self._off_since[entity_id] = now
             if alarm_in_copy is not None:
                 self._watcher.end_alarm_in_copy(alarm_in_copy)
             return
@@ -160,7 +160,9 @@ class SafetyWatch:
         noted = self._watcher.noted
         alarms = [*self._watcher.announced, *noted]
         over = [entity_id for entity_id in alarms if now - self._off_since.get(entity_id, now) >= SAFETY_CLEAR_AFTER]
-        for entity_id, on in (*((entity_id, True) for entity_id in noted), *((entity_id, False) for entity_id in over)):
+        # A missing all-clear is better than a false one. The alarm ends all the same, so that the next on is announced.
+        cleared = [entity_id for entity_id in over if not self._is_doubtful(entity_id)]
+        for entity_id, on in (*((entity_id, True) for entity_id in noted), *((entity_id, False) for entity_id in cleared)):
             try:
                 self._send(entity_id, on=on)
             # One sensor must not cost the others their alert.

@@ -275,39 +275,70 @@ async def test_what_was_announced_before_a_restart(scene: Scene, sensors: Sensor
     assert scene.titles == ["noir is down", DETECTED, NO_MORE]
 
 
-async def test_an_alarm_that_a_power_cut_kept_out_of_zhas_database(scene: Scene, sensors: Sensors) -> None:
-    """ZHA starts with an old "off" then. A false "No more water" would be worse than none."""
+async def until_off(scene: Scene, sensors: Sensors) -> None:
+    """Wait until ZHA has started and says what is in its database."""
+    await scene.clock.until(lambda: (state := sensors.state()) is not None and state.state == "off", 300)
+
+
+async def lose_power_after_an_alarm(scene: Scene, sensors: Sensors) -> None:
+    """The alarm has been announced, but ZHA's database does not have it yet: ZHA starts again with the old "off"."""
     await sensors.copy()
     await scene.outage()
     await sensors.report(SINK, True)
+    assert scene.titles == ["noir is down", DETECTED]
     sensors.wet[SINK] = False
     await scene.reload()
-    await scene.clock.until(lambda: scene.runner.holding, 300)
-    assert sensors.state().state == "off"
-    await scene.clock.advance(120)
-    # Taking the radio once more brings the same value from the same database.
-    await lose_the_radio(scene)
-    await scene.clock.until(lambda: scene.runner.holding, 300)
-    await scene.clock.advance(120)
+    await until_off(scene, sensors)
+
+
+@pytest.mark.parametrize(("seconds", "is_new"), [(59, False), (61, True)])
+async def test_an_alarm_that_a_power_cut_kept_out_of_zhas_database(scene: Scene, sensors: Sensors, seconds: int, is_new: bool) -> None:
+    """A false "No more water" would be worse than none. But the sensor may really be dry, so later on it is announced again."""
+    await lose_power_after_an_alarm(scene, sensors)
+    await scene.clock.advance(30)
+    # That it is gone for a moment does not start the time over.
+    for state in ("unavailable", "off"):
+        scene.hass.states.async_set(SENSORS[SINK][0], state)
+        await scene.clock.settle()
+    await scene.clock.advance(seconds - 30)
     assert scene.titles == ["noir is down", DETECTED]
-    # It is still the alarm that the user knows of.
     await sensors.report(SINK, True)
-    assert scene.titles == ["noir is down", DETECTED]
+    told = ["noir is down", DETECTED, *([DETECTED] if is_new else [])]
+    assert scene.titles == told
+    # From then on it is like any other.
     await sensors.report(SINK, False)
     await scene.clock.advance(59)
-    assert scene.titles == ["noir is down", DETECTED]
+    assert scene.titles == told
     await scene.clock.advance(1)
-    assert scene.titles == ["noir is down", DETECTED, NO_MORE]
+    assert scene.titles == [*told, NO_MORE]
+
+
+async def test_taking_the_radio_again_after_a_power_cut(scene: Scene, sensors: Sensors) -> None:
+    """That takes more than a minute, and brings the same "off" from the same database. It is neither a proof nor the start of another minute."""
+    await lose_power_after_an_alarm(scene, sensors)
+    await scene.clock.until(lambda: scene.runner.holding)
+    await lose_the_radio(scene)
+    await until_off(scene, sensors)
+    await scene.clock.until(lambda: scene.runner.holding)
+    assert scene.titles == ["noir is down", DETECTED]
+    await sensors.report(SINK, True)
+    assert scene.titles == ["noir is down", DETECTED, DETECTED]
+
+
+async def test_a_second_power_cut(scene: Scene, sensors: Sensors) -> None:
+    """The sensor may have been dry between the two."""
+    await lose_power_after_an_alarm(scene, sensors)
+    await scene.clock.advance(61)
+    sensors.wet[SINK] = True
+    await scene.reload()
+    await scene.clock.until(lambda: scene.runner.holding, 300)
+    assert scene.titles == ["noir is down", DETECTED, DETECTED]
 
 
 async def test_the_outage_after_an_alarm_that_a_power_cut_kept_out_of_zhas_database(scene: Scene, sensors: Sensors) -> None:
     """The alarm is over with the outage it belongs to, so the sensor is like any other in the next one, also without a new copy."""
-    await sensors.copy()
-    await scene.outage()
-    await sensors.report(SINK, True)
-    sensors.wet[SINK] = False
-    await scene.reload()
-    await scene.clock.until(lambda: scene.runner.holding, 300)
+    await lose_power_after_an_alarm(scene, sensors)
+    await scene.clock.until(lambda: scene.runner.holding)
     await lose_the_radio(scene)
     await primary_returns(scene)
     scene.phone.clear()
@@ -376,11 +407,10 @@ async def test_an_alarm_noted_before_a_power_cut(stage: Scene, zha_sensors: Sens
     await stage.clock.advance(120)
     assert stage.titles == ["noir is down", DETECTED]
     await zha_sensors.report(SINK, True)
+    assert stage.titles == ["noir is down", DETECTED, DETECTED]
     await zha_sensors.report(SINK, False)
-    await stage.clock.advance(59)
-    assert stage.titles == ["noir is down", DETECTED]
-    await stage.clock.advance(1)
-    assert stage.titles == ["noir is down", DETECTED, NO_MORE]
+    await stage.clock.advance(60)
+    assert stage.titles == ["noir is down", DETECTED, DETECTED, NO_MORE]
 
 
 async def test_a_zigbee_sensor_that_turned_off_while_it_was_not_labeled(scene: Scene, sensors: Sensors) -> None:
