@@ -1,6 +1,8 @@
 """The page the outage alert opens: the essentials, generated from what the primary shares."""
 
 import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, override
 
 from homeassistant.components import frontend
@@ -28,6 +30,10 @@ ICON = "mdi:lifebuoy"
 EMPTY = 'Nothing is set up yet. On the main server, give your devices the label chosen for Lifeboat, "critical" by default.'
 TOGGLED = {"fan", "light", "switch"}
 PRESSED = {"button", "input_button"}
+SENSORS = {"binary_sensor", "sensor"}
+ZIGBEE = "zha"
+STOPPED_TRYING = "Something else is using the Zigbee radio, so Lifeboat has stopped trying."
+RETRY = "lifeboat.retry_zigbee_takeover"
 FULL_WIDTH = {"columns": "full"}
 # The most columns a sections view has, so that a section spanning them is as wide as the page.
 ALL_COLUMNS = 4
@@ -35,6 +41,16 @@ ALL_COLUMNS = 4
 NO_TEXT = "\u00a0"
 # Longer than the two seconds after loading in which the frontend ignores an update of a page that cannot be edited.
 REFRESH_COOLDOWN = 3
+
+
+@dataclass(frozen=True)
+class ZigbeeView:
+    """What the page says about the Zigbee network while the primary is down."""
+
+    holding: bool
+    warning: str | None  # why the radio cannot be used, without a final period
+    given_up: bool
+    made: float  # when the copy of the network was made
 
 
 def _tile(entity_id: str, tap: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -80,13 +96,24 @@ def _alert(kind: str, text: str) -> dict[str, Any]:
     return {"type": "markdown", "content": f'<ha-alert alert-type="{kind}">{text}</ha-alert>', "text_only": True, "grid_options": FULL_WIDTH}
 
 
+def _local(timestamp: float) -> datetime:
+    return dt_util.as_local(dt_util.utc_from_timestamp(timestamp))
+
+
+def _written(moment: datetime, dated: bool) -> str:
+    return f"{moment:%H:%M}" + (f" on {moment:%B} {moment.day}" if dated else "")
+
+
+def _gray(text: str, **extra: Any) -> dict[str, Any]:
+    # A color is all the styling that the markdown card lets through.
+    return {"type": "markdown", "content": f'<font color="gray">{text}</font>', "grid_options": FULL_WIDTH, **extra}
+
+
 def _down_text(name: str, since: float | None, controls: bool) -> str:
     text = f"{name} is down"
     if since is not None:
-        start = dt_util.as_local(dt_util.utc_from_timestamp(since))
-        text = f"{name} has been down since {start:%H:%M}"
-        if start.date() != dt_util.now().date():
-            text += f" on {start:%B} {start.day}"
+        start = _local(since)
+        text = f"{name} has been down since {_written(start, start.date() != dt_util.now().date())}"
     text += "."
     if controls:
         text += " These controls still work without it."
@@ -107,15 +134,40 @@ def _primary_section(primary_name: str, status: Status, since: float | None, con
     return {"type": "grid", "cards": [_tile(PRIMARY_SENSOR, {"action": "more-info"}, **extra)]}
 
 
-def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: Status = Status.UNKNOWN, since: float | None = None) -> dict[str, Any]:
+def _zigbee_cards(view: ZigbeeView, sensors: bool) -> list[dict[str, Any]]:
+    """What stands under the alert while the primary is down, with sensors telling whether the page shows any of Zigbee."""
+    cards = []
+    if view.given_up:
+        cards.append(_alert("warning", STOPPED_TRYING))
+        cards.append({"type": "button", "name": "Try again", "icon": "mdi:refresh", "tap_action": {"action": "perform-action", "perform_action": RETRY}, "grid_options": FULL_WIDTH})
+    elif view.warning:
+        cards.append(_alert("warning", f"Zigbee devices cannot be controlled: {_literal(view.warning)}."))
+    old = dt_util.utcnow().timestamp() - view.made > timedelta(days=1).total_seconds()
+    if view.holding and (sensors or old):
+        made = _written(_local(view.made), old)
+        text = f"Sensor states are from {made} unless the sensor has reported since." if sensors else f"The copy of the Zigbee network is from {made}."
+        cards.append(_gray(text, text_only=True))
+    return cards
+
+
+def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: Status = Status.UNKNOWN, since: float | None = None, zigbee: ZigbeeView | None = None) -> dict[str, Any]:
     """Lay out the primary's state, then the shown entities by area."""
     entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
     # Keyed by area ID, with None for the entities that have no area.
     groups: dict[str | None, tuple[str, list[dict[str, Any]]]] = {}
+    # The names of the Zigbee devices that wait for the radio, keyed by device ID so that each is named once.
+    waiting: dict[str, str] = {}
+    sensors = False
     for entity_id in shown:
         entry = entities.async_get(entity_id)
         if entry is None and hass.states.get(entity_id) is None:
             continue
+        if entry and entry.platform == ZIGBEE:
+            if hass.states.get(entity_id) is None:
+                device = devices.async_get(entry.device_id) if entry.device_id else None
+                waiting[device.id if device else entity_id] = (device and (device.name_by_user or device.name)) or _name(hass, entity_id, entry)
+                continue
+            sensors = sensors or split_entity_id(entity_id)[0] in SENSORS
         area_id = entry.area_id if entry else None
         if entry and not area_id and entry.device_id and (device := devices.async_get(entry.device_id)):
             area_id = device.area_id
@@ -124,9 +176,14 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
     ordered = sorted(groups.items(), key=lambda group: (group[0] is None, group[1][0].casefold()))
 
     sections = [[{"type": "heading", "heading": name}, *cards] for _, (name, cards) in ordered]
-    if not groups:
+    if waiting:
+        heading = f"Also available while {primary_name or 'the main server'} is down"
+        sections.append([{"type": "heading", "heading": heading}, _gray(", ".join(map(_literal, waiting.values())))])
+    elif not groups:
         sections.append([{"type": "markdown", "content": EMPTY}])
     primary = _primary_section(primary_name, status, since, bool(groups))
+    if zigbee and status is Status.DOWN:
+        primary["cards"].extend(_zigbee_cards(zigbee, sensors))
     return {"title": TITLE, "views": [{"title": TITLE, "type": "sections", "sections": [primary, *({"type": "grid", "cards": cards} for cards in sections)]}]}
 
 
