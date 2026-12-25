@@ -746,9 +746,22 @@ async def test_the_warning(hass: HomeAssistant, standby: MockConfigEntry) -> Non
     (card,) = under_the_alert(build(hass, [], "noir", status=Status.DOWN, zigbee=failing))
     assert alert(hass, card, "warning") == f"Zigbee devices cannot be controlled: {reason}."
 
+
+@pytest.mark.parametrize(
+    ("reason", "last"),
+    [
+        ("</ha-alert>{{ 1 }} [x](y): no answer", " Last reason: </ha-alert>{{ 1 }} [x](y): no answer."),
+        # After a restart of the standby it is not known any more.
+        (None, ""),
+    ],
+)
+async def test_the_warning_once_it_has_given_up(hass: HomeAssistant, standby: MockConfigEntry, reason: str | None, last: str) -> None:
     stopped = ZigbeeView(holding=False, warning=reason, given_up=True, made=at("2026-12-23 14:05"))
     card, button = under_the_alert(build(hass, [], "noir", status=Status.DOWN, zigbee=stopped))
-    assert alert(hass, card, "warning") == "Something else is using the Zigbee radio, so Lifeboat has stopped trying."
+    assert alert(hass, card, "warning") == (
+        f"Lifeboat has lost the Zigbee radio several times and has stopped trying.{last} "
+        'Something else may be using the radio, for example the main server, so make sure that it is really down before you press "Try again".'
+    )
     assert button == {
         "type": "button",
         "name": "Try again",

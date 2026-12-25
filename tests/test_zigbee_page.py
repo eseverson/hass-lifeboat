@@ -36,7 +36,9 @@ from .test_zigbee import network
 
 DAY = 24 * HOUR
 NAME = "Kitchen Sink Water"
-GIVEN_UP = "Something else is using the Zigbee radio, so Lifeboat has stopped trying."
+GIVEN_UP = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
+CLOSED = "Last reason: The Zigbee radio at 192.0.2.9 has closed the connection: something else may be using it."
+BEFORE_RETRY = 'Something else may be using the radio, for example the main server, so make sure that it is really down before you press "Try again".'
 
 
 @pytest.fixture(autouse=True)
@@ -244,12 +246,12 @@ async def test_the_page_says_that_it_has_given_up_when_the_reason_stays_the_same
     [warning] = (await browser.wait()).notes
     assert "has closed the connection" in warning
     await scene.clock.until(lambda: scene.runner.given_up, 1000)
-    assert (await browser.wait()).notes == [GIVEN_UP, "Try again"]
+    assert (await browser.wait()).notes == [f"{GIVEN_UP} {CLOSED} {BEFORE_RETRY}", "Try again"]
 
 
 async def test_try_again_on_the_page(scene: Scene, browser: Browser, hass_read_only_user: MockUser) -> None:
     await give_up(scene)
-    assert browser.notes == [GIVEN_UP, "Try again"]
+    assert browser.notes == [f"{GIVEN_UP} {CLOSED} {BEFORE_RETRY}", "Try again"]
     # Everybody who can see the page can press it.
     scene.radio.probed = None
     await press(scene.hass, under_the_alert(browser.config)[1], hass_read_only_user)
@@ -265,7 +267,7 @@ async def test_try_again_in_vain(scene: Scene, browser: Browser, hass_read_only_
     await scene.clock.advance(HOUR)
     # Three more times, and then it is up to the user again.
     assert len(scene.radio.probes) == probes + 3
-    assert browser.notes == [GIVEN_UP, "Try again"]
+    assert browser.notes == [f"{GIVEN_UP} {CLOSED} {BEFORE_RETRY}", "Try again"]
 
 
 async def test_a_restarted_standby_still_offers_to_try_again(scene: Scene, browser: Browser, hass_read_only_user: MockUser) -> None:
@@ -273,7 +275,8 @@ async def test_a_restarted_standby_still_offers_to_try_again(scene: Scene, brows
     scene.radio.probed = None
     await scene.reload()
     await browser.load()
-    assert browser.notes == [GIVEN_UP, "Try again"]
+    # The reason is not known any more.
+    assert browser.notes == [f"{GIVEN_UP} {BEFORE_RETRY}", "Try again"]
     await press(scene.hass, under_the_alert(browser.config)[1], hass_read_only_user)
     await scene.clock.until(lambda: scene.runner.holding, 15)
 
