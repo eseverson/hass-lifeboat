@@ -136,8 +136,8 @@ A successful takeover counts for 90 days. After that, or when the copy on the st
 ### What to expect
 
 - **While the main server is running,** the page only lists the names of the Zigbee devices, at the bottom.
-- **The takeover** begins about 3 minutes after a crash, or 10 minutes after a normal shutdown, and is complete once ZHA has started on the standby. Until then, Zigbee does not work at all.
-- **Sensors** show their state from the copy until they report again. The copy is renewed every hour, and within about a minute after you add or remove a device. The page says when it was made.
+- **The takeover** begins about 3 minutes after a crash, or 10 minutes after a normal shutdown, and is complete once ZHA has started on the standby. Until then, Zigbee does not work at all, and the page lists the devices under "Not available yet".
+- **States** are from the copy until the device reports again, even that of a lock. The copy is renewed every hour, and within about a minute after you add or remove a device. The page says when it was made, and warns you if that was more than a day ago.
 - **Alerts** are sent for every Zigbee safety sensor that shows as on after the takeover, even if it was already on before the outage or has cleared since the copy was made. A leak that begins between the crash and the takeover is missed until the sensor reports it again. If the standby restarts during the outage, "No more water" may not be sent.
 - **If the standby cannot use the radio,** the page shows the reason after three attempts, and the standby tries again every 15 minutes. After losing the radio three times, it stops trying, because something else may be using the radio. Make sure that the main server is really down, then press **Try again** on the page. The action `lifeboat.retry_zigbee_takeover` on the standby does the same.
 - **After the outage,** battery-powered sensors show their old state on the main server until they report again. Pair new devices only on the main server, because nothing is copied back to it.

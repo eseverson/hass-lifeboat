@@ -1,6 +1,7 @@
 """The page the outage alert opens: the essentials, generated from what the primary shares."""
 
 import logging
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, override
@@ -30,10 +31,12 @@ ICON = "mdi:lifebuoy"
 EMPTY = 'Nothing is set up yet. On the main server, give your devices the label chosen for Lifeboat, "critical" by default.'
 TOGGLED = {"fan", "light", "switch"}
 PRESSED = {"button", "input_button"}
-SENSORS = {"binary_sensor", "sensor"}
 ZIGBEE = "zha"
+# Also true while the standby waits to be sure that the primary is away, and between two attempts.
+TAKING_OVER = "The standby is trying to take over the Zigbee radio. That can take a few minutes."
 STOPPED_TRYING = "Lifeboat has lost the Zigbee radio several times and has stopped trying."
-BEFORE_RETRY = 'Something else may be using the radio, for example the main server, so make sure that it is really down before you press "Try again".'
+IN_USE = "Something else may be using it."
+BEFORE_RETRY = 'Make sure that the main server is really down, then press "Try again".'
 RETRY = f"{DOMAIN}.{RETRY_ZIGBEE_TAKEOVER}"
 # A copy of the Zigbee network that is older is given with its day.
 OLD_AFTER = timedelta(days=1)
@@ -105,8 +108,13 @@ def _literal(text: str) -> str:
     return "".join(char if char.isalnum() or char == " " else f"&#{ord(char)};" for char in " ".join(text.split()))
 
 
+def _text(text: str) -> dict[str, Any]:
+    # Without the frame, which would make it look like a tile that can be tapped.
+    return {"type": "markdown", "content": text, "text_only": True, "grid_options": FULL_WIDTH}
+
+
 def _alert(kind: str, text: str) -> dict[str, Any]:
-    return {"type": "markdown", "content": f'<ha-alert alert-type="{kind}">{text}</ha-alert>', "text_only": True, "grid_options": FULL_WIDTH}
+    return _text(f'<ha-alert alert-type="{kind}">{text}</ha-alert>')
 
 
 def _local(timestamp: float) -> datetime:
@@ -115,11 +123,6 @@ def _local(timestamp: float) -> datetime:
 
 def _written(moment: datetime, dated: bool) -> str:
     return f"{moment:%H:%M}" + (f" on {moment:%B} {moment.day}" if dated else "")
-
-
-def _gray(text: str, **extra: Any) -> dict[str, Any]:
-    # A color is all the styling that the markdown card lets through.
-    return {"type": "markdown", "content": f'<font color="gray">{text}</font>', "grid_options": FULL_WIDTH, **extra}
 
 
 def _down_text(name: str, since: float | None, controls: bool) -> str:
@@ -147,22 +150,33 @@ def _primary_section(primary_name: str, status: Status, since: float | None, con
     return {"type": "grid", "cards": [_tile(PRIMARY_SENSOR, {"action": "more-info"}, **extra)]}
 
 
-def _zigbee_cards(view: ZigbeeView, sensors: bool) -> list[dict[str, Any]]:
-    """What stands under the alert while the primary is down, with sensors telling whether the page shows any of Zigbee."""
+def _zigbee_cards(view: ZigbeeView, shown: bool) -> list[dict[str, Any]]:
+    """What stands under the alert while the primary is down, with shown telling whether the page has Zigbee devices with a state."""
     cards = []
     if view.given_up:
         # After a restart the reason is not known any more.
-        reason = f" Last reason: {_literal(view.warning)}." if view.warning else ""
-        cards.append(_alert("warning", f"{STOPPED_TRYING}{reason} {BEFORE_RETRY}"))
+        reason = f"Last reason: {_literal(view.warning)}." if view.warning else IN_USE
+        cards.append(_alert("warning", f"{STOPPED_TRYING} {reason} {BEFORE_RETRY}"))
         cards.append({"type": "button", "name": "Try again", "icon": "mdi:refresh", "tap_action": {"action": "perform-action", "perform_action": RETRY}, "grid_options": FULL_WIDTH})
     elif view.warning:
         cards.append(_alert("warning", f"Zigbee devices cannot be controlled: {_literal(view.warning)}."))
-    old = dt_util.utcnow().timestamp() - view.made > OLD_AFTER.total_seconds()
-    if view.holding and view.made and (sensors or old):
-        made = _written(_local(view.made), old)
-        text = f"Sensor states are from {made} unless the sensor has reported since." if sensors else f"The copy of the Zigbee network is from {made}."
-        cards.append(_gray(text, text_only=True))
+    if shown and view.made:
+        old = dt_util.utcnow().timestamp() - view.made > OLD_AFTER.total_seconds()
+        text = f"Zigbee states are from {_written(_local(view.made), old)} unless the device has reported since."
+        cards.append(_alert("warning", text) if old else _text(text))
     return cards
+
+
+def _waiting_cards(devices: list[tuple[str, str | None]], primary_name: str, status: Status, view: ZigbeeView | None) -> list[dict[str, Any]]:
+    """The Zigbee devices without a state, given with their areas, under what that means now."""
+    times = Counter(name for name, _ in devices)
+    names = _text(", ".join(_literal(f"{name} ({area})" if area and times[name] > 1 else name) for name, area in devices))
+    if status is not Status.DOWN:
+        return [{"type": "heading", "heading": f"Also available while {primary_name or 'the main server'} is down"}, names]
+    # Nothing is on its way without a complete copy, nor if ZHA runs here already and does not have these devices.
+    if view and view.made and not (view.holding or view.warning or view.given_up):
+        return [{"type": "heading", "heading": "Not available yet"}, _text(TAKING_OVER), names]
+    return [{"type": "heading", "heading": "Not available"}, names]
 
 
 def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: Status = Status.UNKNOWN, since: float | None = None, zigbee: ZigbeeView | None = None) -> dict[str, Any]:
@@ -170,37 +184,34 @@ def build(hass: HomeAssistant, shown: list[str], primary_name: str, *, status: S
     entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
     # Keyed by area ID, with None for the entities that have no area.
     groups: dict[str | None, tuple[str, list[dict[str, Any]]]] = {}
-    # The names of the Zigbee devices that wait for the radio, keyed by device ID so that each is named once.
-    waiting: dict[str, str] = {}
-    sensors = False
+    # The names and areas of the Zigbee devices that wait for the radio, keyed by device ID so that each is named once.
+    waiting: dict[str, tuple[str, str | None]] = {}
+    zigbee_shown = False
     for entity_id in shown:
         entry = entities.async_get(entity_id)
         if entry is None and hass.states.get(entity_id) is None:
             continue
+        device = devices.async_get(entry.device_id) if entry and entry.device_id else None
+        area_id = (entry.area_id if entry else None) or (device.area_id if device else None)
+        area = areas.async_get_area(area_id) if area_id else None
         if entry and entry.platform == ZIGBEE:
             if (state := hass.states.get(entity_id)) is None or _is_restored(state):
-                device = devices.async_get(entry.device_id) if entry.device_id else None
-                if _stays_disabled(entry, device):
-                    continue
-                waiting[device.id if device else entity_id] = (device and (device.name_by_user or device.name)) or _name(hass, entity_id, entry)
+                if not _stays_disabled(entry, device):
+                    name = (device and (device.name_by_user or device.name)) or _name(hass, entity_id, entry)
+                    waiting.setdefault(device.id if device else entity_id, (name, area.name if area else None))
                 continue
-            sensors = sensors or split_entity_id(entity_id)[0] in SENSORS
-        area_id = entry.area_id if entry else None
-        if entry and not area_id and entry.device_id and (device := devices.async_get(entry.device_id)):
-            area_id = device.area_id
-        area = areas.async_get_area(area_id) if area_id else None
+            zigbee_shown = True
         groups.setdefault(area.id if area else None, (area.name if area else "Other", []))[1].extend(_cards(entity_id, _name(hass, entity_id, entry), area.name if area else None))
     ordered = sorted(groups.items(), key=lambda group: (group[0] is None, group[1][0].casefold()))
 
     sections = [[{"type": "heading", "heading": name}, *cards] for _, (name, cards) in ordered]
     if waiting:
-        heading = f"Also available while {primary_name or 'the main server'} is down"
-        sections.append([{"type": "heading", "heading": heading}, _gray(", ".join(map(_literal, waiting.values())))])
+        sections.append(_waiting_cards([*waiting.values()], primary_name, status, zigbee))
     elif not groups:
         sections.append([{"type": "markdown", "content": EMPTY}])
     primary = _primary_section(primary_name, status, since, bool(groups))
     if zigbee and status is Status.DOWN:
-        primary["cards"].extend(_zigbee_cards(zigbee, sensors))
+        primary["cards"].extend(_zigbee_cards(zigbee, zigbee_shown))
     return {"title": TITLE, "views": [{"title": TITLE, "type": "sections", "sections": [primary, *({"type": "grid", "cards": cards} for cards in sections)]}]}
 
 
