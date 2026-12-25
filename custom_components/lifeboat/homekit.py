@@ -71,6 +71,14 @@ def async_why_not_shareable(hass: HomeAssistant, device_id: str) -> str | None:
 
 
 @callback
+def async_standby_unique_id(hass: HomeAssistant, device_id: str) -> str | None:
+    """The unique ID of the entry that the standby has or would have for an accessory. This server does not have to be connected to it."""
+    entry = _entry(hass, device_id)
+    accessory_id = entry.data.get("AccessoryPairingID") if entry else None
+    return accessory_id.lower() if accessory_id else None
+
+
+@callback
 def _entry(hass: HomeAssistant, device_id: str) -> ConfigEntry | None:
     """The config entry of an accessory. All devices behind a bridge have the same."""
     device = dr.async_get(hass).async_get(device_id)

@@ -20,7 +20,7 @@ from homeassistant.loader import async_get_integration
 from matter_server.common.errors import NodeNotResolving
 from pytest_homeassistant.common import MockConfigEntry, MockUser
 
-from custom_components.lifeboat.const import DOMAIN
+from custom_components.lifeboat.const import DOMAIN, REASON_UPDATE
 from custom_components.lifeboat.homekit import REASON_TRANSPORT
 from custom_components.lifeboat.plan import Adopted, Kind
 
@@ -2299,9 +2299,10 @@ async def test_an_accessory_that_can_no_longer_be_shared_is_kept_and_says_why(ho
 
 
 async def test_an_accessory_is_not_shared_as_wled_and_esphome_devices_are(house: Household) -> None:
-    homekit_accessory(house)
+    thermostat = homekit_accessory(house)
     await house.start()
-    assert (house.sent("adopt_entry"), house.keeper.adopted, house.keeper.problems) == ([], {}, {})
+    # This standby does not say what accessories know it by, as an older one.
+    assert (house.sent("adopt_entry"), house.keeper.adopted, house.keeper.problems) == ([], {}, {thermostat: REASON_UPDATE})
 
 
 # Records of another version, as after a rollback.

@@ -269,14 +269,14 @@ class Coverage:
     def _held(self, target: Target) -> Adopted | None:
         """The standby's side of a device, if it is there to stay."""
         held = self.keeper.adopted.get(target.device_id)
-        return held if held is not None and held.kind is target.kind and not held.releasing else None
+        return held if held is not None and held.kind is target.kind and not held.releasing and not held.is_unfinished else None
 
     def _mismatch(self, target: Target) -> str | None:
         """Why the record is not about this standby, if so."""
-        return self.keeper.matter_mismatch if target.kind is Kind.MATTER else None
+        return self.keeper.matter_mismatch if target.kind is Kind.MATTER else self.keeper.homekit_mismatch(target.device_id)
 
     def _is_testable(self, target: Target) -> bool:
-        """Whether the standby can be asked about a device. On a new one, the node ID can be another device's."""
+        """Whether the standby can be asked about a device. On a new one, the node ID can be another device's, and accessories do not know it."""
         return self._held(target) is not None and self._mismatch(target) is None
 
     def _missing(self, target: Target) -> list[str]:

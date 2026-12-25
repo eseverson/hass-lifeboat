@@ -81,6 +81,8 @@ class HelloInfo:
     # What HomeKit accessories know the standby by: its controller ID and its public key.
     homekit_controller: str | None = None
     homekit_key: str | None = None
+    # Why it has neither, for the user. An older version does not say it.
+    homekit_error: str | None = None
 
     @classmethod
     def from_reply(cls, reply: Mapping[str, Any]) -> Self:

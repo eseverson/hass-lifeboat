@@ -14,6 +14,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 
 from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
+from .homekit import HomeKitFailed, HomeKitRefused
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter import MatterFailed, MatterNotReady, Pairings, async_fabric_id, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
 from .plan import Adopted, Changes, Kind, SlotDecision, find_pairing, may_remove, slots, why_kept
@@ -156,10 +157,10 @@ class MatterSharing(ABC):
             self.problems[device_id] = str(err)
             self._follow_up()
             failed = False
-        except Refused as err:
+        except (Refused, HomeKitRefused) as err:
             self.problems[device_id] = str(err)
             failed = False
-        except (MatterFailed, StandbyUnavailable, StandbyError) as err:
+        except (MatterFailed, HomeKitFailed, StandbyUnavailable, StandbyError) as err:
             # A release is tried every ten minutes for as long as it takes.
             if self.problems.get(device_id) != describe_error(err):
                 _LOGGER.warning("%s: %s", self._name(device_id), err)

@@ -16,6 +16,7 @@ from homeassistant.core import CoreState, Event, HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
+from homeassistant.util.file import WriteError
 from matter_server.client import MatterClient
 from matter_server.client.exceptions import NotConnected
 from matter_server.common.errors import NodeCommissionFailed, NodeNotExists, NodeNotResolving
@@ -69,7 +70,15 @@ async def test_hello(hass: HomeAssistant, primary) -> None:
     reply = await primary(HELLO)
     assert reply["success"]
     controller = await async_controller(hass)
-    assert reply["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None, "homekit_controller": controller.controller_id, "homekit_key": controller.public_key}
+    assert reply["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None, "homekit_controller": controller.controller_id, "homekit_key": controller.public_key, "homekit_error": None}
+
+
+async def test_hello_says_why_there_is_no_identity(hass: HomeAssistant, primary) -> None:
+    """The user looks at the primary. To update Lifeboat, which is what an older version needs, would not help."""
+    with patch("homeassistant.helpers.storage._FileStoreIO.async_write", side_effect=WriteError("No space left on device")):
+        result = (await primary(HELLO))["result"]
+    assert (result["homekit_controller"], result["homekit_key"], result["homekit_error"]) == (None, None, "The standby has no key for HomeKit accessories: it could not be stored")
+    assert (await primary(HELLO))["result"]["homekit_error"] is None
 
 
 @pytest.mark.parametrize(

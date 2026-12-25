@@ -28,6 +28,7 @@ from homeassistant.helpers.storage import Store
 from .const import CHANGE_DELAY, CHANGE_LIMIT, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, TEST_ALERT_TIMEOUT, ZIGBEE_CHANGE_COPIES
 from .entries import async_does_harm
 from .entry_sharing import EntrySharing
+from .homekit_sharing import HomeKitSharing
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter import async_fabric_id
 from .matter_sharing import REASON_OWN_SERVER, REASON_REPLACED, MatterSharing
@@ -113,7 +114,7 @@ def _pick(described: dict[str, list[dict[str, Any]]], entity_ids: Collection[str
     return {device_id: found for device_id, group in described.items() if (found := [entity["entity_id"] for item in group for entity in item["entities"] if entity["entity_id"] in entity_ids])}
 
 
-class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
+class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
     """Share the labeled devices with the standby, take back the others, and remember what the standby holds."""
 
     def __init__(self, hass: HomeAssistant, entry: PrimaryConfigEntry, link: StandbyLink) -> None:
@@ -366,6 +367,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
             begun = [device_id for device_id, held in self.adopted.items() if held.releasing]
             await self._share_matter(Changes([], begun))
             await self._share_entries([], begun)
+            await self._share_homekit([], begun)
             await self._share_zigbee([], begun, may_release=False)
             await self._update_network([])
             return
@@ -382,6 +384,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         await self._share_matter(changes)
         await self._share_mqtt(targets, changes.release)
         await self._share_entries(targets, changes.release)
+        await self._share_homekit(targets, changes.release)
         await self._describe_and_copy(targets, changes.release)
 
     @callback
@@ -413,7 +416,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         kept |= {device_id: reason for device_id in unlabeled if (reason := why_kept(self.hass, self.adopted[device_id].kind, device_id, self._carriers.get(device_id, [])))}
         release = [device_id for device_id in unlabeled if device_id not in kept]
         entries = self.hass.config_entries
-        if any(not entries.async_loaded_entries(kind) and entries.async_entries(kind, include_disabled=False) for kind in {self.adopted[device_id].kind for device_id in unlabeled}):
+        if any(not entries.async_loaded_entries(kind) and entries.async_entries(kind, include_ignore=False, include_disabled=False) for kind in {self.adopted[device_id].kind for device_id in unlabeled}):
             # The integration will be back, and nothing says when.
             self._follow_up()
         # What cannot be read may lack the label too.
@@ -531,7 +534,9 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         """Tell the standby the names and areas of what it holds, if they are news to it or some of it was missing."""
         if not self.link.connected:
             return
-        records, unreadable = self.adopted, [_mention(record) for record in self._unreadable.values()]
+        # The standby has nothing for an unfinished accessory that this server knows of, and a replaced one nothing at all.
+        records = {device_id: held for device_id, held in self.adopted.items() if not held.is_unfinished and self.homekit_mismatch(device_id) is None}
+        unreadable = [_mention(record) for record in self._unreadable.values()]
         if self.matter_mismatch:
             # The node IDs can belong to other devices there.
             records = {device_id: held for device_id, held in records.items() if held.kind is not Kind.MATTER}
@@ -542,7 +547,7 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         message = {
             "devices": [item for group in described.values() for item in group],
             "held": [*({"kind": held.kind.value, "standby_ref": held.standby_ref} for held in others), *unreadable],
-            "wanted": self._wanted(targets),
+            "wanted": [*self._wanted(targets), *self._wanted_accessories(targets, records)],
         }
         if message != self._described:
             self._asked_again = 0

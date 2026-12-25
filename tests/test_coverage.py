@@ -26,6 +26,8 @@ from custom_components.lifeboat.link import StandbyLink
 from .fake_matter import CODE
 from .fake_standby import until
 from .household import Household
+from .test_homekit import STANDBY
+from .test_homekit_sharing import HomeKit, homekit
 from .test_keeper import add_bridge, bring_back, recreate_label
 from .test_zigbee_sharing import LAMP, Zigbee, zigbee
 
@@ -1377,3 +1379,39 @@ async def test_an_old_copy_does_not_concern_other_devices(house: Household, zigb
     for _ in range(3):
         await clock.advance(HOURS)
     assert (verdict(house), verdict(house, "Lamp")) == ((True, None), (False, OLD_COPY))
+
+
+# HomeKit accessories.
+
+
+async def test_a_homekit_accessory_counts(house: Household, homekit: HomeKit, clock: Clock) -> None:
+    await homekit.add()
+    await house.start()
+    await until(lambda: state(house).state == "1")
+    assert state(house).attributes["devices"] == [covered("Thermostat")]
+    assert asked(house) == [{"kind": "homekit_controller", "standby_ref": ["e-1"], "entities": [{"key": asked(house)[0]["entities"][0]["key"], "entity_id": "climate.thermostat"}]}]
+
+
+async def test_an_unfinished_accessory_says_why(house: Household, homekit: HomeKit) -> None:
+    """The standby may have nothing for it yet, so there is nothing to test."""
+    await homekit.add()
+    house.server.replies["lifeboat/adopt_homekit"] = "homekit_failed"
+    await house.start()
+    assert verdict(house, "Thermostat") == (False, "refused: homekit_failed")
+    assert asked(house) == []
+
+    house.server.replies["lifeboat/adopt_homekit"] = homekit.adopt
+    await house.keeper.reconcile()
+    await until(lambda: verdict(house, "Thermostat") == (True, None))
+
+
+async def test_an_accessory_that_has_lost_the_key_gets_it_back(house: Household, homekit: HomeKit, clock: Clock) -> None:
+    """The daily test finds out, and the run after that puts it right."""
+    thermostat = await homekit.add()
+    await house.start()
+    await until(lambda: verdict(house, "Thermostat") == (True, None))
+    homekit.accessories[thermostat].drop(STANDBY)
+    await clock.advance(DAY + 1)
+    await until(lambda: homekit.knows_standby(thermostat) == "regular")
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: verdict(house, "Thermostat") == (True, None))

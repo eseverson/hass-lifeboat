@@ -100,12 +100,13 @@ async def ws_hello(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
     hass.data[_CONNECTION] = connection
     await watcher.async_hello(Primary(msg["primary_name"], msg["primary_host"], msg["primary_port"], msg["router_host"]))
     fabric, label = await async_fabric(hass)
+    controller = error = None
     try:
         controller = await async_controller(hass)
-    except HomeKitFailed:
-        # The log has the reason. Everything else works without it.
-        controller = None
-    homekit = {"homekit_controller": controller and controller.controller_id, "homekit_key": controller and controller.public_key}
+    except HomeKitFailed as err:
+        # Everything else works without it. The primary tells the user, who would otherwise be told to update Lifeboat.
+        error = str(err)
+    homekit = {"homekit_controller": controller and controller.controller_id, "homekit_key": controller and controller.public_key, "homekit_error": error}
     connection.send_result(msg["id"], {"protocol": PROTOCOL, "matter_fabric": fabric, "matter_label": label, **homekit})
 
 

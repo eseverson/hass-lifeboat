@@ -199,6 +199,8 @@ async def accessories(hass: HomeAssistant, socket_enabled: None, mock_async_zero
         patch("aiohomekit.zeroconf.find_brower_for_hap_type"),
         # It waits ten seconds for one that is off.
         patch("aiohomekit.controller.ip.pairing.asyncio_timeout", lambda _: asyncio.timeout(2)),
+        # The integration sets a timer after each poll, which it does not cancel when it is unloaded, and subscribes with a delay, which could fall into any part of a test.
+        patch.multiple("homeassistant.components.homekit_controller.connection", DEBOUNCE_COOLDOWN=0, SUBSCRIBE_COOLDOWN=0),
     ):
         yield start
         await _unload(hass, "homekit_controller")
