@@ -593,9 +593,12 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
     # The YAML configuration has named another place before.
     left = await _async_delete_copies(hass, copies, database)
     # Read again, because it can have changed meanwhile. What it says about another network does not apply to this one.
-    if (record := watcher.zigbee) is None or record.entry_id != shared.entry_id:
+    record = watcher.zigbee
+    # These are about the devices, which are the same if ZHA was set up anew.
+    off_here = [unique_id for unique_id in record.off_here if unique_id in shared.alarms] if record else []
+    if record is None or record.entry_id != shared.entry_id:
         record = ZigbeeRecord(shared.entry_id, shared.made)
-    await watcher.async_set_zigbee(replace(record, made=shared.made, alarms=shared.alarms, copies=_recorded(hass, [database, *left])))
+    await watcher.async_set_zigbee(replace(record, made=shared.made, alarms=shared.alarms, copies=_recorded(hass, [database, *left]), off_here=off_here))
     if entry is None:
         await hass.config_entries.async_add(
             ConfigEntry(

@@ -47,7 +47,7 @@ class SafetyWatch:
 
     The alarms are in the watcher, which stores them: noted while it is not known yet that the primary is down, and then announced.
 
-    Zigbee sensors reach the standby only while it has the radio. What they were before that is known from the copy of the network, until ZHA here has said something else.
+    Zigbee sensors reach the standby only while it has the radio, and then nobody else hears them. What they were before that is known from the copy of the network, except for those whose last word here was off.
     """
 
     def __init__(self, hass: HomeAssistant, entry: LifeboatConfigEntry, watcher: Watcher, outbox: Outbox) -> None:
@@ -77,9 +77,12 @@ class SafetyWatch:
 
     @callback
     def heard(self) -> None:
-        """Forget the alarms: the primary was there to report them."""
-        if self._watcher.noted or self._watcher.announced:
-            self._watcher.set_alarms([], [])
+        """Forget the alarms: the primary was there to report them. Only a Zigbee sensor that still speaks here is not heard by the primary. Once it does not, what it said here is out of date."""
+        speaking = {entity_id for entity_id in self._watcher.shown if self._zigbee_id(entity_id) is not None and _is_on(self.hass.states.get(entity_id)) is not None}
+        self._on = {entity_id: on for entity_id, on in self._on.items() if self._zigbee_id(entity_id) is None or entity_id in speaking}
+        going_on = [entity_id for entity_id in self._watcher.announced if entity_id in speaking]
+        if self._watcher.noted or self._watcher.announced != going_on:
+            self._watcher.set_alarms([], going_on)
 
     @callback
     def went_down(self) -> None:
@@ -96,24 +99,15 @@ class SafetyWatch:
             self._watcher.set_alarms([entity_id for entity_id in noted if entity_id in shown], [entity_id for entity_id in announced if entity_id in shown])
 
     @callback
-    def new_copy(self) -> None:
-        """Forget what the Zigbee sensors said in an earlier outage: the primary has heard them since, and the new copy of the network has what they told it."""
-        entities = er.async_get(self.hass)
-        self._on = {entity_id: on for entity_id, on in self._on.items() if (entry := entities.async_get(entity_id)) is not None and entry.platform != Kind.ZHA}
-
-    @callback
-    def _is_doubtful(self, entity_id: str) -> bool:
-        """Whether the off of a sensor with an alarm can be from before the alarm: after a power cut, that is what ZHA's database may still have."""
+    def _zigbee_id(self, entity_id: str) -> str | None:
+        """The unique ID of a Zigbee sensor, or None if it is something else. Looked up each time, because the copy arrives before its sensors are registered."""
         entry = er.async_get(self.hass).async_get(entity_id)
-        return entity_id in self._not_on_yet and entry is not None and entry.platform == Kind.ZHA
+        return entry.unique_id if entry is not None and (entry.domain, entry.platform) == (Platform.BINARY_SENSOR, Kind.ZHA) else None
 
     @callback
-    def _alarm_in_copy(self, entity_id: str) -> str | None:
-        """The unique ID of a Zigbee sensor that was on in the copy of the network, or None. Looked up each time, because the copy arrives before its sensors are registered."""
-        record, entry = self._watcher.zigbee, er.async_get(self.hass).async_get(entity_id)
-        if record is None or entry is None or (entry.domain, entry.platform) != (Platform.BINARY_SENSOR, Kind.ZHA):
-            return None
-        return entry.unique_id if entry.unique_id in record.alarms else None
+    def _is_surely_off(self, entity_id: str) -> bool:
+        """Whether a sensor whose last word was off can be taken at that. A Zigbee sensor cannot if the radio is gone since, nor after a power cut, when ZHA's database may still have the off from before the alarm."""
+        return self._zigbee_id(entity_id) is None or (entity_id not in self._not_on_yet and _is_on(self.hass.states.get(entity_id)) is False)
 
     @callback
     def _concerns(self, data: EventStateChangedData) -> bool:
@@ -133,45 +127,46 @@ class SafetyWatch:
             return
         self._on[entity_id] = on
         now = monotonic()
-        alarm_in_copy = self._alarm_in_copy(entity_id)
+        is_hazard = _hazard(self.hass, entity_id) is not None
+        is_reported = False
+        if is_hazard and (unique_id := self._zigbee_id(entity_id)) is not None:
+            is_reported = before is None and self._watcher.is_on_in_copy(unique_id)
+            self._watcher.set_off_here(unique_id, off=not on)
         if not on:
             self._off_since[entity_id] = now
-            if alarm_in_copy is not None:
-                self._watcher.end_alarm_in_copy(alarm_in_copy)
             return
-        if before is None and alarm_in_copy is not None:
-            # The primary was there to report it.
+        # The primary was there to report it.
+        if is_reported:
             return
         off_for = now - self._off_since.pop(entity_id, now)
         noted, announced = self._watcher.noted, self._watcher.announced
         same_alarm = entity_id in (*noted, *announced) and off_for < SAFETY_CLEAR_AFTER
-        if same_alarm or _hazard(self.hass, entity_id) is None:
+        if same_alarm or not is_hazard:
             return
         # Also one that was announced, if it ended while nothing could be said about it.
         self._watcher.set_alarms([*(other for other in noted if other != entity_id), entity_id], [other for other in announced if other != entity_id])
 
     @callback
     def _announce(self, _now: datetime | None = None) -> None:
-        """If the primary is down, say which sensors have turned on, and which of those that this was said of have been off for long enough."""
+        """Say which sensors have turned on, and which of those that this was said of have been off for long enough. If the primary is not down, only of the Zigbee sensors: whatever they say here, nobody else hears."""
         self._stop_waiting()
-        if self._watcher.status is not Status.DOWN:
-            return
         now = monotonic()
-        noted = self._watcher.noted
-        alarms = [*self._watcher.announced, *noted]
+        is_down = self._watcher.status is Status.DOWN
+        noted, announced = self._watcher.noted, self._watcher.announced
+        alarms = [entity_id for entity_id in (*announced, *noted) if is_down or self._zigbee_id(entity_id) is not None]
+        new = [entity_id for entity_id in alarms if entity_id in noted]
         over = [entity_id for entity_id in alarms if now - self._off_since.get(entity_id, now) >= SAFETY_CLEAR_AFTER]
         # A missing all-clear is better than a false one. The alarm ends all the same, so that the next on is announced.
-        cleared = [entity_id for entity_id in over if not self._is_doubtful(entity_id)]
-        for entity_id, on in (*((entity_id, True) for entity_id in noted), *((entity_id, False) for entity_id in cleared)):
+        cleared = [entity_id for entity_id in over if self._is_surely_off(entity_id)]
+        for entity_id, on in (*((entity_id, True) for entity_id in new), *((entity_id, False) for entity_id in cleared)):
             try:
                 self._send(entity_id, on=on)
             # One sensor must not cost the others their alert.
             except Exception:
                 _LOGGER.exception("Could not announce %s", entity_id)
-        going_on = [entity_id for entity_id in alarms if entity_id not in over]
-        if noted or over:
-            self._watcher.set_alarms([], going_on)
-        if off_since := [self._off_since[entity_id] for entity_id in going_on if entity_id in self._off_since]:
+        if new or over:
+            self._watcher.set_alarms([entity_id for entity_id in noted if entity_id not in new], [entity_id for entity_id in (*announced, *new) if entity_id not in over])
+        if off_since := [self._off_since[entity_id] for entity_id in alarms if entity_id not in over and entity_id in self._off_since]:
             self._cancel_timer = async_call_later(self.hass, min(off_since) + SAFETY_CLEAR_AFTER - now, self._announce)
 
     @callback
@@ -191,7 +186,8 @@ class SafetyWatch:
         area = ar.async_get(self.hass).async_get_area(area_id) if area_id else None
         primary = self._watcher.primary.name if self._watcher.primary else "the main server"
         title = f"{hazard.capitalize()} detected: {name}" if on else f"No more {hazard}: {name}"
-        text = f"Noticed by the standby while {primary} is down."
+        reason = f"{primary} is down" if self._watcher.status is Status.DOWN else "it has the Zigbee radio"
+        text = f"Noticed by the standby while {reason}."
         if area:
             text = f"{area.name}. {text}"
         # An alarm that has not even got through yet is not sent again, so that a sensor that keeps changing neither piles up messages nor holds up the one that counts.

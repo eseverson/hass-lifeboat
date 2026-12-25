@@ -14,11 +14,10 @@ from homeassistant.components.binary_sensor import BinarySensorDeviceClass, Bina
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.lifeboat.naming import async_apply
 from custom_components.lifeboat.outage import Status
-from custom_components.lifeboat.safety import SafetyWatch
 from custom_components.lifeboat.watch import Watcher
 from custom_components.lifeboat.zigbee import async_prepare, async_prepared_entry
 
@@ -91,8 +90,8 @@ class Sensors:
         await async_prepare(self._scene.hass, self._scene.watcher, network(self._tmp_path, made=self._world.wall, alarms=list(alarms), **changes))
 
     async def report(self, unique_id: str, wet: bool) -> None:
-        """One of them says something while the standby has the radio."""
-        assert self._scene.runner.holding
+        """One of them says something while ZHA runs on the standby."""
+        assert self.state(unique_id).state in ("on", "off")
         self.wet[unique_id] = wet
         self._entities[unique_id].async_write_ha_state()
         await self._scene.clock.settle()
@@ -121,6 +120,14 @@ async def lose_the_radio(scene: Scene) -> None:
     connection.drop()
     await scene.clock.advance(1)
     assert scene.is_off
+
+
+async def be_gone_for_a_moment(scene: Scene) -> None:
+    """The sensor cannot be reached, and then says the same as before. That must not start the minute over in which it has to be off."""
+    entity_id, name = SENSORS[SINK]
+    for state in ("unavailable", "off"):
+        scene.hass.states.async_set(entity_id, state, {"friendly_name": name})
+        await scene.clock.settle()
 
 
 async def primary_returns(scene: Scene) -> None:
@@ -158,48 +165,91 @@ async def test_the_copy_arrives_before_its_sensors_are_registered(scene: Scene, 
     assert scene.titles == ["noir is down"]
 
 
-@pytest.mark.parametrize("on", [True, False])
-async def test_a_new_copy_replaces_what_was_known_from_an_earlier_outage(scene: Scene, sensors: Sensors, on: bool) -> None:
-    """Whatever ZHA said here then, the primary has heard the sensor since."""
+@pytest.mark.parametrize("copied", [True, False], ids=["on in the new copy", "off in the new copy"])
+@pytest.mark.parametrize("last", [True, False], ids=["last on here", "last off here"])
+async def test_a_new_copy_after_an_earlier_outage(scene: Scene, sensors: Sensors, last: bool, copied: bool) -> None:
+    """It counts more than an "on" from here, because the primary has had the radio since. But its own "on" can be older than an "off" from here."""
     await sensors.copy()
-    sensors.wet[SINK] = not on
+    sensors.wet[SINK] = last
     await scene.outage()
     await primary_returns(scene)
-    await sensors.copy(*([SINK] if on else []))
+    await sensors.copy(*([SINK] if copied else []))
     scene.phone.clear()
     sensors.wet[SINK] = True
     await scene.outage()
-    assert scene.titles == (["noir is down"] if on else ["noir is down", DETECTED])
+    assert scene.titles == (["noir is down"] if last and copied else ["noir is down", DETECTED])
+
+
+@pytest.mark.parametrize("restarts", [False, True])
+async def test_the_primary_comes_back_with_an_on_that_is_out_of_date(scene: Scene, sensors: Sensors, restarts: bool) -> None:
+    """A battery sensor that dried during the outage does not tell the primary so until it reports again."""
+    await sensors.copy(SINK)
+    sensors.wet[SINK] = True
+    await scene.outage()
+    await sensors.report(SINK, False)
+    await primary_returns(scene)
+    await sensors.copy(SINK)
+    if restarts:
+        await scene.reload()
+        await scene.primary.beat()
+    scene.phone.clear()
+    sensors.wet[SINK] = True
+    await scene.outage()
+    assert scene.titles == ["noir is down", DETECTED]
+    # It has said on here since, so the next copy counts again.
+    await primary_returns(scene)
+    await sensors.copy(SINK)
+    scene.phone.clear()
+    await scene.outage()
+    assert scene.titles == ["noir is down"]
+
+
+async def test_a_copy_in_which_the_sensor_is_off_ends_the_doubt(scene: Scene, sensors: Sensors) -> None:
+    """The primary has heard then that it is dry, and later that it is wet again."""
+    await sensors.copy(SINK)
+    sensors.wet[SINK] = True
+    await scene.outage()
+    await sensors.report(SINK, False)
+    assert set(scene.watcher.zigbee.off_here) == {SINK, BOILER}
+    await primary_returns(scene)
+    await sensors.copy(SINK)
+    assert scene.watcher.zigbee.off_here == [SINK]
+    await sensors.copy()
+    assert scene.watcher.zigbee.off_here == []
+    await sensors.copy(SINK)
+    scene.phone.clear()
+    sensors.wet[SINK] = True
+    await scene.outage()
+    assert scene.titles == ["noir is down"]
 
 
 async def test_a_zha_that_was_set_up_anew_on_the_primary(scene: Scene, sensors: Sensors) -> None:
-    """Its sensors are deleted here and registered again, under the same names."""
+    """Its sensors are deleted here and registered again, under the same names. They are the same devices, so what they said last still counts."""
     await sensors.copy()
-    sensors.wet[SINK] = True
     await scene.outage()
+    await sensors.report(BOILER, True)
     await primary_returns(scene)
-    await sensors.copy(entry_id="01ANOTHERZHAENTRY")
+    await sensors.copy(SINK, BOILER, entry_id="01ANOTHERZHAENTRY")
     assert er.async_get(scene.hass).async_get(SENSORS[SINK][0]) is None
     await sensors.describe()
     scene.phone.clear()
+    sensors.wet[SINK] = True
     await scene.outage()
     assert scene.titles == ["noir is down", DETECTED]
 
 
-async def test_without_a_new_copy_what_was_known_stays(scene: Scene, sensors: Sensors) -> None:
-    """The primary has crashed again before it could send one."""
+async def test_the_next_outage_without_a_new_copy(scene: Scene, sensors: Sensors) -> None:
+    """The primary has crashed again before it could send one, but it had the radio. The sensor may have been dry in between."""
     await sensors.copy()
     sensors.wet[SINK] = True
     await scene.outage()
-    # That it has lost the radio is in the same record as the copy.
-    await lose_the_radio(scene)
     await primary_returns(scene)
     await scene.outage()
-    assert scene.titles == ["noir is down", DETECTED, "noir is back", "noir is down"]
+    assert scene.titles == ["noir is down", DETECTED, "noir is back", "noir is down", DETECTED]
 
 
-async def test_a_new_copy_says_nothing_about_other_sensors(scene: Scene, sensors: Sensors) -> None:
-    """They reach the standby all the time, so what they said last is still the best there is."""
+async def test_other_sensors_are_not_forgotten(scene: Scene, sensors: Sensors) -> None:
+    """They reach the standby all the time, so what they said last still counts when the primary is back."""
     er.async_get(scene.hass).async_get_or_create("binary_sensor", "mqtt", "bath", suggested_object_id="bath", original_device_class="moisture")
     await scene.watcher.async_set_shown([*scene.watcher.shown, "binary_sensor.bath"])
     for state in ("off", "on"):
@@ -296,10 +346,7 @@ async def test_an_alarm_that_a_power_cut_kept_out_of_zhas_database(scene: Scene,
     """A false "No more water" would be worse than none. But the sensor may really be dry, so later on it is announced again."""
     await lose_power_after_an_alarm(scene, sensors)
     await scene.clock.advance(30)
-    # That it is gone for a moment does not start the time over.
-    for state in ("unavailable", "off"):
-        scene.hass.states.async_set(SENSORS[SINK][0], state)
-        await scene.clock.settle()
+    await be_gone_for_a_moment(scene)
     await scene.clock.advance(seconds - 30)
     assert scene.titles == ["noir is down", DETECTED]
     await sensors.report(SINK, True)
@@ -397,20 +444,24 @@ async def test_a_standby_that_crashed_with_the_radio(stage: Scene, zha_sensors: 
 
 
 @who_is_first
-async def test_an_alarm_noted_before_a_power_cut(stage: Scene, zha_sensors: Sensors, hass_storage: dict[str, Any], tmp_path: Path, lifeboat_takes: float) -> None:
-    """The primary was back for a moment while the standby still had the radio. ZHA's old "off" can arrive before the declaration, and arrives again with the radio."""
-    await start_after_crash(stage, zha_sensors, hass_storage, tmp_path, lifeboat_takes, status="up", noted=[SENSORS[SINK][0]])
-    assert stage.titles == []
-    # Until then the primary could just be starting as well.
+async def test_a_crash_while_the_primary_was_coming_back(stage: Scene, zha_sensors: Sensors, hass_storage: dict[str, Any], tmp_path: Path, lifeboat_takes: float) -> None:
+    """If ZHA says something here before Lifeboat stops it, nobody else has heard it."""
+    zha_sensors.wet[SINK] = True
+    await start_after_crash(stage, zha_sensors, hass_storage, tmp_path, lifeboat_takes, status="up")
+    assert stage.titles == ([DETECTED] if lifeboat_takes else [])
+    # The primary is down after all. Until that is clear, it could just be starting as well.
     await stage.clock.until(lambda: stage.runner.holding, 900)
-    assert zha_sensors.state().state == "off"
-    await stage.clock.advance(120)
-    assert stage.titles == ["noir is down", DETECTED]
-    await zha_sensors.report(SINK, True)
-    assert stage.titles == ["noir is down", DETECTED, DETECTED]
+    assert stage.titles == ([DETECTED, "noir is down"] if lifeboat_takes else ["noir is down", DETECTED])
+
+
+async def test_a_record_from_before_the_last_word_was_stored(stage: Scene, zha_sensors: Sensors, hass_storage: dict[str, Any], tmp_path: Path) -> None:
+    zha_sensors.wet[SINK] = True
+    await start_after_crash(stage, zha_sensors, hass_storage, tmp_path, 0, alarms=[SINK])
+    await stage.clock.until(lambda: stage.runner.holding, 15)
+    assert (stage.titles, stage.watcher.zigbee.alarms, stage.watcher.zigbee.off_here) == ([], [SINK], [])
     await zha_sensors.report(SINK, False)
-    await stage.clock.advance(60)
-    assert stage.titles == ["noir is down", DETECTED, DETECTED, NO_MORE]
+    await zha_sensors.report(SINK, True)
+    assert stage.titles == [DETECTED]
 
 
 async def test_a_zigbee_sensor_that_turned_off_while_it_was_not_labeled(scene: Scene, sensors: Sensors) -> None:
@@ -447,8 +498,99 @@ async def test_only_zhas_binary_sensors_are_in_the_copy(scene: Scene, sensors: S
     assert scene.titles == ["noir is down", "Water detected: Other"]
 
 
-async def test_the_copy_does_not_depend_on_the_safety_alerts(scene: Scene, sensors: Sensors, caplog: pytest.LogCaptureFixture) -> None:
-    with patch.object(SafetyWatch, "new_copy", side_effect=RuntimeError("broken")):
-        await sensors.copy(BOILER)
-    assert scene.watcher.zigbee.alarms == [BOILER]
-    assert "RuntimeError: broken" in caplog.text
+@pytest.mark.parametrize("lost", [True, False], ids=["radio lost", "primary's port open"])
+async def test_no_all_clear_for_a_sensor_that_cannot_be_heard_any_more(scene: Scene, sensors: Sensors, lost: bool) -> None:
+    """A sensor in a puddle flutters, so its "off" from a few seconds before is no proof."""
+    await sensors.copy()
+    await scene.outage()
+    await sensors.report(SINK, True)
+    await sensors.report(SINK, False)
+    await scene.clock.advance(5)
+    if lost:
+        await lose_the_radio(scene)
+    else:
+        scene.primary.speaks_after = None
+        scene.primary.boot()
+    await scene.clock.advance(57)
+    assert sensors.state() is None
+    assert scene.titles == ["noir is down", DETECTED]
+    if not lost:
+        scene.primary.crash()
+    await scene.clock.until(lambda: scene.runner.holding, 600)
+    await scene.clock.advance(120)
+    assert scene.titles == ["noir is down", DETECTED]
+    await sensors.report(SINK, True)
+    assert scene.titles == ["noir is down", DETECTED, DETECTED]
+
+
+async def test_an_alarm_after_the_primary_was_heard_while_zha_still_runs_here(scene: Scene, sensors: Sensors) -> None:
+    """Only the standby hears the sensor then, and heartbeats go on."""
+    calls = async_capture_events(scene.hass, "call_service")
+    await sensors.copy()
+    await scene.outage()
+    scene.zha.unloads = 200
+    scene.primary.boot()
+    await scene.clock.until(lambda: scene.watcher.status is Status.UP)
+    assert scene.titles == ["noir is down", "noir is back"]
+    await sensors.report(SINK, True)
+    assert scene.titles[2:] == [DETECTED]
+    assert calls[-1].data["service_data"]["message"] == "Noticed by the standby while it has the Zigbee radio."
+    await scene.clock.advance(65)
+    # It flutters, with a heartbeat in each pause.
+    for _ in range(2):
+        await sensors.report(SINK, False)
+        await scene.clock.advance(35)
+        await sensors.report(SINK, True)
+    assert scene.watcher.status is Status.UP
+    assert scene.titles[2:] == [DETECTED]
+    # Once ZHA has stopped here, it is up to the primary to say that it is over.
+    await sensors.report(SINK, False)
+    await scene.clock.until(lambda: scene.is_off, 200)
+    await scene.clock.advance(60)
+    assert scene.watcher.announced == []
+
+
+async def test_an_all_clear_after_the_primary_was_heard_while_zha_still_runs_here(scene: Scene, sensors: Sensors) -> None:
+    await sensors.copy()
+    await scene.outage()
+    await sensors.report(SINK, True)
+    scene.zha.unloads = 200
+    scene.primary.boot()
+    await scene.clock.until(lambda: scene.watcher.status is Status.UP)
+    await sensors.report(SINK, False)
+    await scene.clock.advance(35)
+    await be_gone_for_a_moment(scene)
+    await scene.clock.advance(24)
+    assert scene.titles == ["noir is down", DETECTED, "noir is back"]
+    await scene.clock.advance(1)
+    assert scene.titles == ["noir is down", DETECTED, "noir is back", NO_MORE]
+    await scene.clock.until(lambda: scene.is_off, 300)
+
+
+async def test_another_sensor_waits_for_the_declaration_all_the_same(scene: Scene, sensors: Sensors) -> None:
+    """The primary may hear that one, also while ZHA still runs here."""
+    er.async_get(scene.hass).async_get_or_create("binary_sensor", "mqtt", "bath", suggested_object_id="bath", original_device_class="moisture")
+    await scene.watcher.async_set_shown([*scene.watcher.shown, "binary_sensor.bath"])
+    await sensors.copy()
+    await scene.outage()
+    scene.zha.unloads = 200
+    scene.primary.boot()
+    await scene.clock.until(lambda: scene.watcher.status is Status.UP)
+    scene.phone.clear()
+    scene.primary.crash()
+    scene.hass.states.async_set("binary_sensor.bath", "on", {"friendly_name": "Bath"})
+    await scene.clock.settle()
+    assert scene.titles == []
+    await sensors.report(SINK, True)
+    assert scene.titles == [DETECTED]
+    await scene.clock.until(lambda: scene.runner.holding, 600)
+    scene.zha.unloads = 0.5
+    assert scene.titles == [DETECTED, "noir is down", "Water detected: Bath"]
+
+
+async def test_the_last_word_is_only_stored_for_safety_sensors(scene: Scene, sensors: Sensors) -> None:
+    """A door or a motion sensor would have the store written all the time."""
+    er.async_get(scene.hass).async_update_entity(SENSORS[BOILER][0], device_class="door")
+    await scene.outage()
+    assert sensors.state(BOILER).state == "off"
+    assert scene.watcher.zigbee.off_here == [SINK]
