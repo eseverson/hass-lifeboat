@@ -42,6 +42,8 @@ class Household:
         self.absent: set[str] = set()
         # Whether the standby has a copy of the Zigbee network, and with it the entry that its devices are registered for.
         self.has_zigbee = False
+        # How much time has passed with later(), in seconds, for a test that gives the code a clock.
+        self.passed = 0.0
         commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "prepare_zigbee": self._prepare_zigbee, "release_zigbee": self._release_zigbee, "describe": self._describe, "test": self._test}
         server.replies.update({f"lifeboat/{command}": reply for command, reply in commands.items()})
 
@@ -104,6 +106,7 @@ class Household:
 
     async def later(self, seconds: float) -> None:
         """Let time pass, and give what was due then a moment to finish."""
+        self.passed += seconds
         async_fire_time_changed(self.hass, dt_util.utcnow() + timedelta(seconds=seconds))
         await self.hass.async_block_till_done()
         await asyncio.sleep(0.05)

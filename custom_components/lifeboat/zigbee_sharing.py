@@ -2,9 +2,11 @@
 
 import logging
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Collection, Coroutine
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final
 
 import probatio as vol
@@ -14,7 +16,18 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
-from .const import ENTRY_TIMEOUT, REASON_UPDATE, RETRY_AFTER, ZIGBEE_COPY_DELAY, ZIGBEE_COPY_INTERVAL, ZIGBEE_COPY_MAX, ZIGBEE_LOOK_INTERVAL
+from .const import (
+    ENTRY_TIMEOUT,
+    REASON_UPDATE,
+    RETRY_AFTER,
+    ZIGBEE_CHANGE_COPIES,
+    ZIGBEE_CHANGE_PERIOD,
+    ZIGBEE_COPY_DELAY,
+    ZIGBEE_COPY_INTERVAL,
+    ZIGBEE_COPY_MAX,
+    ZIGBEE_COPY_PAUSE,
+    ZIGBEE_LOOK_INTERVAL,
+)
 from .entry_sharing import REASON_NOT_CONNECTED
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter_sharing import REASON_UNEXPECTED, Refused
@@ -37,7 +50,7 @@ class NetworkRecord:
 
     # Of the ZHA entry whose network it is.
     entry_id: str
-    # Set before the standby is told to delete the copy, which is finished whatever happens to the label.
+    # Set once no Zigbee device has the label any more. From then on, the standby is told to delete the copy until it has, also if the label itself disappears.
     releasing: bool = False
 
 
@@ -74,7 +87,11 @@ class ZigbeeSharing(ABC):
     _network_wanted: bool
     _network_problem: str | None
     _copy_due: bool
+    _change_due: bool
+    _copy_sent: float | None
+    _change_copies: deque[float]
     _cancel_copy: CALLBACK_TYPE | None
+    _cancel_retry: CALLBACK_TYPE | None
     _fingerprint: str | None
     _safety_sensors: dict[str, str]
     _alarms_sent: list[str]
@@ -117,18 +134,36 @@ class ZigbeeSharing(ABC):
             self.entry.async_on_unload(remove)
 
     @callback
-    def _copy_later(self, delay: float = ZIGBEE_COPY_DELAY) -> None:
+    def _copy_after_change(self) -> None:
         """Make a copy once nothing has changed for a while. If that never happens, there is still the hourly one."""
         if self._stopped:
             return
         if self._cancel_copy is not None:
             self._cancel_copy()
-        self._cancel_copy = async_call_later(self.hass, delay, self._async_settled_down)
+        self._cancel_copy = async_call_later(self.hass, ZIGBEE_COPY_DELAY, self._async_settled_down)
 
     @callback
     def _async_settled_down(self, now: Any) -> None:
         self._cancel_copy = None
+        if (pause := self._pause_left()) > 0:
+            self._cancel_copy = async_call_later(self.hass, pause, self._async_settled_down)
+            return
+        self._change_due = True
         self._async_copy_now(now)
+
+    @callback
+    def _pause_left(self) -> float:
+        """How long the next copy because of a change still has to wait, for example if a sensor keeps changing."""
+        now = monotonic()
+        if self._copy_sent is None or len(self._change_copies) < ZIGBEE_CHANGE_COPIES or now - self._change_copies[0] >= ZIGBEE_CHANGE_PERIOD:
+            return 0
+        return self._copy_sent + ZIGBEE_COPY_PAUSE - now
+
+    @callback
+    def _copy_for_connection(self) -> None:
+        """Have the next run make a copy, because the standby can be another one or restored from an old backup. But not every time that a bad connection comes back, or a standby that the last copy has brought down."""
+        if self._copy_sent is None or monotonic() - self._copy_sent >= ZIGBEE_COPY_PAUSE:
+            self._copy_due = True
 
     @callback
     def _async_copy_now(self, _now: Any) -> None:
@@ -140,9 +175,13 @@ class ZigbeeSharing(ABC):
     @callback
     def _async_compare_network(self, _now: Any) -> None:
         """Notice changed settings of the network, which nothing announces, and that ZHA has stopped or is running again."""
-        if (fingerprint := async_fingerprint(self.hass)) != self._fingerprint:
+        fingerprint = async_fingerprint(self.hass)
+        if self._fingerprint is None:
+            # Nothing has changed, and the first copy is still to come.
             self._fingerprint = fingerprint
-            self._copy_later()
+        elif self._fingerprint != (fingerprint or ""):
+            self._fingerprint = fingerprint or ""
+            self._copy_after_change()
 
     @callback
     def _async_device_changed(self, event: Event[dr.EventDeviceRegistryUpdatedData]) -> None:
@@ -156,7 +195,7 @@ class ZigbeeSharing(ABC):
             case _:
                 return
         if self._network is not None and entry_id == self._network.entry_id:
-            self._copy_later()
+            self._copy_after_change()
 
     @callback
     def _is_safety_sensor(self, data: EventStateChangedData) -> bool:
@@ -165,7 +204,7 @@ class ZigbeeSharing(ABC):
     @callback
     def _async_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
         if _is_on(event.data["old_state"]) is not _is_on(event.data["new_state"]):
-            self._copy_later()
+            self._copy_after_change()
 
     @callback
     def _alarms(self) -> list[str]:
@@ -174,31 +213,40 @@ class ZigbeeSharing(ABC):
 
     # Sharing and releasing.
 
-    async def _share_zigbee(self, targets: list[Target], release: list[str]) -> bool:
-        """Have the standby keep the network for the Zigbee devices, and delete it once there is none left. Returns whether it has a new copy."""
-        before = self._network_problem
+    async def _share_zigbee(self, targets: list[Target], release: list[str], *, may_release: bool = True) -> None:
+        """Record the Zigbee devices, and whether the standby is to have the network. That takes no time, unlike what _update_network then does about it. Without the label, no release may begin."""
         self._drop_records(Kind.ZHA, release)
-        targets = [target for target in targets if target.kind is Kind.ZHA]
-        if targets:
+        if self.zigbee_copied is not None:
+            self._record_by_entities(targets, Kind.ZHA)
+        if zigbee := [target for target in targets if target.kind is Kind.ZHA]:
             entities = er.async_get(self.hass)
-            entries = [entry for target in targets for entity_id in target.entity_ids if (entry := entities.async_get(entity_id))]
+            entries = [entry for target in zigbee for entity_id in target.entity_ids if (entry := entities.async_get(entity_id))]
             self._safety_sensors = {entry.entity_id: entry.unique_id for entry in entries if safety_class(entry)}
         # A record that cannot be read may be of a Zigbee device too.
         held = any(held.kind is Kind.ZHA for held in self.adopted.values()) or any(isinstance(record, dict) and record.get("kind") == Kind.ZHA for record in self._unreadable.values())
-        self._network_wanted = bool(targets) or held
+        self._network_wanted = bool(zigbee) or held
+        if self._network is not None and may_release and not self._network_wanted:
+            self._network = replace(self._network, releasing=True)
+        await self._async_save()
+
+    async def _update_network(self, targets: list[Target]) -> bool:
+        """Give the standby a copy of the network if one is due, or have it delete the last one if a release has begun. That can take minutes. Returns whether it has a new copy."""
         copied = False
         if self._network_wanted:
             self._clear_issue(NOT_RELEASED_ISSUE)
+            before = self._network_problem
             if self._copy_due:
                 copied = await self._copy_network()
-            elif self._cancel_copy is None and self._alarms() != self._alarms_sent:
+            elif self._cancel_copy is None and self._cancel_retry is None and self._alarms() != self._alarms_sent:
                 # A sensor that was on already has got the label.
-                self._copy_later()
+                self._copy_after_change()
+            self._show_problem([target for target in targets if target.kind is Kind.ZHA], before)
+            if copied:
+                self._record_by_entities(targets, Kind.ZHA)
         else:
-            await self._release_network()
-        self._show_problem(targets, before)
-        if self.zigbee_copied is not None:
-            self._record_by_entities(targets, Kind.ZHA)
+            self._copy_due = True
+            if self._network is not None and self._network.releasing:
+                await self._release_network()
         await self._async_save()
         return copied
 
@@ -219,8 +267,12 @@ class ZigbeeSharing(ABC):
             return False
         # Before the copy is made, because of what changes while it is on its way. After a failure, not every run sends one: each can take the standby minutes.
         self._copy_due = False
+        is_change, self._change_due = self._change_due, False
+        if self._cancel_retry is not None:
+            self._cancel_retry()
+            self._cancel_retry = None
         try:
-            await self._send_copy()
+            await self._send_copy(is_change)
         except Refused as err:
             # Trying again is of no use before the hour is over, or before something changes.
             self._network_problem = str(err)
@@ -236,14 +288,15 @@ class ZigbeeSharing(ABC):
         else:
             self._network_problem = None
             return True
-        self._copy_later(RETRY_AFTER)
+        # Apart from the wait after a change, so that neither replaces the other.
+        self._cancel_retry = async_call_later(self.hass, RETRY_AFTER, self._async_copy_now)
         return False
 
-    async def _send_copy(self) -> None:
+    async def _send_copy(self, is_change: bool) -> None:
         if (reason := async_why_not_shared(self.hass)) is not None:
             raise Refused(reason)
         if self._fingerprint is None:
-            self._fingerprint = async_fingerprint(self.hass)
+            self._fingerprint = async_fingerprint(self.hass) or ""
         alarms = self._alarms()
         shared = await async_make_copy(self.hass, alarms)
         if len(shared.token) > ZIGBEE_COPY_MAX:
@@ -252,31 +305,29 @@ class ZigbeeSharing(ABC):
         # First, because the standby can have the copy even if its reply never arrives.
         self._network = NetworkRecord(shared.entry_id)
         await self._async_save()
+        self._copy_sent = monotonic()
+        if is_change:
+            self._change_copies.append(self._copy_sent)
         try:
             await self.link.call("lifeboat/prepare_zigbee", timeout=ENTRY_TIMEOUT, **shared.as_fields())
         except StandbyError as err:
             if err.code == "unknown_command":
-                # It has not looked at what was sent.
-                self._network = before
+                # It has not looked at what was sent, and once it is updated, it gets a copy as soon as it connects.
+                self._network, self._copy_sent = before, None
                 raise Refused(REASON_UPDATE) from None
             raise
         self.zigbee_copied = shared.made
         self._alarms_sent = alarms
 
     async def _release_network(self) -> None:
-        """Have the standby delete its copy, if it may have one. No device is left that could show a failure, and the key of the network is in the copy, so Repairs shows it until this has worked."""
+        """Have the standby delete its copy, if it has one. No device is left that could show a failure, and the key of the network is in the copy, so Repairs shows it until this has worked."""
         self.zigbee_copied = None
-        self._copy_due = True
-        if self._network is None:
-            return
-        self._network = replace(self._network, releasing=True)
-        await self._async_save()
         try:
-            # As long as for a copy: the standby may still be storing one, and it loads ZHA to delete the entry, which can include installing it.
+            # As long as for a copy: the standby finishes one that it is storing, and Home Assistant loads ZHA to delete the entry, which can include installing it. One that is not that far yet, the standby refuses from now on.
             await self.link.call("lifeboat/release_zigbee", timeout=ENTRY_TIMEOUT)
         except (StandbyUnavailable, StandbyError) as err:
             if self._network_problem != (reason := describe_error(err)):
-                _LOGGER.warning("The standby still has a copy of the Zigbee network: %s", reason)
+                _LOGGER.warning("The standby may still have a copy of the Zigbee network: %s", reason)
             self._network_problem = reason
             self._raise_issue(NOT_RELEASED_ISSUE, NOT_RELEASED_ISSUE, {"reason": reason})
             self._follow_up()

@@ -5,14 +5,15 @@ import logging
 import zlib
 from collections.abc import Iterator
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
-from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, EntityCategory
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -116,7 +117,8 @@ def no_key_in_the_log(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
 @pytest.fixture
 def zigbee(house: Household, tmp_path: Path) -> Iterator[Zigbee]:
     zigbee = Zigbee(house, db(tmp_path / "primary"))
-    yield zigbee
+    with patch("custom_components.lifeboat.zigbee_sharing.monotonic", lambda: monotonic() + house.passed):
+        yield zigbee
     zigbee.unload()
 
 
@@ -138,8 +140,8 @@ async def test_a_labeled_zigbee_device_shares_the_network_once(house: Household,
     assert house.keeper.problems == {}
     assert hass_storage[STORE]["data"]["zigbee"] == {"entry_id": ENTRY_ID, "releasing": False}
     # The standby registers them for the entry that it has by then.
-    assert house.server.types().index("prepare_zigbee") < house.server.types().index("describe")
-    assert {item["name"] for item in house.sent("describe")[-1]["devices"]} == {"Lamp", "Sink"}
+    assert [command for command in house.server.types() if command in ("prepare_zigbee", "describe")] == ["describe", "prepare_zigbee", "describe"]
+    assert [{item["name"] for item in message["devices"]} for message in house.sent("describe")] == [set(), {"Lamp", "Sink"}]
 
 
 async def test_a_device_that_is_labeled_later_needs_no_new_copy(house: Household, zigbee: Zigbee) -> None:
@@ -218,20 +220,21 @@ async def test_a_refused_copy_says_why(house: Household, zigbee: Zigbee, hass_st
 
 async def test_a_busy_standby_is_asked_again(house: Household, zigbee: Zigbee) -> None:
     """Its own ZHA may still be running after an outage."""
-    lamp = zigbee.device("Lamp", LAMP)
+    lamp, sink = zigbee.device("Lamp", LAMP), zigbee.leak_sensor(labeled=False, on=True)
     accept = house.server.replies["lifeboat/prepare_zigbee"]
     house.server.replies["lifeboat/prepare_zigbee"] = "busy"
     await house.start()
     # Not with every run, because each copy can take the standby minutes. What gets the label meanwhile says why too.
-    other = zigbee.device("Other lamp", "00:0d:6f:00:0a:90:69:e8")
+    house.label(sink, True)
     await house.keeper.reconcile()
-    assert (len(zigbee.copies()), house.keeper.problems) == (1, dict.fromkeys((lamp, other), "refused: busy"))
+    await house.later(40)
+    assert (len(zigbee.copies()), house.keeper.problems) == (1, dict.fromkeys((lamp, sink), "refused: busy"))
     house.server.replies["lifeboat/prepare_zigbee"] = accept
     await house.later(10 * MINUTES)
     await until(lambda: lamp in house.keeper.adopted)
     await house.keeper.reconcile()
     assert (len(zigbee.copies()), house.keeper.problems) == (2, {})
-    assert {item["name"] for item in house.sent("describe")[-1]["devices"]} == {"Lamp", "Other lamp"}
+    assert {item["name"] for item in house.sent("describe")[-1]["devices"]} == {"Lamp", "Sink"}
 
 
 async def test_a_copy_that_is_too_large_is_reported(house: Household, zigbee: Zigbee) -> None:
@@ -288,15 +291,70 @@ async def test_a_standby_that_comes_back_later_gets_a_copy(house: Household, zig
     """It can be another one, or restored from an old backup. A connection that keeps breaking must not wear its storage out."""
     zigbee.device("Lamp", LAMP)
     await house.start()
-    made = house.keeper.zigbee_copied
-    with patch("custom_components.lifeboat.keeper.wall_time", lambda: made + 599):
+    house.passed += 590
+    await house.reconnect()
+    await house.keeper.reconcile()
+    assert len(zigbee.copies()) == 1
+    house.passed += 10
+    await house.reconnect()
+    await house.keeper.reconcile()
+    assert len(zigbee.copies()) == 2
+
+
+async def test_a_standby_that_a_copy_brings_down_gets_the_next_one_later(house: Household, zigbee: Zigbee) -> None:
+    """A small one can run out of memory while it loads ZHA."""
+    lamp = zigbee.device("Lamp", LAMP, labeled=False)
+    await house.start()
+    accept = house.server.replies["lifeboat/prepare_zigbee"]
+    house.server.replies["lifeboat/prepare_zigbee"] = lambda _message: house.server.drop()
+    house.label(lamp, True)
+    await house.keeper.reconcile()
+    for _ in range(3):
         await house.reconnect()
         await house.keeper.reconcile()
     assert len(zigbee.copies()) == 1
-    with patch("custom_components.lifeboat.keeper.wall_time", lambda: made + 600):
-        await house.reconnect()
-        await house.keeper.reconcile()
+    house.server.replies["lifeboat/prepare_zigbee"] = accept
+    await house.later(10 * MINUTES)
+    await until(lambda: lamp in house.keeper.adopted)
     assert len(zigbee.copies()) == 2
+
+
+async def test_a_standby_that_was_updated_gets_a_copy_at_once(house: Household, zigbee: Zigbee) -> None:
+    """The older version did not look at the first one."""
+    lamp = zigbee.device("Lamp", LAMP)
+    accept = house.server.replies["lifeboat/prepare_zigbee"]
+    house.server.replies["lifeboat/prepare_zigbee"] = "unknown_command"
+    await house.start()
+    assert house.keeper.problems == {lamp: REASON_UPDATE}
+    house.server.replies["lifeboat/prepare_zigbee"] = accept
+    await house.reconnect()
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {} and lamp in house.keeper.adopted
+
+
+async def test_other_devices_do_not_wait_for_a_copy(house: Household, zigbee: Zigbee) -> None:
+    """The standby can take minutes for it, or never answer."""
+    lamp, lock = zigbee.device("Lamp", LAMP), house.add(labeled=False)
+    await house.start()
+    accepted = house.hass.loop.create_future()
+    house.server.replies["lifeboat/prepare_zigbee"] = accepted
+    house.label(lock, True)
+    house.passed += 10 * MINUTES
+    await house.reconnect()
+    await until(lambda: len(zigbee.copies()) == 2)
+    assert {item["name"] for item in house.sent("describe")[-1]["devices"]} == {"Lamp", "The lock"}
+    before = len(house.sent("describe"))
+    # Nor does what changes just before the hourly copy.
+    house.home.devices.async_update_device(lamp, name_by_user="Desk lamp")
+    accepted.set_result({})
+    await until(lambda: len(house.sent("describe")) == before + 1)
+    accepted = house.hass.loop.create_future()
+    house.server.replies["lifeboat/prepare_zigbee"] = accepted
+    house.home.devices.async_update_device(lamp, name_by_user="Old lamp")
+    await house.later(3600)
+    await until(lambda: len(zigbee.copies()) == 3)
+    assert {item["name"] for item in house.sent("describe")[-1]["devices"]} == {"Old lamp", "The lock"}
+    accepted.set_result({})
 
 
 # When a copy goes out.
@@ -314,6 +372,8 @@ async def test_a_copy_goes_out_every_hour_and_after_a_change(house: Household, z
         await until(lambda: len(zigbee.copies()) == count)
         await house.keeper.reconcile()
         await zigbee.nothing_more(count)
+        # Otherwise these are too many changes in a short time.
+        house.passed += 30 * MINUTES
         return zigbee.copies()[-1]
 
     await copied(2, after=3600)
@@ -366,6 +426,82 @@ async def test_a_sensor_that_is_on_when_it_is_labeled_is_told(house: Household, 
     await house.later(40)
     await until(lambda: len(zigbee.copies()) == 2)
     assert zigbee.copies()[-1]["alarms"] == [f"{SINK}-1-1280"]
+
+
+async def test_a_sensor_that_keeps_changing_does_not_wear_the_standby_out(house: Household, zigbee: Zigbee) -> None:
+    zigbee.leak_sensor()
+    await house.start()
+
+    async def change(wet: bool, count: int) -> None:
+        zigbee.wet(wet)
+        await house.later(40)
+        await house.keeper.reconcile()
+        assert len(zigbee.copies()) == count
+
+    for wet, count in ((True, 2), (False, 3), (True, 4)):
+        await change(wet, count)
+    # From now on, 10 minutes after the last copy.
+    await change(False, 4)
+    await change(True, 4)
+    await change(False, 4)
+    await house.later(470)
+    assert len(zigbee.copies()) == 4
+    await house.later(480)
+    await until(lambda: len(zigbee.copies()) == 5)
+    assert [copy["alarms"] for copy in zigbee.copies()[-2:]] == [[f"{SINK}-1-1280"], []]
+    await change(True, 5)
+    await house.later(10 * MINUTES)
+    await until(lambda: len(zigbee.copies()) == 6)
+    # Once it has been quiet for a while, a change goes out as soon as ever.
+    house.passed += 30 * MINUTES
+    await change(False, 7)
+    await change(True, 8)
+
+
+async def test_a_change_goes_out_soon_even_if_the_copy_before_it_fails(house: Household, zigbee: Zigbee) -> None:
+    zigbee.leak_sensor()
+    await house.start()
+    refused = house.hass.loop.create_future()
+    house.server.replies["lifeboat/prepare_zigbee"] = refused
+    await house.later(3600)
+    await until(lambda: len(zigbee.copies()) == 2)
+    zigbee.wet(True)
+    house.server.replies["lifeboat/prepare_zigbee"] = {}
+    refused.set_result("zigbee_failed")
+    await house.keeper.reconcile()
+    await house.later(40)
+    await until(lambda: len(zigbee.copies()) == 3)
+    assert zigbee.copies()[-1]["alarms"] == [f"{SINK}-1-1280"]
+    await house.keeper.reconcile()
+    # With that, there is nothing left to try again.
+    await house.later(10 * MINUTES)
+    await zigbee.nothing_more(3)
+
+
+async def test_a_start_makes_one_copy(house: Household, zigbee: Zigbee) -> None:
+    """ZHA is running before Home Assistant has started everything else."""
+    lamp = zigbee.device("Lamp", LAMP)
+    house.hass.set_state(CoreState.starting)
+    await house.start()
+    await house.later(15)
+    assert zigbee.copies() == []
+    house.hass.set_state(CoreState.running)
+    house.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await until(lambda: lamp in house.keeper.adopted)
+    await zigbee.nothing_more(1)
+
+
+async def test_a_zha_that_is_late_is_copied_once_it_runs(house: Household, zigbee: Zigbee) -> None:
+    lamp = zigbee.device("Lamp", LAMP)
+    zigbee.unload()
+    await house.start()
+    assert house.keeper.problems == {lamp: "ZHA, Home Assistant's Zigbee integration, is not running on this server"}
+    zigbee.load()
+    await house.later(15)
+    await house.later(40)
+    await until(lambda: lamp in house.keeper.adopted)
+    await house.keeper.reconcile()
+    assert house.keeper.problems == {}
 
 
 async def test_a_change_during_a_copy_is_in_the_next_one(house: Household, zigbee: Zigbee) -> None:
@@ -559,6 +695,19 @@ async def test_a_copy_whose_reply_was_lost_is_released(house: Household, zigbee:
     house.label(lamp, False)
     await house.keeper.reconcile()
     assert house.sent("release_zigbee") == [{}]
+
+
+async def test_no_release_begins_while_the_label_is_missing(house: Household, zigbee: Zigbee, hass_storage: dict[str, Any]) -> None:
+    """Also if the standby has not accepted a copy yet: the label may have been deleted by mistake."""
+    zigbee.device("Lamp", LAMP)
+    house.server.replies["lifeboat/prepare_zigbee"] = "zigbee_failed"
+    await house.start()
+    lr.async_get(house.hass).async_delete(house.home.label)
+    await house.keeper.reconcile()
+    await house.later(3600)
+    await zigbee.nothing_more(1)
+    assert house.sent("release_zigbee") == [] and house.issue(ISSUE) is None
+    assert hass_storage[STORE]["data"]["zigbee"] == {"entry_id": ENTRY_ID, "releasing": False}
 
 
 async def test_unloading_zha_releases_nothing(house: Household, zigbee: Zigbee) -> None:
