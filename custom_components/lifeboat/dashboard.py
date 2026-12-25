@@ -1,7 +1,6 @@
 """The page the outage alert opens: the essentials, generated from what the primary shares."""
 
 import logging
-from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, override
@@ -22,7 +21,7 @@ from homeassistant.helpers.json import cached_json_fragment, json_fragment
 from homeassistant.util import dt as dt_util
 
 from .const import DASHBOARD_PATH, DOMAIN, PRIMARY_SENSOR, RETRY_ZIGBEE_TAKEOVER
-from .naming import async_stays_disabled
+from .naming import async_stays_disabled, told_apart
 from .outage import Status
 from .watch import LifeboatConfigEntry, Watcher
 from .zigbee import async_is_missing
@@ -178,8 +177,7 @@ def _zigbee_cards(view: ZigbeeView, shown: bool) -> list[dict[str, Any]]:
 
 def _waiting_cards(hass: HomeAssistant, devices: list[tuple[er.RegistryEntry, str, str | None]], primary_name: str, status: Status, view: ZigbeeView | None) -> list[dict[str, Any]]:
     """The Zigbee devices without a state, given with an entity, their names and areas, under what that means now."""
-    times = Counter(name for _, name, _ in devices)
-    names = _text(", ".join(_literal(f"{name} ({area})" if area and times[name] > 1 else name) for _, name, area in devices))
+    names = _text(", ".join(map(_literal, told_apart([(name, area) for _, name, area in devices]))))
     if status is not Status.DOWN:
         return [{"type": "heading", "heading": f"Also available while {primary_name or 'the main server'} is down"}, names]
     if view and not (view.holding or view.warning or view.given_up):

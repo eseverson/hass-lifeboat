@@ -43,7 +43,7 @@ from .const import (
 from .entry_sharing import REASON_NOT_CONNECTED
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter_sharing import REASON_UNEXPECTED, Refused
-from .naming import async_name
+from .naming import async_area, async_name, told_apart
 from .plan import Adopted, Kind, Target, safety_class
 from .zigbee import PausedZHA, ZigbeeFailed, async_fingerprint, async_make_copy, async_reload_once_waiting, async_resume_zha, async_why_not_handed_over, async_why_not_shared
 
@@ -336,11 +336,12 @@ class ZigbeeSharing(ABC):
         """What the user gets to read about each device. What the standby says nothing about, it has not tested."""
         found = results if isinstance(results, dict) else {}
         report = []
-        for target in targets:
+        names = told_apart([(async_name(self.hass, target.device_id), async_area(self.hass, target.device_id)) for target in targets])
+        for name, target in zip(names, targets, strict=True):
             reasons = [None if (reason := found.get(entity_id, REASON_NO_TEST)) is None else reason if reason and isinstance(reason, str) else REASON_NO_TEST for entity_id in target.entity_ids]
             # Several entities can have the same one.
             problems = dict.fromkeys(filter(None, reasons))
-            report.append({"name": async_name(self.hass, target.device_id), "ok": not problems, "reason": "; ".join(problems) or None})
+            report.append({"name": name, "ok": not problems, "reason": "; ".join(problems) or None})
         return sorted(report, key=lambda device: device["name"].casefold())
 
     # When to make a copy.

@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -100,6 +101,24 @@ def async_name(hass: HomeAssistant, device_id: str) -> str:
         return er.async_get_full_entity_name(hass, entry) or device_id
     device = dr.async_get(hass).async_get(device_id)
     return (device and (device.name_by_user or device.name)) or device_id
+
+
+@callback
+def async_area(hass: HomeAssistant, device_id: str) -> str | None:
+    """The name of the area where a target is, which is a device or an entity without one."""
+    if (entry := er.async_get(hass).async_get(device_id)) is not None:
+        area_id = er.async_get_effective_area_id(hass, entry)
+    else:
+        device = dr.async_get(hass).async_get(device_id)
+        area_id = dr.async_get_effective_area_id(hass, device) if device else None
+    area = ar.async_get(hass).async_get_area(area_id) if area_id else None
+    return area.name if area else None
+
+
+def told_apart(devices: Collection[tuple[str, str | None]]) -> list[str]:
+    """The names of devices that are listed together, given with their areas. The area is added where a name alone does not tell which device is meant."""
+    times = Counter(name for name, _ in devices)
+    return [f"{name} ({area})" if area and times[name] > 1 else name for name, area in devices]
 
 
 @callback

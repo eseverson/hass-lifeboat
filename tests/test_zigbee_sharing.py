@@ -1340,6 +1340,16 @@ async def test_it_names_what_did_not_answer(house: Household, zigbee: Zigbee, ra
     assert radio.is_back
 
 
+async def test_devices_with_the_same_name_are_listed_with_their_areas(house: Household, zigbee: Zigbee, radio: Stage) -> None:
+    """As on the standby's page. The first one has no area."""
+    areas = ar.async_get(house.hass)
+    for ieee, area in (("00:01", "Kitchen"), ("00:02", "Attic")):
+        zigbee.device("Lamp", ieee, area_id=areas.async_create(area).id)
+    zigbee.device("Desk lamp", "00:03", area_id=areas.async_create("Office").id)
+    await house.keeper.reconcile()
+    assert [device["name"] for device in (await radio.begin())["devices"]] == ["Desk lamp", "Lamp", "Lamp (Attic)", "Lamp (Kitchen)", "Sink"]
+
+
 @pytest.mark.parametrize("reply", [{}, {"results": None}, {"results": ["light.lamp"]}])
 async def test_an_answer_without_results_is_no_success(house: Household, radio: Stage, reply: dict[str, Any]) -> None:
     radio.answer(reply)
