@@ -16,7 +16,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, LOSS_REPORTED_AFTER, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR, ZIGBEE_COPY_VALID_FOR
+from .const import DOMAIN, LOSS_REPORTED_AFTER, REASON_NO_TEST, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR, ZIGBEE_COPY_VALID_FOR
 from .keeper import Keeper, PrimaryConfigEntry
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .naming import async_name, entity_key
@@ -33,7 +33,6 @@ REASON_UNTESTED: Final = "Not tested yet"
 REASON_CHANGED: Final = "Changed since the last successful test"
 REASON_OLD: Final = "The last successful test is more than 48 hours old"
 REASON_OLD_COPY: Final = "The standby's copy of the Zigbee network is out of date"
-REASON_NO_TEST: Final = "The standby could not test the device"
 
 # What a test can be based on: the device has answered it, the broker repeats what the device last said, or the standby is prepared to take over what the device is connected to, which has worked before.
 _EVIDENCE: Final = ("live", "mirrored", "prepared")
@@ -147,6 +146,8 @@ class Coverage:
         # When the standby's copy of the Zigbee network was made, on the wall clock. The keeper does not know that after a restart, until the standby has the next one.
         self._copied: float = 0
         self._plans: dict[str, Plan] = {}
+        # How many takeover tests there had been when the tests were last planned.
+        self._takeover_tests = 0
         self._store = coverage_store(hass)
         self._saved = self._data()
         self._cancel_expiry: CALLBACK_TYPE | None = None
@@ -353,6 +354,8 @@ class Coverage:
     def _plan_tests(self) -> None:
         """Plan a test of whatever is new, has changed or was planned before a restart."""
         now = wall_time()
+        # The takeover test has just shown whether a takeover works, so nobody has to wait for the next day to see it.
+        takeover_tested, self._takeover_tests = self._takeover_tests != self.keeper.takeover_tests, self.keeper.takeover_tests
         for target in self.keeper.targets or ():
             if not self._is_testable(target):
                 continue
@@ -368,7 +371,9 @@ class Coverage:
             plan = self._plans[device_id]
             # A success that is out of date, or that the standby cannot vouch for right now, is not left alone until the next day.
             is_doubtful = device_id in self.keeper.unchecked or (result is not None and now - result.tested >= TEST_VALID_FOR)
-            if is_doubtful and plan.cancel is not None and plan.delay > RETRY_AFTER:
+            if takeover_tested and target.kind is Kind.ZHA:
+                self._plan(device_id, subject, 0)
+            elif is_doubtful and plan.cancel is not None and plan.delay > RETRY_AFTER:
                 self._plan(device_id, subject, RETRY_AFTER)
             self._plans[device_id].waits = waits
         self._test_due()
@@ -395,7 +400,8 @@ class Coverage:
             self._task = self.entry.async_create_background_task(self.hass, self._test_all(), f"{DOMAIN} coverage")
 
     def _next(self) -> tuple[str, Plan] | None:
-        if not self.link.connected:
+        # During the takeover test, the standby has other things to do. A hello, which some tests need first, would even end it.
+        if not self.link.connected or self.keeper.is_testing:
             return None
         return next(((device_id, plan) for device_id, plan in self._plans.items() if plan.cancel is None), None)
 

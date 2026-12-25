@@ -4,8 +4,8 @@
 # ruff: noqa: F401, F811
 
 import asyncio
-from collections.abc import Iterator
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,17 +16,19 @@ import pytest
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, async_prepare
 
 from .conftest import World
-from .test_radio import HOUR, Scene, database, hass_config_dir, scene, second, stage, usb
-from .test_zigbee import DATA, ENTRY_ID, network
+from .fake_zigbee import SECONDS, Second
+from .test_radio import HOUR, MainServer, Scene, database, hass_config_dir, main_server, scene, second, stage, usb
+from .test_zigbee import DATA, ENTRY_ID, db, network
 
 DAY = 86400
 NO_COPY = "The standby has no usable copy of the Zigbee network"
@@ -121,6 +123,8 @@ class Network:
         """Takes the place of async_setup_entry of ZHA's binary sensors."""
         from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
 
+        if hass is not self._scene.hass:
+            return
         known = [device for device in self.devices if device.known]
         for device in known:
             device.entity = Presence(device, self._world.wall)
@@ -780,3 +784,83 @@ async def test_a_sensor_that_is_on_is_announced_during_a_test(scene: Scene, zigb
     assert scene.titles == ["Water detected: Sink"]
     zigbee.hear(zigbee.stove)
     await scene.clock.run(test)
+
+
+# Both servers.
+
+
+@asynccontextmanager
+async def both_servers(scene: Scene, zigbee: Network, world: World, folder: Path) -> AsyncIterator[MainServer]:
+    """The primary as it really is, with these devices, and with the radio."""
+    db(folder, mark="zigbee")
+    with patch("custom_components.lifeboat.zigbee.wall_time", lambda: world.wall):
+        async with main_server(scene, str(folder)) as main:
+            label = lr.async_get(main.hass).async_create("critical").label_id
+            devices, entities = dr.async_get(main.hass), er.async_get(main.hass)
+            for device in zigbee.devices:
+                added = devices.async_get_or_create(config_entry_id=ENTRY_ID, identifiers={("zha", device.ieee)}, name=device.name)
+                entry = entities.async_get_or_create("binary_sensor", "zha", device.unique_id, suggested_object_id=device.name.lower(), device_id=added.id, config_entry=main.zha, has_entity_name=True)
+                entities.async_update_entity(entry.entity_id, labels={label})
+            main.keeper.targets = main.keeper._find_labeled()
+            scene.primary.release()
+            assert await scene.clock.run(main.hass.config_entries.async_setup(ENTRY_ID))
+            yield main
+
+
+@pytest.mark.parametrize("second", SECONDS)
+async def test_the_radio_is_never_shared_during_a_test(scene: Scene, zigbee: Network, world: World, tmp_path: Path, database: Path, second: Second) -> None:
+    """Whatever the radio does with a second controller, there is none: each server lets go before the other one connects."""
+    copied = database.stat().st_mtime_ns
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        began, clashes = scene.clock.now, scene.radio.clashes
+        assert await scene.clock.run(main.keeper.async_test_takeover(), 120) == [{"name": name, "ok": True, "reason": None} for name in ("Hall", "Sink", "Stove")]
+        assert main.zha.state is ConfigEntryState.LOADED and scene.is_off and scene.radio.users == ["primary"]
+        assert (scene.radio.since(began), scene.radio.since(began, "primary")) == (1, 1)
+        assert database.stat().st_mtime_ns != copied
+        await scene.clock.advance(600)
+        assert (scene.radio.since(began), scene.radio.since(began, "primary"), scene.radio.clashes) == (1, 1, clashes)
+        assert scene.titles == [] and scene.watcher.status is Status.UP
+        for device in zigbee.devices:
+            assert await zigbee.verdict(device) == (True, None)
+
+
+async def test_a_standby_that_does_not_let_go_costs_5_minutes(scene: Scene, zigbee: Network, world: World, tmp_path: Path) -> None:
+    """Then the primary takes the radio, whatever the standby says or does not say."""
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        scene.zha.unloads = 1000
+        test = asyncio.create_task(main.keeper.async_test_takeover())
+        await scene.clock.until(lambda: main.zha.state is ConfigEntryState.NOT_LOADED)
+        stopped = scene.clock.now
+        await scene.clock.until(lambda: main.zha.state is ConfigEntryState.LOADED, 400)
+        assert 295 < scene.clock.now - stopped < 315
+        with pytest.raises(HomeAssistantError):
+            await scene.clock.run(test)
+        # The standby, which has lost the radio, does not take it again.
+        began = scene.clock.now
+        await scene.clock.advance(1200)
+        assert scene.radio.since(began) == 0 and main.zha.state is ConfigEntryState.LOADED
+
+
+@pytest.mark.parametrize("second", SECONDS)
+async def test_a_primary_that_restarts_during_the_test(scene: Scene, zigbee: Network, world: World, tmp_path: Path, second: Second) -> None:
+    """Its ZHA was only unloaded, so it starts as usual, and the hello ends the test."""
+    zigbee.stove.answers = False
+    async with both_servers(scene, zigbee, world, tmp_path / "main") as main:
+        test = asyncio.create_task(main.keeper.async_test_takeover())
+        await scene.clock.until(lambda: scene.radio.users == ["standby"])
+        assert main.zha.state is ConfigEntryState.NOT_LOADED and main.zha.disabled_by is None
+        await scene.clock.run(main.hass.async_stop(force=True))
+        # Whoever ran the action is not kept waiting, and nothing starts ZHA while everything stops.
+        with pytest.raises(HomeAssistantError):
+            test.result()
+        assert main.zha.state is ConfigEntryState.NOT_LOADED
+    scene.primary.stop()
+    scene.primary.boot()
+    booted = scene.clock.now
+    await scene.clock.until(lambda: scene.is_off, 40)
+    await scene.clock.until(lambda: scene.primary.has_radio, 60)
+    assert scene.clock.now - booted < 60
+    began = scene.clock.now
+    await scene.clock.advance(HOUR)
+    assert scene.primary.has_radio and scene.radio.since(began) == 0 and scene.is_off
+    assert scene.titles == []

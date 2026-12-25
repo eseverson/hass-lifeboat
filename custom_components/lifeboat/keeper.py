@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Final
 import probatio as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_DEVICE_ID
-from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, ServiceCall, callback
+from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import config_validation as cv
@@ -66,6 +66,7 @@ LABEL_ISSUE: Final = "label_missing"
 LABEL_CHANGED_ISSUE: Final = "label_changed"
 REMOVE_ORPHANED_PAIRING: Final = "remove_orphaned_pairing"
 SEND_TEST_ALERT: Final = "send_test_alert"
+TEST_ZIGBEE_TAKEOVER: Final = "test_zigbee_takeover"
 
 
 def keeper_store(hass: HomeAssistant) -> Store[dict[str, Any]]:
@@ -166,6 +167,9 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         self._radio_problem: str | None = None
         self._cancel_ask: CALLBACK_TYPE | None = None
         self._cancel_reload: CALLBACK_TYPE | None = None
+        # Whether the takeover test is running or waiting for its turn, and how many there have been.
+        self.is_testing = False
+        self.takeover_tests = 0
         # The label whose absence releases a device.
         self._label: Label | None = None
         # What had that label, as registry IDs by device ID. It tells a part that is missing from one whose label was taken off.
@@ -290,10 +294,11 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
             self._run_in_background(self.reconcile())
 
     @callback
-    def _run_in_background(self, job: Coroutine[Any, Any, Any]) -> None:
+    def _run_in_background[T](self, job: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         task = self.entry.async_create_background_task(self.hass, job, f"{DOMAIN} keeper")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     @callback
     def _async_describe_anew(self, *_: Any) -> None:
@@ -377,6 +382,12 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
         await self._share_mqtt(targets, changes.release)
         await self._share_entries(targets, changes.release)
         await self._describe_and_copy(targets, changes.release)
+
+    @callback
+    def _find_labeled(self) -> list[Target]:
+        """The labeled devices as things are now. Empty if the label is missing."""
+        label = choose_label(self.hass, self.entry.data[CONF_LABEL], self._label)
+        return [] if label is None else self._find_targets(label)
 
     @callback
     def _find_targets(self, label: Label) -> list[Target]:
@@ -490,13 +501,14 @@ class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
 
     # Zigbee.
 
-    async def _describe_and_copy(self, targets: list[Target], release: list[str]) -> None:
-        """Share the Zigbee devices, and describe all devices before the standby gets a copy of the network: it can take minutes for that."""
+    async def _describe_and_copy(self, targets: list[Target], release: list[str]) -> bool:
+        """Share the Zigbee devices, and describe all devices before the standby gets a copy of the network: it can take minutes for that. Returns whether it has a new copy."""
         await self._share_zigbee(targets, release)
         await self._describe(targets)
-        if await self._update_network(targets):
+        if copied := await self._update_network(targets):
             # The standby may have created its ZHA entry anew, without any devices.
             await self._describe(targets, again=True)
+        return copied
 
     async def _copy_again(self) -> None:
         """Only the Zigbee network: a whole run would also retry releases ahead of their time."""
@@ -693,5 +705,9 @@ def async_register_actions(hass: HomeAssistant) -> None:
         except (StandbyUnavailable, StandbyError) as err:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="test_alert_failed", translation_placeholders={"reason": describe_error(err)}) from err
 
+    async def test_zigbee_takeover(_call: ServiceCall) -> ServiceResponse:
+        return {"devices": await running_keeper().async_test_takeover()}
+
     async_register_admin_service(hass, DOMAIN, REMOVE_ORPHANED_PAIRING, remove_orphaned_pairing, vol.Schema({vol.Required(ATTR_DEVICE_ID): cv.string}))
     async_register_admin_service(hass, DOMAIN, SEND_TEST_ALERT, send_test_alert, vol.Schema({}))
+    async_register_admin_service(hass, DOMAIN, TEST_ZIGBEE_TAKEOVER, test_zigbee_takeover, vol.Schema({}), SupportsResponse.OPTIONAL)

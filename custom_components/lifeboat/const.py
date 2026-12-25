@@ -84,6 +84,7 @@ LOSS_REPORTED_AFTER: Final = 900
 
 # Why a device is not covered, as either role may have to say it.
 REASON_NO_MATTER: Final = "Matter is not running on the standby"
+REASON_NO_TEST: Final = "The standby could not test the device"
 REASON_NO_ANSWER: Final = "The standby got no answer from the device"
 REASON_UPDATE: Final = "Update Lifeboat on the standby"
 REASON_STARTING: Final = "Home Assistant is still starting on the standby"

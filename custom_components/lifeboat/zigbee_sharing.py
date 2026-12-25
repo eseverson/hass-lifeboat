@@ -14,15 +14,18 @@ from typing import TYPE_CHECKING, Any, Final
 import probatio as vol
 from homeassistant.const import EVENT_STATE_CHANGED, STATE_ON
 from homeassistant.core import CALLBACK_TYPE, CoreState, Event, EventStateChangedData, HomeAssistant, State, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import (
+    DOMAIN,
     ENTRY_TIMEOUT,
     RADIO_ASK_AGAIN,
     RADIO_FREE_TIMEOUT,
     RADIO_RELOAD_WITHIN,
+    REASON_NO_TEST,
     REASON_UPDATE,
     RETRY_AFTER,
     ZIGBEE_CHANGE_COPIES,
@@ -32,12 +35,14 @@ from .const import (
     ZIGBEE_COPY_MAX,
     ZIGBEE_COPY_PAUSE,
     ZIGBEE_LOOK_INTERVAL,
+    ZIGBEE_TEST_LIMIT,
 )
 from .entry_sharing import REASON_NOT_CONNECTED
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter_sharing import REASON_UNEXPECTED, Refused
 from .plan import Adopted, Kind, Target, safety_class
-from .zigbee import ZigbeeFailed, async_fingerprint, async_make_copy, async_reload_once_waiting, async_why_not_shared
+from .naming import async_name
+from .zigbee import PausedZHA, ZigbeeFailed, async_fingerprint, async_make_copy, async_reload_once_waiting, async_resume_zha, async_why_not_handed_over, async_why_not_shared
 
 if TYPE_CHECKING:
     from .keeper import PrimaryConfigEntry
@@ -48,6 +53,14 @@ NOT_RELEASED_ISSUE: Final = "zigbee_not_released"
 RADIO_ISSUE: Final = "zigbee_radio_not_free"
 
 REASON_TOO_LARGE: Final = "The Zigbee network is too large to be copied to the standby"
+
+# Why there is no takeover test, or no result of one.
+_STARTING: Final = "Home Assistant is still starting on this server"
+_ANOTHER_TEST: Final = "Another test is running"
+_NOTHING_LABELED: Final = "No Zigbee device has the label"
+_NOT_STOPPED: Final = "ZHA could not be stopped on this server: restart Home Assistant"
+_NOT_BEGUN: Final = "ZHA was started again on this server before the standby could begin"
+_HALTED: Final = "Lifeboat was stopped"
 
 
 class _NotNow(StandbyUnavailable):
@@ -90,7 +103,11 @@ class ZigbeeSharing(ABC):
     link: StandbyLink
     adopted: dict[str, Adopted]
     problems: dict[str, str]
+    targets: list[Target] | None
     zigbee_copied: float | None
+    is_testing: bool
+    takeover_tests: int
+    _lock: asyncio.Lock
     _unreadable: dict[str, Any]
     _stopped: bool
     _network: NetworkRecord | None
@@ -114,7 +131,16 @@ class ZigbeeSharing(ABC):
     def _follow_up(self) -> None: ...
 
     @abstractmethod
-    def _run_in_background(self, job: Coroutine[Any, Any, Any]) -> None: ...
+    def _run_in_background[T](self, job: Coroutine[Any, Any, T]) -> asyncio.Task[T]: ...
+
+    @abstractmethod
+    def _notify(self, done: bool) -> None: ...
+
+    @abstractmethod
+    def _find_labeled(self) -> list[Target]: ...
+
+    @abstractmethod
+    async def _describe_and_copy(self, targets: list[Target], release: list[str]) -> bool: ...
 
     @abstractmethod
     async def _copy_again(self) -> None: ...
@@ -174,6 +200,7 @@ class ZigbeeSharing(ABC):
     def _note_radio_free(self) -> None:
         """Show no longer that the standby may be using the radio, and do what has waited for that."""
         self._clear_issue(RADIO_ISSUE)
+        async_resume_zha(self.hass)
         if self._radio_problem is not None:
             self._radio_problem = None
             # Until everything is loaded, a labeled helper looks like the device behind it. The run at the end of the start makes the copy.
@@ -208,6 +235,95 @@ class ZigbeeSharing(ABC):
         async with self._zigbee_call:
             self._check_ready()
             yield
+
+    # The takeover test.
+
+    async def async_test_takeover(self) -> list[dict[str, Any]]:
+        """Let the standby have the radio for a few minutes, and return for each labeled Zigbee device whether it could reach it. Raises ServiceValidationError if that is not possible now, and HomeAssistantError if nothing came of it."""
+        if (reason := _ANOTHER_TEST if self.is_testing else self._why_no_test(self.targets or [])) is not None:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="takeover_test_not_now", translation_placeholders={"reason": reason})
+        self.is_testing = True
+        # On its own, so that it comes to a proper end if the action is canceled.
+        test = self._run_in_background(self._test_takeover())
+        await asyncio.wait([test])
+        result = _HALTED if test.cancelled() else test.result()
+        if isinstance(result, str):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="takeover_test_failed", translation_placeholders={"reason": result})
+        return result
+
+    @callback
+    def _why_no_test(self, targets: list[Target]) -> str | None:
+        """Why there can be no test of these now, or None."""
+        if self.hass.state is not CoreState.running:
+            # ZHA may only just be getting the radio, and a labeled helper still looks like the device behind it.
+            return _STARTING
+        if not self.link.connected:
+            return REASON_NOT_CONNECTED
+        return self._radio_problem or async_why_not_handed_over(self.hass) or (None if any(target.kind is Kind.ZHA for target in targets) else _NOTHING_LABELED)
+
+    async def _test_takeover(self) -> list[dict[str, Any]] | str:
+        """The test from beginning to end. Returns why there is no result, if so."""
+        try:
+            # This keeps everything else away from the network until ZHA is back.
+            async with self._lock:
+                result = await self._copy_and_hand_over()
+        except Exception:
+            _LOGGER.exception("Unexpected error while testing the Zigbee takeover")
+            result = REASON_UNEXPECTED
+        finally:
+            self.is_testing = False
+        self.takeover_tests += 1
+        self._notify(True)
+        return result
+
+    async def _copy_and_hand_over(self) -> list[dict[str, Any]] | str:
+        # The keeper's lock may have taken minutes, and so may the copy.
+        targets = self._find_labeled()
+        if (reason := self._why_no_test(targets)) is not None:
+            return reason
+        self._copy_due = True
+        if not await self._describe_and_copy(targets, []):
+            return self._network_problem or REASON_UNEXPECTED
+        return self._why_no_test(targets) or await self._hand_over([target for target in targets if target.kind is Kind.ZHA])
+
+    async def _hand_over(self, targets: list[Target]) -> list[dict[str, Any]] | str:
+        """Stop ZHA, have the standby take over, and start ZHA again once the standby has let go, or when the time is up."""
+        entities = er.async_get(self.hass)
+        wanted = [{"key": entry.unique_id, "entity_id": entity_id} for target in targets for entity_id in target.entity_ids if (entry := entities.async_get(entity_id))]
+        paused = PausedZHA(self.hass, ZIGBEE_TEST_LIMIT)
+        if not await paused.async_stop():
+            paused.start()
+            return _NOT_STOPPED
+        problem = None
+        try:
+            async with self._command():
+                if paused.is_over:
+                    raise _NotNow(_NOT_BEGUN)
+                reply = await self.link.call("lifeboat/test_zigbee_takeover", timeout=paused.left, entities=wanted)
+        except _NotNow as err:
+            # It was not even asked.
+            problem = str(err)
+            paused.start()
+        except (StandbyUnavailable, StandbyError) as err:
+            problem = describe_error(err)
+            # It may still have the radio. Once it says that it does not, ZHA is started. If the connection is gone, the next one asks.
+            self._async_ask_for_radio()
+        else:
+            paused.start()
+        await paused.async_wait()
+        return problem or self._report(targets, reply.get("results"))
+
+    @callback
+    def _report(self, targets: list[Target], results: Any) -> list[dict[str, Any]]:
+        """What the user gets to read about each device. What the standby says nothing about, it has not tested."""
+        found = results if isinstance(results, dict) else {}
+        report = []
+        for target in targets:
+            reasons = [None if (reason := found.get(entity_id, REASON_NO_TEST)) is None else reason if reason and isinstance(reason, str) else REASON_NO_TEST for entity_id in target.entity_ids]
+            # Several entities can have the same one.
+            problems = dict.fromkeys(filter(None, reasons))
+            report.append({"name": async_name(self.hass, target.device_id), "ok": not problems, "reason": "; ".join(problems) or None})
+        return sorted(report, key=lambda device: device["name"].casefold())
 
     # When to make a copy.
 
@@ -264,6 +380,9 @@ class ZigbeeSharing(ABC):
     @callback
     def _async_compare_network(self, _now: Any) -> None:
         """Notice changed settings of the network, which nothing announces, and that ZHA has stopped or is running again."""
+        # ZHA is only away for the test.
+        if self.is_testing:
+            return
         fingerprint = async_fingerprint(self.hass)
         if self._fingerprint is None:
             # Nothing has changed, and the first copy is still to come.
@@ -292,7 +411,8 @@ class ZigbeeSharing(ABC):
 
     @callback
     def _async_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
-        if _is_on(event.data["old_state"]) is not _is_on(event.data["new_state"]):
+        # During a test, ZHA here cannot say anything about it, and the copy was made right before.
+        if not self.is_testing and _is_on(event.data["old_state"]) is not _is_on(event.data["new_state"]):
             self._copy_after_change()
 
     @callback

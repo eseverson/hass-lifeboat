@@ -30,7 +30,7 @@ from homeassistant.requirements import async_get_integration_with_requirements
 from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
 
-from .const import CONF_ADDRESS, DOMAIN, RADIO_FREE_LIMIT, SETUP_TIMEOUT
+from .const import CONF_ADDRESS, DOMAIN, RADIO_FREE_LIMIT, RADIO_TAKE_LIMIT, SETUP_TIMEOUT
 from .watch import Watcher, ZigbeeRecord, async_get_watcher
 
 # ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
@@ -93,6 +93,9 @@ _REPORTED: HassKey[bool] = HassKey("lifeboat_zigbee_reported")
 # What last stopped ZHA, or still does, and whether the log already says that something enables it again and again.
 _STOPPING: HassKey[asyncio.Task[bool]] = HassKey("lifeboat_zigbee_stopping")
 _ENABLED_AGAIN: HassKey[bool] = HassKey("lifeboat_zigbee_enabled_again")
+
+# This server's ZHA while it is stopped for a test. It outlasts Lifeboat's entry, which can be reloaded meanwhile.
+_PAUSED: HassKey[PausedZHA] = HassKey("lifeboat_zigbee_paused")
 
 
 class ZigbeeFailed(Exception):
@@ -467,6 +470,71 @@ def async_reload_once_waiting(hass: HomeAssistant, limit: float) -> CALLBACK_TYP
     if not async_reload_if_waiting(hass):
         removers += [async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, changed), async_call_later(hass, limit, stop)]
     return stop
+
+
+@callback
+def async_why_not_handed_over(hass: HomeAssistant) -> str | None:
+    """Why the standby cannot have this server's Zigbee radio for a while, or None if nothing speaks against it."""
+    return async_why_not_shared(hass) or (_NOT_RUNNING if _running_entry(hass) is None else None)
+
+
+class PausedZHA:
+    """This server's ZHA, stopped so that the standby can have the radio. It is only unloaded, not disabled, so that Home Assistant starts it as usual after a restart. When the time is up it is set up again, whatever has become of the standby and of Lifeboat by then."""
+
+    def __init__(self, hass: HomeAssistant, limit: float) -> None:
+        """Start the clock. ZHA has to be running."""
+        self._hass = hass
+        self._entry = _running_entry(hass)
+        self._until = hass.loop.time() + limit
+        # Whether ZHA is being started again, or has been.
+        self.is_over = False
+        self._is_back = asyncio.Event()
+        # Before ZHA is stopped, so that nothing can keep it from coming back.
+        self._cancel = async_call_later(hass, limit, self.start)
+        hass.data[_PAUSED] = self
+
+    @property
+    def left(self) -> float:
+        """How long it can stay stopped, in seconds."""
+        return max(0, self._until - self._hass.loop.time())
+
+    async def async_stop(self) -> bool:
+        """Unload ZHA, and return whether it has stopped. If it has not, Home Assistant cannot start it again either. Whoever stops waiting for this does not end it."""
+        return await asyncio.shield(self._hass.async_create_task(self._hass.config_entries.async_unload(self._entry.entry_id), f"{DOMAIN} stop ZHA"))
+
+    @callback
+    def start(self, *_: Any) -> None:
+        """Start ZHA again, but only once: what becomes of it after that is up to the user."""
+        if not self.is_over:
+            self.is_over = True
+            self._cancel()
+            self._hass.async_create_task(self._async_start(), f"{DOMAIN} start ZHA")
+
+    async def _async_start(self) -> None:
+        entry = self._entry
+        try:
+            # It may not have stopped yet.
+            async with entry.setup_lock:
+                pass
+            is_there = self._hass.config_entries.async_get_entry(entry.entry_id) is entry
+            # The user may have deleted it in the meantime, or started it already. If it is disabled by now, Home Assistant leaves it alone.
+            if is_there and entry.state is ConfigEntryState.NOT_LOADED and self._hass.is_running:
+                await self._hass.config_entries.async_setup(entry.entry_id)
+        finally:
+            self._is_back.set()
+
+    async def async_wait(self) -> None:
+        """Wait until ZHA has started again, or has at least tried, after which Home Assistant goes on trying."""
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self.left + RADIO_TAKE_LIMIT):
+                await self._is_back.wait()
+
+
+@callback
+def async_resume_zha(hass: HomeAssistant) -> None:
+    """Start this server's ZHA if it is stopped for the standby, which does not need the radio any more."""
+    if (paused := hass.data.get(_PAUSED)) is not None:
+        paused.start()
 
 
 # On the standby.

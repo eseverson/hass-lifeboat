@@ -29,7 +29,7 @@ from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, async_prepare, pac
 
 from .conftest import World
 from .fake_zigbee import SECONDS, Clock, FakePrimary, FakeRadio, FakeZHA, Hosts, Second
-from .test_zigbee import DATA, ENTRY_ID, db, network
+from .test_zigbee import DATA, ENTRY_ID, OPTIONS, db, network
 
 STORE = "lifeboat.standby"
 HOUR = 3600
@@ -112,7 +112,13 @@ class Scene:
     async def ask(self, command: str = "lifeboat/free_radio", **fields: Any) -> dict[str, Any]:
         """The primary sends a command, by default to have the radio. Returns the result or the error. Without a network in between, because that would not follow the simulated time."""
         answer = asyncio.get_running_loop().create_future()
-        connection = SimpleNamespace(user=SimpleNamespace(is_admin=True), send_result=lambda _, result: answer.set_result(result), send_error=lambda _, code, message: answer.set_result({"code": code, "message": message}))
+
+        def reply(result: dict[str, Any]) -> None:
+            # The primary may have stopped waiting.
+            if not answer.done():
+                answer.set_result(result)
+
+        connection = SimpleNamespace(user=SimpleNamespace(is_admin=True), send_result=lambda _, result: reply(result), send_error=lambda _, code, message: reply({"code": code, "message": message}))
         handler, schema = self.hass.data["websocket_api"][command]
         handler(self.hass, connection, schema({"id": 1, "type": command, **fields}))
         return await answer
@@ -134,7 +140,7 @@ class MainServer:
 
 
 @asynccontextmanager
-async def main_server(scene: Scene) -> AsyncIterator[MainServer]:
+async def main_server(scene: Scene, config_dir: str | None = None) -> AsyncIterator[MainServer]:
     """A Home Assistant of its own with a ZHA for the same radio, and a keeper whose questions arrive at the standby at once."""
     zha = FakeZHA(scene.radio, "primary")
 
@@ -155,14 +161,14 @@ async def main_server(scene: Scene) -> AsyncIterator[MainServer]:
         patch("homeassistant.components.zha.async_setup_entry", lambda hass, entry: on(hass).setup_entry(hass, entry)),
         patch("homeassistant.components.zha.async_unload_entry", lambda hass, entry: on(hass).unload_entry(hass, entry)),
     ):
-        async with async_test_home_assistant() as hass:
+        async with async_test_home_assistant(config_dir=config_dir) as hass:
             # The real one registers something for the whole process, which works only once.
             mock_component(hass, "usb")
-            entry = MockConfigEntry(domain="zha", data=DATA, version=5, minor_version=2)
+            entry = MockConfigEntry(domain="zha", entry_id=ENTRY_ID, title="SLZB-06M", unique_id="epid=aa:bb", data=DATA, options=OPTIONS, version=5, minor_version=2)
             lifeboat = MockConfigEntry(domain="lifeboat", data={"role": "primary", "label": "critical"})
             for added in (entry, lifeboat):
                 added.add_to_hass(hass)
-            keeper = Keeper(hass, lifeboat, SimpleNamespace(connected=True, call=call))
+            keeper = Keeper(hass, lifeboat, SimpleNamespace(connected=True, info=None, call=call))
             try:
                 yield MainServer(keeper, entry, hass)
             finally:

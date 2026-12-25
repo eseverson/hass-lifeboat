@@ -127,7 +127,7 @@
     },
     "coverage_lost": {
       "title": "{device} may not work from the standby",
-      "description": "Lifeboat has the standby test every day whether it can control the labeled devices. {device} passed that test before, but is not covered any more: {reason}.\n\nThis message goes away once {device} is covered again, or no longer has the label."
+      "description": "Lifeboat checks every day whether the standby could control the labeled devices in an outage. {device} passed that check before, but is not covered any more: {reason}.\n\nFor a Zigbee device, the standby has to have two things:\n- A copy of the Zigbee network that is less than 3 hours old. This server sends one every hour while ZHA, its Zigbee integration, is running and the standby is connected.\n- Proof that it can reach the device with the Zigbee radio, from an outage or from the takeover test in the last 90 days. To run the test, open Settings > Tools > Actions on this server and choose \"Test Zigbee takeover\". Zigbee devices do not work here for up to 5 minutes meanwhile.\n\nThis message goes away once {device} is covered again, or no longer has the label."
     },
     "label_missing": {
       "title": "The label \"{label}\" does not exist",
@@ -220,6 +220,12 @@
     "pairing_not_removed": {
       "message": "The standby's pairing was not removed from {device}. {reason}."
     },
+    "takeover_test_failed": {
+      "message": "The Zigbee takeover test failed: {reason}."
+    },
+    "takeover_test_not_now": {
+      "message": "The Zigbee takeover cannot be tested now: {reason}."
+    },
     "test_alert_failed": {
       "message": "The test alert failed: {reason}."
     }
@@ -242,6 +248,10 @@
     "send_test_alert": {
       "name": "Send test alert",
       "description": "Makes the standby send a message that says it is a test, the same way and to the same phones as an outage alert, and fails if a notify action does not accept it. That a phone shows it, and that tapping it opens the standby's page, is for you to check."
+    },
+    "test_zigbee_takeover": {
+      "name": "Test Zigbee takeover",
+      "description": "Lets the standby take over the Zigbee radio for up to 5 minutes and reports which labeled devices it could reach. Zigbee devices do not work on this server in the meantime. Nothing is switched. A leak, smoke or gas sensor that is on is announced as in an outage, also a dry one whose state is out of date."
     }
   }
 }

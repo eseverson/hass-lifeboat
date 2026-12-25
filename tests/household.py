@@ -46,7 +46,7 @@ class Household:
         self.is_proven = False
         # How much time has passed with later(), in seconds, for a test that gives the code a clock.
         self.passed = 0.0
-        commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "prepare_zigbee": self._prepare_zigbee, "release_zigbee": self._release_zigbee, "describe": self._describe, "test": self._test}
+        commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "prepare_zigbee": self._prepare_zigbee, "release_zigbee": self._release_zigbee, "test_zigbee_takeover": self._test_takeover, "describe": self._describe, "test": self._test}
         server.replies.update({f"lifeboat/{command}": reply for command, reply in commands.items()})
 
     @property
@@ -106,11 +106,12 @@ class Household:
         await self.pauses.end()
         await until(lambda: self.entry.runtime_data.link.connected)
 
-    async def later(self, seconds: float) -> None:
-        """Let time pass, and give what was due then a moment to finish."""
+    async def later(self, seconds: float, *, settle: bool = True) -> None:
+        """Let time pass, and give what was due then a moment to finish. While an action runs, nothing settles until it ends."""
         self.passed += seconds
         async_fire_time_changed(self.hass, dt_util.utcnow() + timedelta(seconds=seconds))
-        await self.hass.async_block_till_done()
+        if settle:
+            await self.hass.async_block_till_done()
         await asyncio.sleep(0.05)
 
     def sent(self, command: str) -> list[dict[str, Any]]:
@@ -168,6 +169,10 @@ class Household:
     def _release_zigbee(self, _message: dict[str, Any]) -> dict[str, Any]:
         self.has_zigbee = False
         return {}
+
+    def _test_takeover(self, message: dict[str, Any]) -> dict[str, Any]:
+        self.is_proven = True
+        return {"results": {entity["entity_id"]: None for entity in message["entities"]}}
 
     @property
     def _matter_runs(self) -> bool:
