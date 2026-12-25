@@ -73,6 +73,8 @@ class ZigbeeRecord:
     # How often the radio was lost in this outage, and whether the standby has given up on it.
     losses: int = 0
     given_up: bool = False
+    # The paths of all databases here that have the key of the primary's network in them, or may have. None if that is not known.
+    copies: list[str] | None = None
 
 
 _ZIGBEE = vol.Schema(
@@ -83,6 +85,7 @@ _ZIGBEE = vol.Schema(
         vol.Optional("proven"): {str: vol.Coerce(float)},
         vol.Optional("losses"): int,
         vol.Optional("given_up"): bool,
+        vol.Optional("copies"): vol.Any([str], None),
     },
     extra=vol.REMOVE_EXTRA,
 )
