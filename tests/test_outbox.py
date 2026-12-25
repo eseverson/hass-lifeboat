@@ -2,9 +2,12 @@
 
 import asyncio
 import logging
+import socket
 from contextlib import suppress
 from typing import Any
+from unittest.mock import Mock
 
+import aiohttp
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
@@ -14,7 +17,7 @@ from custom_components.lifeboat.outbox import OUTAGE, Outbox
 
 from .conftest import World
 from .fake_standby import until
-from .test_watch import Push, notify_through, titles
+from .test_watch import Push, add_phone, notify_through, titles
 
 
 @pytest.fixture
@@ -108,6 +111,24 @@ async def test_an_action_gets_no_second_alarm_before_it_has_accepted_the_first(h
     outbox.send("sink", message("on"), unless_pending=True)
     await until(lambda: len(phone.accepted) == 3)
     assert phone.accepted == ["on", "off", "on"]
+
+
+async def test_an_alarm_whose_delivery_has_died_goes_out_with_the_next_one(hass: HomeAssistant, outbox: Outbox, world: World) -> None:
+    received: list[str] = []
+
+    async def canceled_at_first(call: ServiceCall) -> None:
+        received.append(call.data["title"])
+        if len(received) == 1:
+            raise asyncio.CancelledError
+
+    hass.services.async_register("notify", "phone", canceled_at_first)
+    outbox.send("sink", message("on"), unless_pending=True)
+    await world.advance(hass, 60)
+    assert received == ["on"]
+    outbox.send("sink", message("on"), unless_pending=True)
+    await hass.async_block_till_done()
+    assert received == ["on", "on"]
+    assert outbox.stored()["pending_by_slot"] == {}
 
 
 async def test_a_replaced_call_that_cannot_be_cancelled_sends_nothing_more(hass: HomeAssistant, outbox: Outbox, world: World) -> None:
@@ -231,6 +252,69 @@ async def test_a_failure_that_was_not_about_the_urgent_data(hass: HomeAssistant,
     phone.online = True
     await world.advance(hass, 60)
     assert sorted(phone.calls, key=lambda call: call["title"]) == [message("down"), WITH_URGENT]
+
+
+async def test_a_push_service_that_cannot_be_reached_is_no_rejection(hass: HomeAssistant, standby: MockConfigEntry, outbox: Outbox, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    add_phone(hass, "https://push.test/secret-path")
+    calls = async_mock_service(hass, "notify", "mobile_app_pixel_9")
+    notify_through(hass, standby, "notify.mobile_app_pixel_9")
+    # As when the first lookup has to do without the DNS server that ran on the primary.
+    answers = [False, True, True]
+
+    async def tcp_open(host: str, port: int) -> bool:
+        return answers.pop(0)
+
+    monkeypatch.setattr("custom_components.lifeboat.outbox.tcp_open", tcp_open)
+    outbox.send("sink", PLAIN, urgent=URGENT)
+    await hass.async_block_till_done()
+    assert not calls
+    await world.advance(hass, 60)
+    assert [call.data for call in calls] == [WITH_URGENT]
+    # One check for each attempt.
+    assert answers == [True]
+
+
+def caused_by(cause: Exception) -> HomeAssistantError:
+    """What an integration makes of the error of its library, which has an error of its own for that of the connection."""
+    library = RuntimeError("could not send")
+    library.__cause__ = cause
+    error = HomeAssistantError("could not notify")
+    error.__cause__ = library
+    return error
+
+
+NOT_CONNECTED = aiohttp.ClientConnectorError(Mock(), OSError("no route to host"))
+REJECTED = aiohttp.ClientResponseError(Mock(), (), status=400)
+
+
+@pytest.mark.parametrize(
+    ("error", "rejection"),
+    [
+        (NOT_CONNECTED, False),
+        (caused_by(NOT_CONNECTED), False),
+        (caused_by(ConnectionRefusedError()), False),
+        (caused_by(socket.gaierror()), False),
+        (TimeoutError(), False),
+        (REJECTED, True),
+        (caused_by(REJECTED), True),
+        # It may have been the data that made the other side hang up.
+        (caused_by(aiohttp.ServerDisconnectedError()), True),
+    ],
+)
+async def test_the_message_goes_without_the_urgent_data_only_if_that_may_be_the_reason(hass: HomeAssistant, outbox: Outbox, world: World, error: Exception, rejection: bool) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def failing(call: ServiceCall) -> None:
+        calls.append(dict(call.data))
+        if len(calls) == 1:
+            raise error
+
+    hass.services.async_register("notify", "phone", failing)
+    outbox.send("sink", PLAIN, urgent=URGENT)
+    await hass.async_block_till_done()
+    assert calls == ([WITH_URGENT, PLAIN] if rejection else [WITH_URGENT])
+    await world.advance(hass, 60)
+    assert calls == [WITH_URGENT, PLAIN if rejection else WITH_URGENT]
 
 
 async def test_after_a_timeout_there_is_no_second_try_right_away(hass: HomeAssistant, outbox: Outbox, world: World) -> None:

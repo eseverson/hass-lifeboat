@@ -2,11 +2,13 @@
 
 import asyncio
 import logging
+import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -19,6 +21,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # The slot of the messages about the primary, each of which replaces the last.
 OUTAGE: Final = "outage"
+
+# With these, nothing has been sent yet. Others can also be about what was sent: a server can hang up on it, and what requests raises for an answer like "bad request" is an OSError too.
+_NOT_CONNECTED: Final = (aiohttp.ClientConnectorError, ConnectionRefusedError, socket.gaierror)
 
 
 # Told apart by identity: two messages can say the same.
@@ -56,11 +61,28 @@ async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
         return
 
 
-async def _async_notify(hass: HomeAssistant, action: str, payload: dict[str, Any]) -> None:
-    """Hand a message to a notify action. It can fail in any way its integration likes."""
+def _has_not_connected(error: BaseException) -> bool:
+    """Whether an action has not even reached its service. Integrations raise errors of their own, but mostly say what caused them."""
+    cause: BaseException | None = error
+    while cause is not None and not isinstance(cause, _NOT_CONNECTED):
+        cause = cause.__cause__
+    return cause is not None
+
+
+async def _async_notify(hass: HomeAssistant, action: str, payload: dict[str, Any], urgent: dict[str, Any] | None = None) -> None:
+    """Hand a message to a notify action, with the urgent data unless the action rejects that: some know other priorities. It can fail in any way its integration likes."""
     domain, _, service = action.partition(".")
     async with asyncio.timeout(NOTIFY_TIMEOUT):
         await _async_check_push_service(hass, action)
+        if urgent:
+            try:
+                await hass.services.async_call(domain, service, {**payload, "data": {**payload.get("data", {}), **urgent}}, blocking=True)
+                return
+            except Exception as err:
+                # Neither of these is about the data, and after a timeout the message may even have arrived.
+                if isinstance(err, TimeoutError) or _has_not_connected(err):
+                    raise
+                _LOGGER.debug("Could not notify through %s with urgent data, trying without: %s", action, str(err) or type(err).__name__)
         await hass.services.async_call(domain, service, payload, blocking=True)
 
 
@@ -90,6 +112,8 @@ class Outbox:
             actions = [action for action in actions if not self._still_to_come(slot, payload, action)]
         if actions:
             self._pending.setdefault(slot, []).append(_Message(payload, actions, urgent or {}))
+        # Also if nothing was added: an action that cancels its own call ends the delivery, and what it was to send is still there.
+        if slot in self._pending:
             self._deliver(slot)
 
     @callback
@@ -145,7 +169,7 @@ class Outbox:
 
     @callback
     def _deliver(self, slot: str) -> None:
-        """Have a task send what is pending in a slot to each of the actions concerned."""
+        """Have a task send what is pending in a slot to each of the actions concerned, unless one is still at it."""
         deliveries = self._deliveries.setdefault(slot, {})
         for action in dict.fromkeys(action for message in self._pending[slot] for action in message.actions):
             if (task := deliveries.get(action)) is None or task.done():
@@ -167,26 +191,13 @@ class Outbox:
         # An action removed from the options while its alert was still pending is given up on.
         while action in self.entry.options.get(CONF_NOTIFY_ACTIONS, []):
             try:
-                await self._async_hand_over(action, message)
+                await _async_notify(self.hass, action, message.payload, message.urgent)
                 break
             # Whatever went wrong, the alert must still get out.
             except Exception as err:  # noqa: BLE001
                 _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, str(err) or type(err).__name__)
                 level = logging.DEBUG
             await asyncio.sleep(NOTIFY_RETRY)
-
-    async def _async_hand_over(self, action: str, message: _Message) -> None:
-        """Call one notify action with the urgent data of a message, and without if it does not take that: some know other priorities."""
-        if message.urgent:
-            try:
-                await _async_notify(self.hass, action, {**message.payload, "data": {**message.payload.get("data", {}), **message.urgent}})
-                return
-            except TimeoutError:
-                # It has nothing to do with the data, and the message may even have arrived.
-                raise
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("Could not notify through %s with urgent data, trying without: %s", action, str(err) or type(err).__name__)
-        await _async_notify(self.hass, action, message.payload)
 
     async def async_try(self, payload: dict[str, Any]) -> list[str]:
         """Call every notify action once, beside the messages that are still being sent: those are neither replaced nor held up. Returns what went wrong, for the user to read."""
