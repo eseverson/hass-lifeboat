@@ -42,6 +42,8 @@ class Household:
         self.absent: set[str] = set()
         # Whether the standby has a copy of the Zigbee network, and with it the entry that its devices are registered for.
         self.has_zigbee = False
+        # Whether a takeover of the Zigbee radio has worked there.
+        self.is_proven = False
         # How much time has passed with later(), in seconds, for a test that gives the code a clock.
         self.passed = 0.0
         commands = {"adopt_matter": self._adopt, "release_matter": self._release, "find_matter": self._find, "prepare_zigbee": self._prepare_zigbee, "release_zigbee": self._release_zigbee, "describe": self._describe, "test": self._test}
@@ -190,7 +192,7 @@ class Household:
         return {"missing": missing, "unchecked": unchecked}
 
     def _test(self, message: dict[str, Any]) -> dict[str, Any]:
-        result = {"evidence": "live" if message["kind"] == Kind.MATTER else "mirrored"}
+        result = {"evidence": {Kind.MATTER: "live", Kind.ZHA: "prepared"}.get(message["kind"], "mirrored")}
         reason = self._why_not(message)
         return {"ok": False, **result, "reason": reason} if reason else {"ok": True, **result, "confirmed": [entity["entity_id"] for entity in message.get("entities", ())]}
 
@@ -205,4 +207,6 @@ class Household:
                 return f"The standby does not have {entity['entity_id']}"
             if entity["entity_id"] not in self.page:
                 return f"Not on the standby's page: {entity['entity_id']}"
+        if message["kind"] == Kind.ZHA and not self.is_proven:
+            return "Run the Zigbee takeover test"
         return None

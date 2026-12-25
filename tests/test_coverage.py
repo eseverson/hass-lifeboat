@@ -1,5 +1,8 @@
 """Tests for telling which of the labeled devices would work from the standby."""
 
+# A fixture is imported, and then named again as a parameter.
+# ruff: noqa: F401, F811
+
 import asyncio
 from datetime import UTC, datetime
 from typing import Any
@@ -24,6 +27,7 @@ from .fake_matter import CODE
 from .fake_standby import until
 from .household import Household
 from .test_keeper import add_bridge, bring_back, recreate_label
+from .test_zigbee_sharing import LAMP, Zigbee, zigbee
 
 STORE = "lifeboat.coverage"
 SENSOR = "sensor.lifeboat_coverage"
@@ -39,6 +43,8 @@ OLD = "The last successful test is more than 48 hours old"
 CHANGED = "Changed since the last successful test"
 NO_LOCK = "The standby does not have lock.lock"
 NOT_SHOWN = "Not on the standby's page: lock.lock"
+OLD_COPY = "The standby's copy of the Zigbee network is out of date"
+NOT_PROVEN = "Run the Zigbee takeover test"
 NO_MATTER = "Matter is not running on the standby"
 KEPT_DISABLED = "Still shared with the standby: it is disabled on this server"
 DISABLED = "Disabled on this server"
@@ -60,7 +66,7 @@ class Clock:
 @pytest.fixture
 def clock(house: Household):
     clock = Clock(house)
-    with patch("custom_components.lifeboat.coverage.wall_time", lambda: clock.now):
+    with patch("custom_components.lifeboat.coverage.wall_time", lambda: clock.now), patch("custom_components.lifeboat.zigbee.wall_time", lambda: clock.now):
         yield clock
 
 
@@ -1284,3 +1290,90 @@ async def test_removing_the_entry_forgets_the_results(house: Household, hass_sto
     assert STORE not in hass_storage
     assert er.async_get(house.hass).async_get(SENSOR) is None
     assert not [key for key, issue in ir.async_get(house.hass).issues.items() if issue.active and key[0] == DOMAIN]
+
+
+# Zigbee devices, which nothing can test before the standby has the radio.
+
+
+async def start_with_a_lamp(house: Household, zigbee: Zigbee, *, proven: bool = True) -> str:
+    """Start with a Zigbee lamp of which the standby has a copy of the network, and proof unless told otherwise."""
+    lamp = zigbee.device("Lamp", LAMP)
+    house.is_proven = proven
+    await house.start()
+    await until(lambda: verdict(house, "Lamp") == ((True, None) if proven else (False, NOT_PROVEN)))
+    return lamp
+
+
+async def test_a_zigbee_device_is_covered_once_a_takeover_has_worked(house: Household, zigbee: Zigbee, clock: Clock) -> None:
+    await start_with_a_lamp(house, zigbee, proven=False)
+    assert row(house, "Lamp")["evidence"] == "prepared"
+    assert asked(house) == [{"kind": "zha", "standby_ref": [f"{LAMP}-1"], "entities": [{"key": f"{LAMP}-1", "entity_id": "light.lamp"}]}]
+    # As a real outage does. The standby is asked again like after any other failure.
+    house.is_proven = True
+    await clock.advance(10 * MINUTES + 1)
+    await until(lambda: state(house).attributes["devices"] == [covered("Lamp", "prepared", clock.now)])
+
+
+async def test_a_zigbee_device_waits_for_the_first_copy(house: Household, zigbee: Zigbee) -> None:
+    """Nothing is paired for it."""
+    await house.start()
+    zigbee.device("Lamp", LAMP)
+    copied = house.server.replies["lifeboat/prepare_zigbee"] = house.hass.loop.create_future()
+    run = asyncio.create_task(house.keeper.reconcile())
+    await until(zigbee.copies)
+    assert verdict(house, "Lamp") == (False, "Waiting for the standby to get a copy of the Zigbee network")
+    copied.set_result({})
+    await run
+
+
+async def test_an_old_copy_ends_coverage_without_a_new_test(house: Household, zigbee: Zigbee, clock: Clock, hass_storage: dict[str, Any]) -> None:
+    lamp = await start_with_a_lamp(house, zigbee)
+    copy, house.server.replies["lifeboat/prepare_zigbee"] = house.server.replies["lifeboat/prepare_zigbee"], "zigbee_failed"
+    for _ in range(2):
+        await clock.advance(HOURS)
+    await clock.advance(59 * MINUTES)
+    assert verdict(house, "Lamp") == (True, None)
+    await clock.advance(1 * MINUTES)
+    assert verdict(house, "Lamp") == (False, OLD_COPY)
+    await clock.advance(15 * MINUTES + 1)
+    assert house.issue(f"coverage_lost_{lamp}").translation_placeholders["reason"] == OLD_COPY
+    # What the standby has said about the device still counts.
+    assert len(asked(house)) == 1
+    house.server.replies["lifeboat/prepare_zigbee"] = copy
+    await clock.advance(HOURS)
+    await until(lambda: verdict(house, "Lamp") == (True, None))
+    assert len(asked(house)) == 1 and house.issue(f"coverage_lost_{lamp}") is None
+
+
+async def test_a_copy_becomes_too_old_without_any_other_event(house: Household, zigbee: Zigbee, clock: Clock) -> None:
+    await start_with_a_lamp(house, zigbee)
+    # So that nothing else leads to another look.
+    await house.later(11)
+    await go_offline(house)
+    with patch("custom_components.lifeboat.keeper.Keeper._copy_again"):
+        await clock.advance(3 * HOURS + 1)
+    assert verdict(house, "Lamp") == (False, OLD_COPY)
+
+
+async def test_the_age_of_the_copy_outlasts_a_restart(house: Household, zigbee: Zigbee, clock: Clock) -> None:
+    """The primary does not get to send one if it restarts without the standby, and the standby still has the last one."""
+    await start_with_a_lamp(house, zigbee)
+    await clock.advance(30 * MINUTES)
+    await restart(house, offline=True)
+    assert verdict(house, "Lamp") == (True, None)
+    clock.now += 2 * HOURS
+    await restart(house, offline=True)
+    assert verdict(house, "Lamp") == (True, None)
+    clock.now += 30 * MINUTES
+    await restart(house, offline=True)
+    assert verdict(house, "Lamp") == (False, OLD_COPY)
+
+
+async def test_an_old_copy_does_not_concern_other_devices(house: Household, zigbee: Zigbee, clock: Clock) -> None:
+    house.add()
+    await start_with_a_lamp(house, zigbee)
+    await until(lambda: verdict(house) == (True, None))
+    house.server.replies["lifeboat/prepare_zigbee"] = "zigbee_failed"
+    for _ in range(3):
+        await clock.advance(HOURS)
+    assert (verdict(house), verdict(house, "Lamp")) == ((True, None), (False, OLD_COPY))

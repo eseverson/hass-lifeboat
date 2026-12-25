@@ -16,7 +16,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, LOSS_REPORTED_AFTER, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR
+from .const import DOMAIN, LOSS_REPORTED_AFTER, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR, ZIGBEE_COPY_VALID_FOR
 from .keeper import Keeper, PrimaryConfigEntry
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .naming import async_name, entity_key
@@ -27,12 +27,16 @@ _LOGGER = logging.getLogger(__name__)
 COVERAGE_LOST_ISSUE: Final = "coverage_lost"
 
 REASON_WAITING: Final = "Waiting to be paired"
+REASON_WAITING_FOR_COPY: Final = "Waiting for the standby to get a copy of the Zigbee network"
 REASON_OTHER_KIND: Final = "The standby has this device through another integration: take the label off, wait until it is released, and label it again"
 REASON_UNTESTED: Final = "Not tested yet"
 REASON_CHANGED: Final = "Changed since the last successful test"
 REASON_OLD: Final = "The last successful test is more than 48 hours old"
+REASON_OLD_COPY: Final = "The standby's copy of the Zigbee network is out of date"
 REASON_NO_TEST: Final = "The standby could not test the device"
 
+# What a test can be based on: the device has answered it, the broker repeats what the device last said, or the standby is prepared to take over what the device is connected to, which has worked before.
+_EVIDENCE: Final = ("live", "mirrored", "prepared")
 # Errors that say something about the standby, but nothing about the device.
 _NO_ANSWER: Final = frozenset({"protocol", "not_standby", "not_ready"})
 # In seconds. Several results in a row are written once.
@@ -87,13 +91,14 @@ _RESULT: Final = vol.Schema(
         vol.Required("standby_ref"): [str],
         vol.Required("entities"): {str: str},
         vol.Required("tested"): vol.All(vol.Any(int, float), vol.Range(min=0)),
-        vol.Required("evidence"): vol.Any("live", "mirrored", None),
+        vol.Required("evidence"): vol.Any(*_EVIDENCE, None),
         vol.Required("reason"): vol.Any(str, None),
         vol.Required("failures"): vol.All(int, vol.Range(min=0)),
     }
 )
 _DEVICE_IDS: Final = vol.Schema([str])
 _NAMES: Final = vol.Schema({str: str})
+_TIME: Final = vol.Schema(vol.All(vol.Any(int, float), vol.Range(min=0)))
 
 
 def _valid(schema: vol.Schema, stored: Any) -> Any:
@@ -139,6 +144,8 @@ class Coverage:
         self._losses: dict[str, CALLBACK_TYPE] = {}
         # What the user called the devices. One that is gone with its integration would otherwise be listed by its ID.
         self._names: dict[str, str] = {}
+        # When the standby's copy of the Zigbee network was made, on the wall clock. The keeper does not know that after a restart, until the standby has the next one.
+        self._copied: float = 0
         self._plans: dict[str, Plan] = {}
         self._store = coverage_store(hass)
         self._saved = self._data()
@@ -157,6 +164,7 @@ class Coverage:
             self._covered_before = set(_valid(_DEVICE_IDS, data.get("covered_before")) or ())
             self._lost = set(_valid(_DEVICE_IDS, data.get("lost")) or ())
             self._names = _valid(_NAMES, data.get("names")) or {}
+            self._copied = _valid(_TIME, data.get("zigbee_copied")) or 0
         self.entry.async_on_unload(self.keeper.async_listen(self._async_keeper_changed))
 
     @callback
@@ -204,6 +212,7 @@ class Coverage:
         now = wall_time()
         # A result from the future, after the clock was set back, would count for longer than it may.
         self._results = {device_id: replace(result, tested=min(result.tested, now)) for device_id, result in self._results.items()}
+        self._copied = min(self.keeper.zigbee_copied or self._copied, now)
         self._forget_others(targets)
         devices, expiries, names = [], [], {}
         for target in targets:
@@ -219,6 +228,8 @@ class Coverage:
             if reason is None:
                 self._covered_before.add(device_id)
                 expiries.append(result.tested + TEST_VALID_FOR - now)
+                if target.kind is Kind.ZHA:
+                    expiries.append(self._copied + ZIGBEE_COPY_VALID_FOR - now)
             self._show_loss(device_id, name, reason)
             tested = dt_util.utc_from_timestamp(result.tested).isoformat() if result else None
             devices.append({"name": name, "covered": reason is None, "evidence": result.evidence if result else None, "reason": reason, "tested": tested})
@@ -287,7 +298,7 @@ class Coverage:
             held = self.keeper.adopted.get(target.device_id)
             if held is not None and held.kind is not target.kind:
                 return REASON_OTHER_KIND
-            return self.keeper.problems.get(target.device_id, REASON_WAITING)
+            return self.keeper.problems.get(target.device_id, REASON_WAITING_FOR_COPY if target.kind is Kind.ZHA else REASON_WAITING)
         if (mismatch := self._mismatch(target)) is not None:
             return mismatch
         if result is None:
@@ -296,6 +307,9 @@ class Coverage:
             return result.reason
         if not result.confirms(self._subject(target)):
             return REASON_CHANGED
+        if target.kind is Kind.ZHA and now - self._copied >= ZIGBEE_COPY_VALID_FOR:
+            # The states of the sensors come from there, and the network may have changed since.
+            return REASON_OLD_COPY
         return REASON_OLD if now - result.tested >= TEST_VALID_FOR else None
 
     @callback
@@ -330,6 +344,7 @@ class Coverage:
             "covered_before": sorted(self._covered_before),
             "lost": sorted(self._lost),
             "names": self._names,
+            "zigbee_copied": self._copied,
         }
 
     # When to test.
@@ -449,7 +464,7 @@ class Coverage:
             reason = REASON_UPDATE
         if reason is not None:
             failures = (before.failures if before else 0) + 1
-        result = self._results[device_id] = Result(subject.standby_ref, subject.entities, wall_time(), evidence if evidence in ("live", "mirrored") else None, reason, failures)
+        result = self._results[device_id] = Result(subject.standby_ref, subject.entities, wall_time(), evidence if evidence in _EVIDENCE else None, reason, failures)
         self._plan(device_id, subject, result.interval, waits=plan.waits)
         self._update()
         if reason is not None and self.keeper.adopted[device_id].kind in ENTRY_KINDS:

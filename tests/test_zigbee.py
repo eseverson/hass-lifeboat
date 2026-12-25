@@ -432,7 +432,7 @@ async def test_zha_starts_from_the_copy_once_the_entry_is_enabled(hass: HomeAssi
 async def test_prepare_again_updates_data_and_options(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, opened_sockets: list[tuple[str, int]]) -> None:
     await primary(prepare(tmp_path))
     entry = hass.config_entries.async_get_entry(ENTRY_ID)
-    # What the standby has noted in the meantime.
+    # What the standby has noted in the meantime. That a device has worked says nothing about another radio.
     await standby.runtime_data.async_set_zigbee(replace(standby.runtime_data.zigbee, proven={"aa:bb-1": 5.0}, losses=2, given_up=True))
     data = {**DATA, "device": {**DATA["device"], "path": "socket://192.0.2.10:6638"}}
     changes = {"title": "Radio", "unique_id": None, "version": 6, "minor_version": 1, "data": data, "options": {}, "made": 1766588700.0}
@@ -441,7 +441,7 @@ async def test_prepare_again_updates_data_and_options(hass: HomeAssistant, prima
     assert (entry.title, entry.unique_id, entry.version, entry.minor_version, entry.data, entry.options) == ("Radio", None, 6, 1, data, {})
     assert entry.disabled_by is ConfigEntryDisabler.USER
     assert marker(database) == "newer"
-    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766588700.0, {"aa:bb-1": 5.0}, 2, True, [database.name])
+    assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766588700.0, {}, 2, True, [database.name])
     assert opened_sockets == []
 
 

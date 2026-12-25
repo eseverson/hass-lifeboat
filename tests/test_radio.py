@@ -19,7 +19,7 @@ from homeassistant.helpers.entity_platform import EntityPlatform, async_get_plat
 from homeassistant.setup import async_set_domains_to_be_loaded, async_setup_component
 from pytest_homeassistant.common import MockConfigEntry, async_test_home_assistant, mock_component
 
-from custom_components.lifeboat.const import RADIO_FREE_LIMIT, RADIO_FREE_TIMEOUT
+from custom_components.lifeboat.const import CALL_TIMEOUT, RADIO_FREE_LIMIT, RADIO_FREE_TIMEOUT
 from custom_components.lifeboat.keeper import Keeper
 from custom_components.lifeboat.link import StandbyError, StandbyUnavailable
 from custom_components.lifeboat.outage import Status
@@ -109,12 +109,12 @@ class Scene:
     async def reload(self) -> None:
         assert await self.clock.run(self.hass.config_entries.async_reload(self.lifeboat.entry_id))
 
-    async def ask(self) -> dict[str, Any]:
-        """The primary asks for the radio with lifeboat/free_radio. Returns the result or the error. Without a network in between, because that would not follow the simulated time."""
+    async def ask(self, command: str = "lifeboat/free_radio", **fields: Any) -> dict[str, Any]:
+        """The primary sends a command, by default to have the radio. Returns the result or the error. Without a network in between, because that would not follow the simulated time."""
         answer = asyncio.get_running_loop().create_future()
         connection = SimpleNamespace(user=SimpleNamespace(is_admin=True), send_result=lambda _, result: answer.set_result(result), send_error=lambda _, code, message: answer.set_result({"code": code, "message": message}))
-        command, _ = self.hass.data["websocket_api"]["lifeboat/free_radio"]
-        command(self.hass, connection, {"id": 1, "type": "lifeboat/free_radio"})
+        handler, schema = self.hass.data["websocket_api"][command]
+        handler(self.hass, connection, schema({"id": 1, "type": command, **fields}))
         return await answer
 
 
@@ -141,11 +141,10 @@ async def main_server(scene: Scene) -> AsyncIterator[MainServer]:
     def on(hass: HomeAssistant) -> FakeZHA:
         return scene.zha if hass is scene.hass else zha
 
-    async def call(command: str, *, timeout: float) -> dict[str, Any]:
-        assert command == "lifeboat/free_radio"
+    async def call(command: str, *, timeout: float = CALL_TIMEOUT, **fields: Any) -> dict[str, Any]:
         try:
             async with asyncio.timeout(timeout):
-                reply = await scene.ask()
+                reply = await scene.ask(command, **fields)
         except TimeoutError:
             raise StandbyUnavailable("The standby did not answer in time") from None
         if "code" in reply:

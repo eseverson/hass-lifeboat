@@ -9,11 +9,13 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
 from time import monotonic
+from time import time as wall_time
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HassJob, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.helpers.event import async_track_time_interval
 
@@ -22,7 +24,20 @@ from .network import tcp_closed_after
 from .outage import Probe, Status
 from .takeover import Takeover
 from .watch import LifeboatConfigEntry, Primary, Watcher
-from .zigbee import REASON_OWN_ZHA, REASON_STUCK, ZHA, ZigbeeFailed, async_is_stopping, async_load_zha, async_release_network, async_stop_zha, async_why_unusable, async_zha_entries
+from .zigbee import (
+    REASON_OWN_ZHA,
+    REASON_STUCK,
+    ZHA,
+    ZigbeeFailed,
+    async_answered,
+    async_is_stopping,
+    async_load_zha,
+    async_release_network,
+    async_stop_zha,
+    async_why_unusable,
+    async_zha_entries,
+    async_zigbee_id,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,10 +86,13 @@ class Radio:
         self._letting_go: asyncio.Task[bool] | None = None
         # The radio is lost, but it is not known yet whether that was the primary. Only then the state machine learns of it.
         self._losing = False
+        # When the standby began to take the radio, on the wall clock. What ZHA has heard since then counts.
+        self._since = wall_time()
         self._stopped = False
-        # The reason that is in the log already, and whether an error of the checks is.
+        # The reason that is in the log already, and whether an error of the checks is, and one of noting the proof.
         self._logged: str | None = None
         self._failing = False
+        self._noting_fails = False
 
     @property
     def holding(self) -> bool:
@@ -189,6 +207,8 @@ class Radio:
             probe = await self._async_look(primary)
         if not self._stopped and primary == self._watcher.primary:
             self._decide(probe)
+        if self.holding:
+            await self._async_note_proof()
 
     async def _async_look(self, primary: Primary) -> Probe:
         """See whether the primary answers, and if not, whether that means anything. An answer is enough: its ZHA starts a few seconds later, and a router that is away takes that long to say nothing."""
@@ -221,8 +241,33 @@ class Radio:
         if may:
             self._try()
 
+    async def _async_note_proof(self) -> None:
+        """Note which of the devices on the page work with the standby, each once in a takeover. That is as good as a test."""
+        entities = er.async_get(self.hass)
+        by_device: dict[str, list[str]] = {}
+        try:
+            for entity_id in self._watcher.shown:
+                if (entry := entities.async_get(entity_id)) is not None and entry.platform == ZHA:
+                    by_device.setdefault(async_zigbee_id(self.hass, entry), []).append(entry.unique_id)
+            record = self._watcher.zigbee
+            answered = [device for device, unique_ids in by_device.items() if record.proven.get(device, 0) < self._since and all(async_answered(self.hass, unique_id, self._since) for unique_id in unique_ids)]
+        except Exception:
+            # Of any type: a later ZHA may have these things elsewhere.
+            if not self._noting_fails:
+                _LOGGER.exception("Could not note which Zigbee devices work with the standby")
+            self._noting_fails = True
+            return
+        if answered:
+            await self._watcher.async_set_zigbee(replace(record, proven=record.proven | dict.fromkeys(answered, wall_time())))
+
+    @callback
+    def _start_of_proof(self) -> float:
+        """What a device says from now on counts. By the primary's clock, that can be later than now, and the copy has when that heard from the devices."""
+        return max(wall_time(), self._watcher.zigbee.made if self._watcher.zigbee else 0)
+
     @callback
     def _try(self) -> None:
+        self._since = self._start_of_proof()
         self._attempt = self.entry.async_create_background_task(self.hass, self._async_attempt(), f"{DOMAIN} takeover")
 
     async def _async_attempt(self) -> None:

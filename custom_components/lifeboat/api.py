@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from time import time as wall_time
 from typing import Any
 
 import probatio as vol
@@ -14,13 +15,26 @@ from homeassistant.core import CoreState, HomeAssistant, State, callback, split_
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
-from .const import DASHBOARD_PATH, PROTOCOL, RADIO_FREE_LIMIT, REASON_NO_MATTER, REASON_STARTING, REASON_UPDATE
+from .const import DASHBOARD_PATH, PROTOCOL, RADIO_FREE_LIMIT, REASON_NO_MATTER, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
-from .naming import async_apply, async_entities_of, async_still_shown, entity_key
+from .naming import async_apply, async_entities_of, async_stays_disabled, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
 from .watch import AlertNotAccepted, Primary, Watcher, async_get_watcher
-from .zigbee import NetworkInUse, SharedNetwork, ZigbeeFailed, async_prepare, async_prepared_entry, async_release_network, async_stop_zha, async_uses_radio
+from .zigbee import (
+    REASON_OWN_ZHA,
+    NetworkInUse,
+    SharedNetwork,
+    ZigbeeFailed,
+    async_prepare,
+    async_prepared_entry,
+    async_release_network,
+    async_stop_zha,
+    async_uses_radio,
+    async_why_unusable,
+    async_zha_entries,
+    async_zigbee_id,
+)
 
 # Why a device would not work here in an outage, for the user of the primary.
 REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
@@ -29,6 +43,9 @@ REASON_NO_ENTITY = "The standby has no entity of this device"
 REASON_NO_PAGE = f"The standby could not add its page: {DASHBOARD_PATH} is already in use there, or its log says what went wrong"
 REASON_NOT_SHOWN = "The standby's page does not show this device"
 REASON_NOT_LOADED = "The device is set up on the standby but not running there: see Settings > Devices & services there"
+REASON_NO_RADIO = "Lifeboat could not start what takes over the Zigbee radio on the standby: see the log there"
+REASON_NO_COPY = "The standby has no usable copy of the Zigbee network"
+REASON_NOT_PROVEN = "Run the Zigbee takeover test"
 
 # Why the standby may still be using the Zigbee radio, for the user of the primary.
 REASON_ZHA_RUNS = "ZHA, Home Assistant's Zigbee integration, could not be stopped on the standby: see the log there, or restart Home Assistant there"
@@ -364,11 +381,17 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         case Kind.WLED | Kind.ESPHOME:
             result = {"evidence": "live"}
             reason = await _test_entry(hass, msg, entries)
+        case Kind.ZHA:
+            # The radio is with the primary, so the most that can be known is that everything is ready, and that it has worked before.
+            result = {"evidence": "prepared"}
+            reason = await _test_network(hass, watcher)
         case _:
             result = {}
             reason = REASON_UPDATE
     if reason is None:
         reason = _test_page(hass, msg["entities"], entries, watcher)
+    if reason is None and msg["kind"] == Kind.ZHA:
+        reason = _test_proof(hass, msg["entities"], entries, watcher)
     # The entities are named because a version that does not know the field would leave them out, and the primary must not take that for a yes.
     connection.send_result(msg["id"], {"ok": True, **result, "confirmed": [entity["entity_id"] for entity in msg["entities"]]} if reason is None else {"ok": False, **result, "reason": reason})
 
@@ -422,6 +445,25 @@ async def _test_entry(hass: HomeAssistant, msg: dict[str, Any], entries: list[er
     return None
 
 
+async def _test_network(hass: HomeAssistant, watcher: Watcher) -> str | None:
+    """Why the standby could not run ZHA with the primary's Zigbee network in an outage, or None if nothing speaks against it."""
+    if watcher.radio is None:
+        return REASON_NO_RADIO
+    if async_zha_entries(hass)[1]:
+        return REASON_OWN_ZHA
+    if async_prepared_entry(hass, watcher) is None or await async_why_unusable(hass) is not None:
+        return REASON_NO_COPY
+    return None
+
+
+@callback
+def _test_proof(hass: HomeAssistant, wanted: list[dict[str, Any]], entries: list[er.RegistryEntry], watcher: Watcher) -> str | None:
+    """Why it is not known that these Zigbee devices work with the standby, or None if they did not long ago."""
+    proven = watcher.zigbee.proven if watcher.zigbee else {}
+    devices = {async_zigbee_id(hass, entry) for entry in _offered(wanted, entries, watcher).values() if entry}
+    return None if all(wall_time() - proven.get(device, 0) < ZIGBEE_PROVEN_FOR for device in devices) else REASON_NOT_PROVEN
+
+
 @callback
 def _test_entities(hass: HomeAssistant, entries: list[er.RegistryEntry]) -> str | None:
     """Why a device cannot be used from here, judged by its entities, or None if it can."""
@@ -434,16 +476,20 @@ def _test_entities(hass: HomeAssistant, entries: list[er.RegistryEntry]) -> str 
 
 
 @callback
+def _offered(wanted: list[dict[str, Any]], entries: list[er.RegistryEntry], watcher: Watcher) -> dict[str, er.RegistryEntry | None]:
+    """What the page is to offer of a device: the entity here, or None, by the ID that the primary has for it."""
+    if not wanted:
+        return {entry.entity_id: entry for entry in entries if entry.entity_id in watcher.shown}
+    here = {(entry.domain, entity_key(entry.platform, entry.unique_id)): entry for entry in entries}
+    return {entity["entity_id"]: here.get((split_entity_id(entity["entity_id"])[0], entity["key"])) for entity in wanted}
+
+
+@callback
 def _test_page(hass: HomeAssistant, wanted: list[dict[str, Any]], entries: list[er.RegistryEntry], watcher: Watcher) -> str | None:
     """Why the user cannot operate these entities of a device from the page, or None if that is possible. A device can answer for a part that does not."""
     if not watcher.has_page():
         return REASON_NO_PAGE
-    shown = watcher.shown
-    if wanted:
-        here = {(entry.domain, entity_key(entry.platform, entry.unique_id)): entry for entry in entries}
-        found = {entity["entity_id"]: here.get((split_entity_id(entity["entity_id"])[0], entity["key"])) for entity in wanted}
-    else:
-        found = {entry.entity_id: entry for entry in entries if entry.entity_id in shown}
+    found = _offered(wanted, entries, watcher)
     if not found:
         return REASON_NOT_SHOWN
     if missing := [entity_id for entity_id, entry in found.items() if entry is None]:
@@ -452,10 +498,10 @@ def _test_page(hass: HomeAssistant, wanted: list[dict[str, Any]], entries: list[
     offered = list(found.values())
     states = {entry.entity_id: hass.states.get(entry.entity_id) for entry in offered}
     for trouble, affected in (
-        ("Not on the standby's page:", [entry.entity_id for entry in offered if entry.entity_id not in shown]),
-        ("Disabled on the standby:", [entry.entity_id for entry in offered if entry.disabled]),
-        # Without a state, it is only registered.
-        ("Unavailable on the standby:", [entity_id for entity_id, state in states.items() if state is None or state.state == STATE_UNAVAILABLE]),
+        ("Not on the standby's page:", [entry.entity_id for entry in offered if entry.entity_id not in watcher.shown]),
+        ("Disabled on the standby:", [entry.entity_id for entry in offered if (async_stays_disabled(hass, entry) if entry.platform == Kind.ZHA else entry.disabled)]),
+        # Without a state, it is only registered. That is how those of ZHA wait for an outage.
+        ("Unavailable on the standby:", [entry.entity_id for entry in offered if entry.platform != Kind.ZHA and ((state := states[entry.entity_id]) is None or state.state == STATE_UNAVAILABLE)]),
         ("Needs a code, which the page cannot ask for: set a default code on the standby for", [entry.entity_id for entry in offered if _lacks_code(entry, states[entry.entity_id])]),
     ):
         if affected:

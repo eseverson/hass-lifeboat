@@ -8,7 +8,7 @@ import logging
 import os
 import sqlite3
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from ipaddress import ip_address
@@ -20,7 +20,10 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryDisabler, ConfigEntryState, UnknownEntry
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
 from homeassistant.requirements import async_get_integration_with_requirements
@@ -674,6 +677,8 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
                 await watcher.async_set_zigbee(before and replace(watcher.zigbee, copies=before.copies))
                 await _async_put_back(hass, aside, database)
             raise
+        # The devices have been paired with this network, and what stands before the radio has let the standby in.
+        is_same = entry is not None and entry.entry_id == shared.entry_id and (entry.unique_id, _radio(entry.data)) == (shared.unique_id, _radio(shared.data))
         if entry is not None and entry.entry_id == shared.entry_id:
             hass.config_entries.async_update_entry(
                 entry, title=shared.title, unique_id=shared.unique_id, version=shared.version, minor_version=shared.minor_version, data=shared.data, options=shared.options
@@ -687,7 +692,7 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
     # Read again, because it can have changed meanwhile. What it says about another network does not apply to this one.
     if (record := watcher.zigbee) is None or record.entry_id != shared.entry_id:
         record = ZigbeeRecord(shared.entry_id, shared.made)
-    await watcher.async_set_zigbee(replace(record, made=shared.made, copies=_recorded(hass, [database, *left])))
+    await watcher.async_set_zigbee(replace(record, made=shared.made, proven=record.proven if is_same else {}, copies=_recorded(hass, [database, *left])))
     if entry is None:
         await hass.config_entries.async_add(
             ConfigEntry(
@@ -707,6 +712,12 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
                 subentries_data=(),
             )
         )
+
+
+def _radio(data: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Which radio an entry of ZHA's is for."""
+    device = data.get("device")
+    return data.get("radio_type"), device.get("path") if isinstance(device, Mapping) else device
 
 
 async def _async_set_aside(hass: HomeAssistant, database: Path) -> Path | None:
@@ -739,6 +750,38 @@ async def async_why_unusable(hass: HomeAssistant) -> str | None:
         watcher = async_get_watcher(hass, starting=True)
         copies = _copies(hass, watcher) if watcher is not None and watcher.zigbee is not None else []
         return await hass.async_add_executor_job(_why_not_copy, database, newest, copies)
+
+
+@callback
+def async_zigbee_id(hass: HomeAssistant, entry: er.RegistryEntry) -> str:
+    """What identifies the device or the group of an entity in the Zigbee network, also after the device has left it and come back."""
+    device = dr.async_get(hass).async_get(entry.device_id) if entry.device_id else None
+    return next((identifier for domain, identifier in sorted(device.identifiers) if domain == ZHA), entry.unique_id) if device else entry.unique_id
+
+
+@callback
+def async_answered(hass: HomeAssistant, unique_id: str, since: float) -> bool:
+    """Whether ZHA has heard from what is behind an entity since that time, on the wall clock. An entity alone does not tell: ZHA takes a device for available for hours after it last spoke, and a group always. What runs on a battery sleeps, so that has to do for it."""
+    entries = _entries(hass, unique_id)
+    if not entries or any((state := hass.states.get(entry.entity_id)) is None or state.state == STATE_UNAVAILABLE for entry in entries):
+        return False
+    return all((device.last_seen or 0) > since for entry in entries for device in _mains_devices(hass, entry.entity_id))
+
+
+@callback
+def _entries(hass: HomeAssistant, unique_id: str) -> list[er.RegistryEntry]:
+    """The entities with a unique ID. It is only unique within each domain."""
+    return [entry for entry in er.async_get(hass).entities.values() if entry.platform == ZHA and entry.unique_id == unique_id and not entry.disabled]
+
+
+@callback
+def _mains_devices(hass: HomeAssistant, entity_id: str) -> list[Any]:
+    """The devices behind an entity of the running ZHA that are always awake: its own, or the members of its group."""
+    from homeassistant.components.zha.helpers import get_zha_gateway_proxy  # noqa: PLC0415
+
+    data = get_zha_gateway_proxy(hass).get_entity_reference(entity_id).entity_data
+    devices = [member.device for member in data.group_proxy.group.members] if data.is_group_entity else [data.device_proxy.device]
+    return [device for device in devices if device.is_mains_powered and not device.is_active_coordinator]
 
 
 async def async_release_network(hass: HomeAssistant, watcher: Watcher) -> None:
