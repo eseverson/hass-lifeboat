@@ -504,6 +504,22 @@ async def test_a_zha_that_is_late_is_copied_once_it_runs(house: Household, zigbe
     assert house.keeper.problems == {}
 
 
+async def test_a_zha_that_starts_with_another_radio_is_copied_soon(house: Household, zigbee: Zigbee, hass_storage: dict[str, Any]) -> None:
+    """Its radio was plugged into this server until the last stop, and nothing was running when Lifeboat looked at it."""
+    lamp = zigbee.device("Lamp", LAMP)
+    data = {"matter_fabric": None, "adopted": {lamp: {"kind": "zha", "standby_ref": [f"{LAMP}-1"]}}, "replaced": {}, "last_slot": [], "zigbee": {"entry_id": ENTRY_ID}}
+    hass_storage[STORE] = {"version": 1, "minor_version": 1, "key": STORE, "data": data}
+    zigbee.change(data=path("/dev/ttyUSB0"))
+    zigbee.unload()
+    await house.start()
+    assert zigbee.copies() == []
+    zigbee.change(data=DATA)
+    zigbee.load()
+    await house.later(15)
+    await house.later(40)
+    await until(lambda: len(zigbee.copies()) == 1)
+
+
 async def test_a_change_during_a_copy_is_in_the_next_one(house: Household, zigbee: Zigbee) -> None:
     zigbee.leak_sensor()
     await house.start()
@@ -532,6 +548,22 @@ async def test_the_network_stays_up_to_date_while_the_label_is_missing(house: Ho
     await house.later(3600)
     await until(lambda: len(zigbee.copies()) == 3)
     assert lamp in house.keeper.adopted and house.sent("release_zigbee") == []
+
+
+async def test_a_problem_does_not_outlast_its_end_while_the_label_is_missing(house: Household, zigbee: Zigbee) -> None:
+    lamp = zigbee.device("Lamp", LAMP)
+    await house.start()
+    house.server.replies["lifeboat/prepare_zigbee"] = "zigbee_failed"
+    await house.later(3600)
+    await until(lambda: house.keeper.problems == {lamp: "refused: zigbee_failed"})
+    lr.async_get(house.hass).async_delete(house.home.label)
+    for reply, problems in (("busy", {lamp: "refused: busy"}), ({}, {})):
+        house.server.replies["lifeboat/prepare_zigbee"] = reply
+        before = len(zigbee.copies())
+        await house.later(10 * MINUTES)
+        await until(lambda: len(zigbee.copies()) == before + 1)  # noqa: B023
+        await house.keeper.reconcile()
+        assert house.keeper.problems == problems
 
 
 async def test_a_copy_during_a_run_is_described_too(house: Household, zigbee: Zigbee) -> None:

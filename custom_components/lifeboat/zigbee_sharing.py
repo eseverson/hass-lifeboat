@@ -253,11 +253,14 @@ class ZigbeeSharing(ABC):
     @callback
     def _show_problem(self, targets: list[Target], before: str | None) -> None:
         """Say with each of the devices why the standby has no copy of the network they are in, or no longer. Before is what that was until now."""
-        for target in targets:
-            if self._network_problem is not None:
-                self.problems[target.device_id] = self._network_problem
-            elif self.problems.get(target.device_id) == before:
-                self.problems.pop(target.device_id, None)
+        labeled = {target.device_id for target in targets}
+        # Also with those that are only on record, as while the label is missing.
+        said = {device_id for device_id in labeled | {device_id for device_id, held in self.adopted.items() if held.kind is Kind.ZHA} if self.problems.get(device_id) == before}
+        if self._network_problem is not None:
+            self.problems |= dict.fromkeys(labeled | said, self._network_problem)
+            return
+        for device_id in said:
+            self.problems.pop(device_id, None)
 
     async def _copy_network(self) -> bool:
         """Give the standby a copy of the network as it is now, or remember what kept that from happening."""
@@ -293,10 +296,11 @@ class ZigbeeSharing(ABC):
         return False
 
     async def _send_copy(self, is_change: bool) -> None:
-        if (reason := async_why_not_shared(self.hass)) is not None:
-            raise Refused(reason)
+        # Also if there will be no copy, so that a change is noticed that makes one possible.
         if self._fingerprint is None:
             self._fingerprint = async_fingerprint(self.hass) or ""
+        if (reason := async_why_not_shared(self.hass)) is not None:
+            raise Refused(reason)
         alarms = self._alarms()
         shared = await async_make_copy(self.hass, alarms)
         if len(shared.token) > ZIGBEE_COPY_MAX:
