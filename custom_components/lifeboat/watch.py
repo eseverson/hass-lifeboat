@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic
 from time import time as wall_time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import probatio as vol
 from homeassistant.config_entries import ConfigEntry
@@ -21,6 +21,9 @@ from .network import tcp_open
 from .outage import Event, OutageDetector, Probe, Status
 from .outbox import OUTAGE, Outbox, compose
 from .safety import SafetyWatch
+
+if TYPE_CHECKING:
+    from .radio import Radio
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -140,6 +143,8 @@ class Watcher:
         self.created: list[str] = []
         # The copy of the primary's Zigbee network, if there is one.
         self.zigbee: ZigbeeRecord | None = None
+        # What takes over the Zigbee radio. Nothing here depends on it, and it is None if it could not be started.
+        self.radio: Radio | None = None
         # The safety sensors that have turned on since the primary was last heard from: those of which this has not been said yet, and those of which it has, but not that they are off again.
         self.noted: list[str] = []
         self.announced: list[str] = []
@@ -173,6 +178,11 @@ class Watcher:
         return Status.UP if self._heard is not None and monotonic() - self._heard < DOWN_AFTER else Status.UNKNOWN
 
     @property
+    def probe(self) -> Probe | None:
+        """What the last regular look at the network found, or None if this primary has not been looked for yet."""
+        return self._probe
+
+    @property
     def alert_problems(self) -> list[str] | None:
         """Why an outage of the primary would not be announced, or would be announced without one, for the user of the primary. Only true while heartbeats arrive: they prove that the network is fine. None if that cannot be told yet."""
         # While this server starts, an action that will be there may still be missing.
@@ -191,8 +201,8 @@ class Watcher:
             )
         return problems
 
-    async def async_start(self) -> None:
-        """Resume from storage and start the evaluation loop."""
+    async def async_load(self) -> dict[str, Any] | None:
+        """Resume from storage, and return what was there."""
         if data := await self._store.async_load():
             self._saved = data
             self.primary = _load_primary(data["primary"])
@@ -204,6 +214,11 @@ class Watcher:
             self.announced = data.get("announced", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), _status(data["status"]), self._down_since)
+        return data
+
+    async def async_start(self) -> None:
+        """Resume from storage and start the evaluation loop."""
+        data = await self.async_load()
         self._notified = self._listened_to()
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=EVALUATE_INTERVAL)))
         self.entry.async_on_unload(self._stop)
@@ -222,6 +237,7 @@ class Watcher:
             self._probe = None
         self.primary = primary
         self._safely(self.safety.heard)
+        self._radio_heard()
         self._notify()
         await self._async_save()
 
@@ -248,6 +264,7 @@ class Watcher:
     async def async_heartbeat(self) -> None:
         self._heard = monotonic()
         self._safely(self.safety.heard)
+        self._radio_heard()
         await self._async_apply(self._detector.heartbeat(self._heard))
 
     @callback
@@ -260,12 +277,16 @@ class Watcher:
     async def _async_tick(self, _now: datetime | None) -> None:
         if (primary := self.primary) is None:
             return
-        port_open, router_ok = await asyncio.gather(tcp_open(primary.host, primary.port), self._async_router_ok(primary))
+        probe = await self.async_look(primary)
         # The entry may have been unloaded, or the primary moved, while we were probing.
         if self._stopped or primary != self.primary:
             return
-        self._probe = Probe(port_open, router_ok)
+        self._probe = probe
         await self._async_apply(self._detector.evaluate(monotonic(), self._probe))
+
+    async def async_look(self, primary: Primary) -> Probe:
+        """See what of the network can be reached from here right now."""
+        return Probe(*await asyncio.gather(tcp_open(primary.host, primary.port), self._async_router_ok(primary)))
 
     async def _async_router_ok(self, primary: Primary) -> bool:
         return not primary.router_host or await async_router_answers(primary.router_host)
@@ -289,12 +310,18 @@ class Watcher:
         await self._async_save()
 
     @callback
-    def _safely(self, call: Callable[[], None]) -> None:
-        """Call into the safety alerts, which the outage alert has to work without."""
+    def _safely(self, call: Callable[[], None], problem: str = "The alerts about leaks, smoke and gas do not work") -> None:
+        """Call into what the outage alert has to work without: the safety alerts, and the Zigbee takeover."""
         try:
             call()
         except Exception:
-            _LOGGER.exception("The alerts about leaks, smoke and gas do not work. Outages are announced all the same")
+            _LOGGER.exception("%s. Outages are announced all the same", problem)
+
+    @callback
+    def _radio_heard(self) -> None:
+        """Pass on a sign of life by the primary, which ends a takeover."""
+        if self.radio is not None:
+            self._safely(self.radio.heard, "The Zigbee takeover does not work")
 
     def _listened_to(self) -> tuple[Any, ...]:
         return self.status, self.visible_status, self.since, self.primary, tuple(self.shown)
