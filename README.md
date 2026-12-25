@@ -119,9 +119,12 @@ A Zigbee radio can serve only one server at a time. The standby therefore keeps 
 
 1. On the main server, open **Settings > Connectivity > Zigbee > Network information**. The takeover works if the **Radio type** is `ezsp` and the **Serial port** starts with `socket://`, followed by the address of the radio.
 2. If the radio only accepts connections from certain addresses, add the address of the standby.
-3. If `configuration.yaml` on the main server has a `zha:` section, copy it to the standby together with your custom quirk files, then restart the standby. Lifeboat does not copy these.
+3. Make sure that both servers have the same **Country** under **Settings > System > Home information**. ZHA sets the transmit power of the radio by it.
+4. If `configuration.yaml` on the main server has a `zha:` section, copy it to the standby together with your custom quirk files, then restart the standby. Lifeboat does not copy these.
 
 Do not set up or enable ZHA on the standby yourself. When you label the first Zigbee device, Lifeboat adds ZHA there within a few minutes and leaves it disabled until it is needed. It takes up about 80 MB of memory. The standby cannot have a Zigbee network of its own.
+
+If Zigbee devices already have the label from before Lifeboat supported them, updating Lifeboat on both servers is enough: it then copies the network, including its key, and prepares the takeover by itself. If you do not want that, remove the label from these devices first.
 
 Update Home Assistant on the standby along with the main server. It cannot use a copy from a newer version of ZHA.
 
@@ -142,7 +145,8 @@ A successful takeover counts for 90 days. After that, or when the copy on the st
 - **States** are from the copy until the device reports again, even that of a lock. The copy is renewed every hour, and within about a minute after you add or remove a device. A device added after the last copy is missing during an outage. The page says when the copy was made, and warns you if that was more than a day ago.
 - **Alerts** are sent for every Zigbee safety sensor that shows as on after the takeover, even if it was already on before the outage or has cleared since the copy was made. A leak that begins between the crash and the takeover is missed until the sensor reports it again. If the standby restarts during the outage, "No more water" may not be sent.
 - **If the standby cannot use the radio,** the page shows the reason after three attempts at the latest, and the standby tries again every 15 minutes. It stops trying after three failures, whether ZHA did not start or lost the radio, because something else may be using the radio. Attempts that get no connection do not count. Make sure that the main server is really down, then press **Try again** on the page. The action `lifeboat.retry_zigbee_takeover` on the standby does the same.
-- **After the outage,** battery-powered sensors show their old state on the main server until they report again. Pair new devices only on the main server, because nothing is copied back to it.
+- **While the standby has the radio,** do not add or remove devices in ZHA there, change the channel or restore a backup. Nothing is copied back to the main server. If the channel or other network settings have changed, ZHA does not start there until you have decided under **Settings > System > Repairs** which settings to use.
+- **After the outage,** battery-powered sensors show their old state on the main server until they report again.
 
 ## Repair issues
 
@@ -170,7 +174,7 @@ Lifeboat reports problems under **Settings > System > Repairs** on the main serv
 - **Limit who can sign in to the standby.** Every user account on it can open the Lifeboat page and unlock doors.
 - **Consider HTTPS for the standby.** With `http://`, the token, Matter pairing codes, ESPHome keys and the Zigbee network key cross your network unencrypted. With `https://`, Lifeboat verifies the certificate.
 - **Keep the standby's Matter server private,** as described under [Requirements](#requirements).
-- **The standby holds your Zigbee network key** if you label Zigbee devices. Anyone who has the key can join the network and control its devices. The key is stored in a file that only the system user running Home Assistant can read, and is part of the standby's backups. Lifeboat deletes the file when no Zigbee device has the label anymore.
+- **The standby holds your Zigbee network key** if you label Zigbee devices. Anyone who has the key can join the network and control its devices. The key is stored in a file that only the system user running Home Assistant can read, and is part of the standby's backups. Lifeboat deletes the file when no Zigbee device has the label anymore. ZHA's options are copied as well, including the master code for alarm control panels if you have set one.
 
 ## Limitations
 

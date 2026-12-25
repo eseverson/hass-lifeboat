@@ -57,4 +57,5 @@ listen zigbee
 2. Start HAProxy with the configuration above.
 3. On the main server, open **Settings > Connectivity > Zigbee** and choose **Migrate** next to **Migrate adapter**. Confirm that ZHA will be stopped. Zigbee does not work until you have finished this step. Select **Change the current adapter's settings**. Under **Serial device path**, choose **Enter manually** and enter `socket://192.0.2.1:6638`. When asked about the migration, select **Migrate manually**, then **Keep adapter network settings**.
 4. If the radio has a list of allowed addresses, remove the two servers from it, so that nothing can go around the gate.
-5. Lifeboat gives the standby the new address by itself. [Test the takeover](../README.md#test-the-takeover) again, because an earlier test does not count for a new address.
+5. Home Assistant may now discover the radio at its own address, because ZHA only knows that of the gate, and offer to add it under **Settings > Devices & services**, on both servers. Choose **Ignore** on both. If you add it, ZHA connects to the radio directly and goes around the gate.
+6. Lifeboat gives the standby the new address by itself. [Test the takeover](../README.md#test-the-takeover) again, because an earlier test does not count for a new address.
