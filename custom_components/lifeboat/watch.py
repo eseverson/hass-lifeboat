@@ -3,25 +3,24 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic
 from time import time as wall_time
 from typing import Any
-from urllib.parse import urlsplit
 
 import probatio as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
-from homeassistant.util import slugify
 
-from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DASHBOARD_PATH, DOMAIN, DOWN_AFTER, EVALUATE_INTERVAL, NOTIFY_RETRY, NOTIFY_TIMEOUT, ROUTER_PORT
+from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DOMAIN, DOWN_AFTER, EVALUATE_INTERVAL, ROUTER_PORT
+from .network import tcp_open
 from .outage import Event, OutageDetector, Probe, Status
+from .outbox import OUTAGE, Outbox, compose
+from .safety import SafetyWatch
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -107,54 +106,9 @@ def standby_store(hass: HomeAssistant) -> Store[dict[str, Any]]:
     return Store(hass, 1, f"{DOMAIN}.standby")
 
 
-async def tcp_open(host: str, port: int, timeout: float = 5) -> bool:
-    """Whether something accepts connections there."""
-    try:
-        async with asyncio.timeout(timeout):
-            _, writer = await asyncio.open_connection(host, port)
-    # OSError includes TimeoutError; UnicodeError is a hostname that cannot be encoded.
-    except (OSError, UnicodeError):
-        return False
-    writer.close()
-    with suppress(OSError):
-        await writer.wait_closed()
-    return True
-
-
 async def async_router_answers(host: str) -> bool:
     """Whether the router can be reached, judged by its DNS port."""
     return await tcp_open(host, ROUTER_PORT)
-
-
-async def _async_check_push_service(hass: HomeAssistant, action: str) -> None:
-    """Raise if a phone's push service cannot be reached: mobile_app only logs that, so the alert would be lost without a retry."""
-    domain, _, service = action.partition(".")
-    if domain != "notify":
-        return
-    for entry in hass.config_entries.async_entries("mobile_app"):
-        if slugify(f"mobile_app_{entry.data.get('device_name')}") != service:
-            continue
-        # A phone connected by local push gets the alert over the LAN, with or without the internet.
-        if entry.data.get("webhook_id") in hass.data.get("mobile_app", {}).get("push_channel", {}):
-            return
-        if (parts := urlsplit(entry.data.get("app_data", {}).get("push_url") or "")).hostname:
-            # The URL can carry a secret, so it stays out of the message.
-            if not await tcp_open(parts.hostname, parts.port or 443):
-                raise HomeAssistantError("The push service cannot be reached")
-        return
-
-
-async def _async_notify(hass: HomeAssistant, action: str, payload: dict[str, Any]) -> None:
-    """Hand a message to a notify action. It can fail in any way its integration likes."""
-    domain, _, service = action.partition(".")
-    async with asyncio.timeout(NOTIFY_TIMEOUT):
-        await _async_check_push_service(hass, action)
-        await hass.services.async_call(domain, service, payload, blocking=True)
-
-
-def _message(title: str, message: str) -> dict[str, Any]:
-    """A message that opens the page when tapped."""
-    return {"title": title, "message": message, "data": {"url": DASHBOARD_PATH, "clickAction": DASHBOARD_PATH}}
 
 
 def _status(stored: str) -> Status:
@@ -186,6 +140,9 @@ class Watcher:
         self.created: list[str] = []
         # The copy of the primary's Zigbee network, if there is one.
         self.zigbee: ZigbeeRecord | None = None
+        # The safety sensors that have turned on since the primary was last heard from: those of which this has not been said yet, and those of which it has, but not that they are off again.
+        self.noted: list[str] = []
+        self.announced: list[str] = []
         # Wall-clock time of the last change between reachable and down.
         self.since: float | None = None
         # Wall-clock copy of the detector's down_since, which is on the monotonic clock.
@@ -194,12 +151,11 @@ class Watcher:
         # When the primary was last heard from, on the monotonic clock. None since this start or its latest goodbye.
         self._heard: float | None = None
         self._store = standby_store(hass)
+        self.outbox = Outbox(hass, entry, self._async_save)
+        self.safety = SafetyWatch(hass, entry, self, self.outbox)
         self._saved: dict[str, Any] | None = None
         # What the last look at the network found. None until this primary has been looked for.
         self._probe: Probe | None = None
-        # The alert still being sent: its payload and the actions that have not accepted it.
-        self._pending: dict[str, Any] | None = None
-        self._deliveries: set[asyncio.Task[None]] = set()
         self._listeners: set[Callable[[], None]] = set()
         # What the listeners were last told about.
         self._notified: tuple[Any, ...] | None = None
@@ -237,7 +193,6 @@ class Watcher:
 
     async def async_start(self) -> None:
         """Resume from storage and start the evaluation loop."""
-        pending = None
         if data := await self._store.async_load():
             self._saved = data
             self.primary = _load_primary(data["primary"])
@@ -245,14 +200,16 @@ class Watcher:
             self.shown = data.get("shown", [])
             self.created = data.get("created", [])
             self.zigbee = _load_zigbee(data.get("zigbee"))
+            self.noted = data.get("noted", [])
+            self.announced = data.get("announced", [])
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), _status(data["status"]), self._down_since)
-            pending = data.get("pending")
         self._notified = self._listened_to()
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_tick, timedelta(seconds=EVALUATE_INTERVAL)))
         self.entry.async_on_unload(self._stop)
-        if pending:
-            self._send(pending["payload"], pending["actions"])
+        if data:
+            self.outbox.resume(data)
+        self._safely(self.safety.start)
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -264,11 +221,13 @@ class Watcher:
         if primary != self.primary:
             self._probe = None
         self.primary = primary
+        self._safely(self.safety.heard)
         self._notify()
         await self._async_save()
 
     async def async_set_shown(self, shown: list[str]) -> None:
         self.shown = list(shown)
+        self._safely(self.safety.shown_changed)
         self._notify()
         await self._async_save()
 
@@ -280,14 +239,22 @@ class Watcher:
         self.zigbee = record
         await self._async_save()
 
+    @callback
+    def set_alarms(self, noted: list[str], announced: list[str]) -> None:
+        """Remember the alarms, and save them along with the messages about them."""
+        self.noted, self.announced = noted, announced
+        self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
+
     async def async_heartbeat(self) -> None:
         self._heard = monotonic()
+        self._safely(self.safety.heard)
         await self._async_apply(self._detector.heartbeat(self._heard))
 
     @callback
     def async_goodbye(self) -> None:
         self._detector.goodbye(monotonic())
         self._heard = None
+        self._safely(self.safety.heard)
         self._notify()
 
     async def _async_tick(self, _now: datetime | None) -> None:
@@ -316,8 +283,18 @@ class Watcher:
         # Alert before any await, so a change that arrives meanwhile cannot be announced first and then overtaken by this one.
         if event is not None:
             self._announce(event, outage_started, now)
+        if event is Event.WENT_DOWN:
+            self._safely(self.safety.went_down)
         self._notify()
         await self._async_save()
+
+    @callback
+    def _safely(self, call: Callable[[], None]) -> None:
+        """Call into the safety alerts, which the outage alert has to work without."""
+        try:
+            call()
+        except Exception:
+            _LOGGER.exception("The alerts about leaks, smoke and gas do not work. Outages are announced all the same")
 
     def _listened_to(self) -> tuple[Any, ...]:
         return self.status, self.visible_status, self.since, self.primary, tuple(self.shown)
@@ -340,8 +317,9 @@ class Watcher:
             "shown": self.shown,
             "created": self.created,
             "zigbee": asdict(self.zigbee) if self.zigbee else None,
-            # Copied, so that a later change to the list still differs from what was saved.
-            "pending": {**self._pending, "actions": list(self._pending["actions"])} if self._pending else None,
+            "noted": self.noted,
+            "announced": self.announced,
+            **self.outbox.stored(),
         }
         if data != self._saved:
             self._saved = data
@@ -349,8 +327,7 @@ class Watcher:
 
     @callback
     def _announce(self, event: Event, outage_started: float | None, now: float) -> None:
-        """Send one message to every notify action, replacing any that is still being retried."""
-        self._cancel_deliveries()
+        """Send one message to every notify action, replacing any about the primary that is still being retried."""
         name = self.primary.name
         match event:
             case Event.WENT_DOWN:
@@ -366,67 +343,17 @@ class Watcher:
             case Event.LINK_RESTORED:
                 title = "Lifeboat is working again"
                 message = f"Contact with {name} is restored."
-        self._send(_message(title, message), self.entry.options.get(CONF_NOTIFY_ACTIONS, []))
-
-    @callback
-    def _send(self, payload: dict[str, Any], actions: list[str]) -> None:
-        pending = {"payload": payload, "actions": list(actions)} if actions else None
-        self._pending = pending
-        for action in actions:
-            task = self.entry.async_create_background_task(self.hass, self._async_deliver(action, pending), f"{DOMAIN} {action}")
-            self._deliveries.add(task)
-            task.add_done_callback(self._deliveries.discard)
-
-    async def _async_deliver(self, action: str, pending: dict[str, Any]) -> None:
-        """Call one notify action until it succeeds or is no longer wanted."""
-        level = logging.WARNING
-        # An action removed from the options while its alert was still pending is given up on.
-        while action in self.entry.options.get(CONF_NOTIFY_ACTIONS, []):
-            try:
-                await _async_notify(self.hass, action, pending["payload"])
-                break
-            # Whatever went wrong, the alert must still get out.
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.log(level, "Could not notify through %s, retrying every %s seconds: %s", action, NOTIFY_RETRY, str(err) or type(err).__name__)
-                level = logging.DEBUG
-            await asyncio.sleep(NOTIFY_RETRY)
-        # A newer alert may have replaced this one while the call was finishing.
-        if self._pending is not pending:
-            return
-        pending["actions"].remove(action)
-        if not pending["actions"]:
-            self._pending = None
-        await self._async_save()
+        self.outbox.send(OUTAGE, compose(title, message), replace=True)
 
     async def async_test_alert(self) -> None:
         """Send a message that says it is a test through every notify action, as an alert would be. Once, and beside an alert that is still being sent: that one is neither replaced nor held up."""
-        if not (actions := self.entry.options.get(CONF_NOTIFY_ACTIONS, [])):
+        if not self.entry.options.get(CONF_NOTIFY_ACTIONS):
             raise AlertNotAccepted(NO_ACTION)
-        payload = _message("Lifeboat test alert", f"This is only a test. In an outage, tap a message like this one to control the essentials. {self.entry.options.get(CONF_AWAY_HINT, '')}".rstrip())
-        failures = await asyncio.gather(*(self._async_try(action, payload) for action in actions))
-        if failed := [f"{action}: {failure}" for action, failure in zip(actions, failures, strict=True) if failure]:
+        payload = compose("Lifeboat test alert", f"This is only a test. In an outage, tap a message like this one to control the essentials. {self.entry.options.get(CONF_AWAY_HINT, '')}".rstrip())
+        if failed := await self.outbox.async_try(payload):
             raise AlertNotAccepted("; ".join(failed))
-
-    async def _async_try(self, action: str, payload: dict[str, Any]) -> str | None:
-        """Call one notify action once, and return what went wrong."""
-        try:
-            await _async_notify(self.hass, action, payload)
-        except TimeoutError:
-            return "no answer in time"
-        except HomeAssistantError as err:
-            return str(err) or type(err).__name__
-        except Exception as err:
-            # The text of any other error is not meant for the user, and can carry an address with a secret in it.
-            _LOGGER.exception("Could not send a test alert through %s", action)
-            return f"{type(err).__name__}, see the log of the standby"
-        return None
-
-    @callback
-    def _cancel_deliveries(self) -> None:
-        for task in list(self._deliveries):
-            task.cancel()
 
     @callback
     def _stop(self) -> None:
         self._stopped = True
-        self._cancel_deliveries()
+        self.outbox.stop()
