@@ -27,7 +27,7 @@ from homeassistant.setup import async_set_domains_to_be_loaded, async_setup_comp
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.watch import ZigbeeRecord
-from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, SharedNetwork, ZigbeeFailed, _put_back, async_why_unusable, pack, store, why_unusable
+from custom_components.lifeboat.zigbee import REASON_OWN_ZHA, SharedNetwork, ZigbeeFailed, _async_load, _put_back, async_why_unusable, pack, store, why_unusable
 
 STORE = "lifeboat.standby"
 ENTRY_ID = "01PRIMARYSZHAENTRY"
@@ -810,6 +810,28 @@ async def test_prepare_is_refused_if_the_entry_is_enabled_just_before(hass: Home
         assert await enabling
         assert marker(database) == "new"
         await hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER)
+
+
+async def test_a_release_also_ends_a_copy_that_waits_for_zha(hass: HomeAssistant, primary, hass_ws_client, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
+    """To install ZHA can take longer than the primary waits, and Home Assistant goes on with a command whose connection is gone."""
+    begun, installed = asyncio.Event(), asyncio.Event()
+
+    async def install(*args: Any, **options: Any) -> tuple[Path, int]:
+        begun.set()
+        await installed.wait()
+        return await _async_load(*args, **options)
+
+    client = await hass_ws_client(hass)
+    with patch("custom_components.lifeboat.zigbee._async_load", install):
+        await client.send_json_auto_id(prepare(tmp_path))
+        await begun.wait()
+        assert (await primary("lifeboat/release_zigbee"))["success"]
+        installed.set()
+        error = (await client.receive_json())["error"]
+    assert error["code"] == "zigbee_failed" and "released" in error["message"]
+    assert (hass.config_entries.async_entries("zha"), standby.runtime_data.zigbee, leftovers(database)) == ([], None, [])
+    # The label is back.
+    assert (await primary(prepare(tmp_path)))["success"]
 
 
 async def test_prepare_is_refused_if_zha_could_not_be_stopped(hass: HomeAssistant, primary, database: Path, tmp_path: Path) -> None:

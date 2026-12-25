@@ -47,6 +47,7 @@ _NO_ZHA: Final = "The standby could not load ZHA, Home Assistant's Zigbee integr
 _NOT_STARTED: Final = "ZHA, Home Assistant's Zigbee integration, could not be started on the standby. Its zha: settings in configuration.yaml may be wrong, for example name a folder that is not there. Correct them, and restart the standby"
 _NOT_STORED: Final = "The standby could not store the copy of the Zigbee network"
 _STILL_THERE: Final = "A copy of the Zigbee network with its network key is still on the standby, because it could not be deleted there"
+_RELEASED: Final = "The main server has released its Zigbee network while the standby was preparing for it"
 _FAILED: Final = "The standby could not prepare for the Zigbee network: see the log there"
 
 # What can be wrong with a copy.
@@ -67,6 +68,8 @@ _LOGS: Final = ("-wal", "-shm")
 
 # Held while this standby reads or changes its copy or its entry.
 _LOCK: HassKey[asyncio.Lock] = HassKey("lifeboat_zigbee")
+# How often the primary has released its network since Home Assistant started.
+_RELEASES: HassKey[int] = HassKey("lifeboat_zigbee_releases")
 # Whether the log already says why ZHA cannot be loaded.
 _REPORTED: HassKey[bool] = HassKey("lifeboat_zigbee_reported")
 
@@ -545,11 +548,15 @@ async def _async_make_way(hass: HomeAssistant, watcher: Watcher) -> None:
 
 async def async_prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork) -> None:
     """Keep the primary's network ready for an outage: its database, and a ZHA entry that is disabled. Raises ZigbeeFailed. A copy that is refused leaves the previous one, if any."""
+    releases = hass.data.get(_RELEASES, 0)
     await _async_make_way(hass, watcher)
     # Already here, because to load ZHA can take minutes, or fail, which is then not the point.
     _unused_entry(hass)
     database, newest = await _async_load(hass, start=True)
     async with _lock(hass):
+        if hass.data.get(_RELEASES, 0) != releases:
+            # The primary does one thing after the other, so it has given up on this copy, and nothing would delete it any more.
+            raise ZigbeeFailed(_RELEASED)
         try:
             await _prepare(hass, watcher, shared, database, newest)
         except ZigbeeFailed:
@@ -650,6 +657,8 @@ async def async_why_unusable(hass: HomeAssistant) -> str | None:
 
 async def async_release_network(hass: HomeAssistant, watcher: Watcher) -> None:
     """Delete the entry that Lifeboat created and the copy. What the user has set up stays. Raises ZigbeeFailed. This does not need ZHA to start, which it may no longer do."""
+    # Before anything else, for a copy that is still waiting for ZHA to be loaded.
+    hass.data[_RELEASES] = hass.data.get(_RELEASES, 0) + 1
     async with _lock(hass):
         entry, _ = _entries(hass)
         if watcher.zigbee is None and entry is None:
