@@ -1,4 +1,4 @@
-"""Tests for the page and the Zigbee takeover together: what an open page shows while the radio changes hands. The house is that of test_radio.py."""
+"""Tests for the Zigbee takeover together with what the user sees of the standby: what an open page shows while the radio changes hands, and what the sensor does not. The house is that of test_radio.py."""
 
 # The fixtures are imported, and then named again as parameters.
 # ruff: noqa: F401, F811
@@ -14,7 +14,8 @@ from unittest.mock import Mock, patch
 import pytest
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.components.lovelace.const import LOVELACE_DATA
-from homeassistant.core import Context, Event, HomeAssistant
+from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -22,7 +23,8 @@ from homeassistant.helpers.importlib import async_import_module
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, MockUser
 
-from custom_components.lifeboat.const import DOMAIN
+from custom_components.lifeboat.const import DOMAIN, PRIMARY_SENSOR
+from custom_components.lifeboat.outage import Status
 from custom_components.lifeboat.radio import Radio
 from custom_components.lifeboat.zigbee import async_prepare
 
@@ -327,7 +329,7 @@ async def test_the_day_is_added_if_the_page_was_slow_to_load(stage: Scene, world
 async def test_an_open_page_follows_the_record_of_the_copy(scene: Scene, browser: Browser, world: World) -> None:
     await scene.outage()
     told = Mock()
-    scene.watcher.async_listen(told)
+    scene.watcher.async_listen_zigbee(told)
     for number, made in enumerate((world.wall - 2 * HOUR, world.wall - HOUR), 1):
         await scene.watcher.async_set_zigbee(replace(scene.watcher.zigbee, made=made))
         # At once, not only with the next look at the radio.
@@ -359,12 +361,93 @@ async def test_a_page_that_fails_does_not_keep_the_radio(scene: Scene, world: Wo
         raise ValueError("broken page")
 
     await scene.outage()
-    unsubscribe = scene.watcher.async_listen(fail)
+    unsubscribe = scene.watcher.async_listen_zigbee(fail)
     world.open_hosts.add("primary.test")
     await scene.clock.advance(7)
     unsubscribe()
     assert scene.is_off
     assert "broken page" in caplog.text
+
+
+# The sensor for the primary, which the takeover must not touch.
+
+
+@pytest.fixture(params=[True, False], ids=["zigbee", "no zigbee"])
+def has_zigbee(request: pytest.FixtureRequest) -> bool:
+    return request.param
+
+
+@pytest.fixture
+def speaks_after() -> float:
+    """When the primary sends its first heartbeat, which decides how far the heartbeats are from the standby's looks at the network."""
+    return 20
+
+
+@pytest.fixture
+async def house(stage: Scene, tmp_path: Path, has_zigbee: bool, speaks_after: float) -> Scene:
+    """Everything is fine, and the primary has just sent a heartbeat."""
+    assert await stage.hass.config_entries.async_setup(stage.lifeboat.entry_id)
+    stage.primary.speaks_after = speaks_after
+    stage.primary.boot()
+    await stage.clock.advance(speaks_after + 15)
+    if has_zigbee:
+        await async_prepare(stage.hass, stage.watcher, network(tmp_path, made=5.0))
+    await stage.clock.advance(15)
+    assert stage.hass.states.get(PRIMARY_SENSOR).state == "on"
+    return stage
+
+
+@pytest.fixture
+def shown(house: Scene) -> Iterator[list[str]]:
+    """The states of the sensor from now on."""
+    states: list[str] = []
+
+    @callback
+    def note(event: Event) -> None:
+        if event.data["entity_id"] == PRIMARY_SENSOR:
+            states.append(event.data["new_state"].state)
+
+    unsubscribe = house.hass.bus.async_listen(EVENT_STATE_CHANGED, note)
+    yield states
+    unsubscribe()
+
+
+@pytest.mark.parametrize("speaks_after", [16, 18.5, 20, 22, 24.5, 27, 30])
+async def test_a_crash_only_turns_the_sensor_off(house: Scene, shown: list[str]) -> None:
+    """Heartbeats are overdue some seconds before the outage is declared."""
+    house.primary.crash()
+    await house.clock.until(lambda: house.watcher.status is Status.DOWN, 200)
+    await house.clock.advance(60)
+    assert shown == ["off"]
+
+
+@pytest.mark.parametrize("late", [180, 181, 186, 189])
+async def test_a_late_heartbeat_does_not_change_the_sensor(house: Scene, shown: list[str], late: float) -> None:
+    """Before the watch has looked again, nobody has noticed that it is late."""
+    house.primary.seen = False
+    await house.clock.advance(late)
+    house.primary.seen = True
+    await house.primary.beat()
+    await house.clock.advance(60)
+    assert shown == []
+
+
+@pytest.mark.parametrize("has_zigbee", [True])
+async def test_what_changes_about_zigbee_while_heartbeats_are_overdue(house: Scene, shown: list[str]) -> None:
+    told = Mock()
+    house.watcher.async_listen_zigbee(told)
+    house.primary.crash()
+    await house.clock.advance(182)
+    assert (house.watcher.status, house.watcher.visible_status) == (Status.UP, Status.UNKNOWN)
+    await house.watcher.async_set_zigbee(replace(house.watcher.zigbee, made=6.0))
+    await house.clock.advance(1)
+    assert told.call_count == 1 and shown == []
+    await house.clock.until(lambda: house.watcher.status is Status.DOWN, 15)
+    await house.clock.settle()
+    assert shown == ["off"]
+
+
+# The action.
 
 
 async def test_try_again_on_a_primary(hass: HomeAssistant, primary_entry: MockConfigEntry) -> None:

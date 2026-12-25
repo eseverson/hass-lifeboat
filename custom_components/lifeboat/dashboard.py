@@ -268,7 +268,8 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
         old, new = data["old_state"], data["new_state"]
         return old is not None and new is not None and old.name != new.name and data["entity_id"] in watcher.shown
 
-    entry.async_on_unload(watcher.async_listen(changed))
+    for listen in (watcher.async_listen, watcher.async_listen_zigbee):
+        entry.async_on_unload(listen(changed))
     for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED):
         entry.async_on_unload(hass.bus.async_listen(event_type, changed))
     for event_filter in (appears_or_disappears, renamed):
@@ -289,7 +290,7 @@ def async_setup_dashboard(hass: HomeAssistant, entry: LifeboatConfigEntry) -> No
             stop_waiting = async_track_point_in_utc_time(hass, changed, when)
 
     wait_for_old_copy()
-    entry.async_on_unload(watcher.async_listen(wait_for_old_copy))
+    entry.async_on_unload(watcher.async_listen_zigbee(wait_for_old_copy))
     entry.async_on_unload(lambda: stop_waiting and stop_waiting())
 
     # Last, so that there is no half of a page if anything fails.

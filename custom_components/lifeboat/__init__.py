@@ -18,7 +18,7 @@ from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_acti
 from .link import StandbyLink
 from .radio import Radio
 from .updates import async_withhold_updates
-from .watch import LifeboatConfigEntry, Watcher, standby_store
+from .watch import LifeboatConfigEntry, Watcher, async_get_watcher, standby_store
 from .zigbee import ZigbeeFailed, async_release_network
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,8 +42,7 @@ def _register_retry(hass: HomeAssistant) -> None:
     """Register what the page's "Try again" button does. Like the page, it is not only for administrators."""
 
     async def retry_zigbee_takeover(_call: ServiceCall) -> None:
-        watcher = next((entry.runtime_data for entry in hass.config_entries.async_loaded_entries(DOMAIN) if isinstance(entry.runtime_data, Watcher)), None)
-        if watcher is None:
+        if (watcher := async_get_watcher(hass)) is None:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_standby")
         if watcher.radio is None:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="no_takeover")

@@ -14,7 +14,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events, async_fire_time_changed, async_mock_service
 
 from custom_components.lifeboat.outage import Status
-from custom_components.lifeboat.watch import tcp_open
+from custom_components.lifeboat.watch import async_get_watcher, tcp_open
 
 from .conftest import HELLO, World
 from .fake_standby import until
@@ -58,6 +58,24 @@ async def test_the_first_heartbeat_changes_the_sensor_once(hass: HomeAssistant, 
     changes = async_capture_events(hass, EVENT_STATE_CHANGED)
     await primary("lifeboat/heartbeat")
     assert [set(event.data["new_state"].attributes) >= {"since"} for event in changes if event.data["entity_id"] == SENSOR] == [True]
+
+
+async def test_the_standby_is_only_found_once_it_is_ready(hass: HomeAssistant, world: World) -> None:
+    """Unless the caller asks for one that is starting: then the primary must not get an answer yet, but the takeover may have begun."""
+    entry = MockConfigEntry(domain="lifeboat", data={"role": "standby"}, options={"notify_actions": ["notify.phone"]})
+    entry.add_to_hass(hass)
+    found = []
+
+    async def add_page(*_: object) -> None:
+        found.append((async_get_watcher(hass), async_get_watcher(hass, starting=True)))
+
+    with patch("custom_components.lifeboat._async_add_page", add_page):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+    watcher = entry.runtime_data
+    assert found == [(None, watcher)]
+    assert async_get_watcher(hass) is async_get_watcher(hass, starting=True) is watcher
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert async_get_watcher(hass, starting=True) is None
 
 
 async def test_down_and_back(hass: HomeAssistant, paired, world: World, phone) -> None:
