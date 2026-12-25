@@ -17,6 +17,8 @@ from homeassistant.util.hass_dict import HassKey
 
 from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_ANSWER, REASON_NO_COPY, REASON_NO_MATTER, REASON_NO_RADIO, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR, ZIGBEE_TEST_STANDBY_LIMIT
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
+from .homekit import HomeKitFailed, SharedAccessory
+from .homekit_entry import async_answers, async_controller, async_release_accessory, async_release_other_accessories, async_set_up_accessory
 from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node, async_commission, async_fabric, async_find_node, async_own_index, async_remove_node
 from .naming import async_apply, async_entities_of, async_stays_disabled, async_still_shown, entity_key
 from .plan import FLOW_KINDS, Kind
@@ -65,7 +67,7 @@ def _schema(fields: dict[Any, Any]) -> vol.All:
 
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
-    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_adopt_entry, ws_release_entry, ws_prepare_zigbee, ws_release_zigbee, ws_free_radio, ws_test_zigbee_takeover, ws_describe, ws_test, ws_test_alert):
+    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_adopt_entry, ws_adopt_homekit, ws_release_entry, ws_prepare_zigbee, ws_release_zigbee, ws_free_radio, ws_test_zigbee_takeover, ws_describe, ws_test, ws_test_alert):
         websocket_api.async_register_command(hass, command)
 
 
@@ -98,7 +100,13 @@ async def ws_hello(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
     hass.data[_CONNECTION] = connection
     await watcher.async_hello(Primary(msg["primary_name"], msg["primary_host"], msg["primary_port"], msg["router_host"]))
     fabric, label = await async_fabric(hass)
-    connection.send_result(msg["id"], {"protocol": PROTOCOL, "matter_fabric": fabric, "matter_label": label})
+    try:
+        controller = await async_controller(hass)
+    except HomeKitFailed:
+        # The log has the reason. Everything else works without it.
+        controller = None
+    homekit = {"homekit_controller": controller and controller.controller_id, "homekit_key": controller and controller.public_key}
+    connection.send_result(msg["id"], {"protocol": PROTOCOL, "matter_fabric": fabric, "matter_label": label, **homekit})
 
 
 @websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/heartbeat"}))
@@ -230,6 +238,34 @@ async def ws_adopt_entry(hass: HomeAssistant, connection: websocket_api.ActiveCo
     connection.send_result(msg["id"], {"entry_id": entry.entry_id, "unique_id": entry.unique_id})
 
 
+@websocket_api.websocket_command(
+    _schema(
+        {
+            vol.Required("type"): "lifeboat/adopt_homekit",
+            # The standby as the primary has added it to the accessory.
+            vol.Required("controller"): str,
+            vol.Required("accessory_id"): str,
+            vol.Required("accessory_key"): str,
+            vol.Required("hosts"): vol.All([str], vol.Length(min=1)),
+            vol.Required("port"): cv.port,
+            vol.Required("title"): str,
+        }
+    )
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_adopt_homekit(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Connect to a HomeKit accessory to which the primary has added this standby."""
+    if _watcher(hass, connection, msg) is None:
+        return
+    try:
+        entry = await async_set_up_accessory(hass, SharedAccessory(**{name: msg[name] for name in ("accessory_id", "accessory_key", "hosts", "port", "title")}), msg["controller"])
+    except HomeKitFailed as err:
+        connection.send_error(msg["id"], "homekit_failed", str(err))
+        return
+    connection.send_result(msg["id"], {"entry_id": entry.entry_id})
+
+
 @websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/release_entry", vol.Required("entry_id"): str}))
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -239,8 +275,12 @@ async def ws_release_entry(hass: HomeAssistant, connection: websocket_api.Active
         return
     try:
         await async_release(hass, watcher, msg["entry_id"])
+        await async_release_accessory(hass, msg["entry_id"])
     except EntryFailed as err:
         connection.send_error(msg["id"], "entry_failed", str(err))
+        return
+    except HomeKitFailed as err:
+        connection.send_error(msg["id"], "homekit_failed", str(err))
         return
     connection.send_result(msg["id"], {})
 
@@ -351,7 +391,7 @@ async def ws_test_zigbee_takeover(hass: HomeAssistant, connection: websocket_api
             vol.Required("devices"): list,
             # What the primary holds on to without having anything to say about it.
             vol.Optional("held", default=list): list,
-            # The unique IDs of WLED and ESPHome devices that it could not share yet.
+            # The unique IDs of WLED, ESPHome and HomeKit devices that it could not share yet.
             vol.Optional("wanted", default=list): list,
         }
     )
@@ -373,6 +413,7 @@ async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConne
         # It could be about any of them.
         return
     await async_release_others(hass, watcher, held, wanted)
+    await async_release_other_accessories(hass, held, wanted)
 
 
 @websocket_api.websocket_command(
@@ -412,6 +453,9 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         case Kind.WLED | Kind.ESPHOME:
             result = {"evidence": "live"}
             reason = await _test_entry(hass, msg, entries)
+        case Kind.HOMEKIT:
+            result = {"evidence": "live"}
+            reason = await _test_entry(hass, msg, entries) or await _test_accessory(hass, msg)
         case Kind.ZHA:
             # The radio is with the primary, so the most that can be known is that everything is ready, and that it has worked before.
             result = {"evidence": "prepared"}
@@ -474,6 +518,12 @@ async def _test_entry(hass: HomeAssistant, msg: dict[str, Any], entries: list[er
     if not any(hass.states.get(entity.entity_id) for entity in entries):
         return REASON_NO_ENTITY
     return None
+
+
+async def _test_accessory(hass: HomeAssistant, msg: dict[str, Any]) -> str | None:
+    """Why a HomeKit accessory whose entry is running cannot be used from here, or None if it answered."""
+    entry = hass.config_entries.async_get_entry(msg["standby_ref"][0])
+    return None if entry is not None and await async_answers(hass, entry) else REASON_NO_ANSWER
 
 
 async def _test_network(hass: HomeAssistant, watcher: Watcher) -> str | None:

@@ -21,6 +21,8 @@ from matter_server.client.exceptions import NotConnected
 from matter_server.common.errors import NodeCommissionFailed, NodeNotExists, NodeNotResolving
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
+from custom_components.lifeboat.homekit_entry import async_controller
+
 from .conftest import HELLO
 from .fake_matter import CODE, FakeDevice, FakeMatterClient, FakeMatterHelpers, FakeNode
 from .fake_standby import until
@@ -32,7 +34,7 @@ FIND = {"type": "lifeboat/find_matter", "vendor_id": 1, "product_id": 1}
 
 @pytest.mark.parametrize(
     "command",
-    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND, {"type": "lifeboat/adopt_entry", "kind": "wled", "host": "shelf.test", "unique_id": "aabbccddeeff"}, {"type": "lifeboat/release_entry", "entry_id": "1"}, {"type": "lifeboat/prepare_zigbee", "entry_id": "1", "title": "", "version": 5, "minor_version": 2, "data": {}, "made": 1.0, "token": {"database": "", "options": {}}}, {"type": "lifeboat/release_zigbee"}, {"type": "lifeboat/free_radio"}, {"type": "lifeboat/test_zigbee_takeover", "entities": []}, {"type": "lifeboat/describe", "devices": []}, {"type": "lifeboat/test", "kind": "mqtt", "standby_ref": []}, {"type": "lifeboat/test_alert"}],
+    [HELLO, {"type": "lifeboat/heartbeat"}, {"type": "lifeboat/goodbye"}, {"type": "lifeboat/adopt_matter", "token": CODE}, {"type": "lifeboat/release_matter", "node_id": 7}, FIND, {"type": "lifeboat/adopt_entry", "kind": "wled", "host": "shelf.test", "unique_id": "aabbccddeeff"}, {"type": "lifeboat/adopt_homekit", "controller": "c-1", "accessory_id": "AA:BB:CC:DD:EE:FF", "accessory_key": "0a0b", "hosts": ["192.0.2.1"], "port": 51826, "title": "Thermostat"}, {"type": "lifeboat/release_entry", "entry_id": "1"}, {"type": "lifeboat/prepare_zigbee", "entry_id": "1", "title": "", "version": 5, "minor_version": 2, "data": {}, "made": 1.0, "token": {"database": "", "options": {}}}, {"type": "lifeboat/release_zigbee"}, {"type": "lifeboat/free_radio"}, {"type": "lifeboat/test_zigbee_takeover", "entities": []}, {"type": "lifeboat/describe", "devices": []}, {"type": "lifeboat/test", "kind": "mqtt", "standby_ref": []}, {"type": "lifeboat/test_alert"}],
 )
 async def test_commands_need_an_administrator(hass: HomeAssistant, standby: MockConfigEntry, hass_ws_client, hass_read_only_access_token: str, hass_storage: dict[str, Any], command: dict[str, Any]) -> None:
     client = await hass_ws_client(hass, hass_read_only_access_token)
@@ -66,7 +68,8 @@ async def test_a_takeover_test_is_for_whoever_said_hello_last(hass: HomeAssistan
 async def test_hello(hass: HomeAssistant, primary) -> None:
     reply = await primary(HELLO)
     assert reply["success"]
-    assert reply["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None}
+    controller = await async_controller(hass)
+    assert reply["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None, "homekit_controller": controller.controller_id, "homekit_key": controller.public_key}
 
 
 @pytest.mark.parametrize(

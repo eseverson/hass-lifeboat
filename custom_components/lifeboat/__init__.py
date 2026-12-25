@@ -14,6 +14,7 @@ from homeassistant.helpers.typing import ConfigType
 from .api import async_register_commands
 from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, RETRY_ZIGBEE_TAKEOVER, ROLE_PRIMARY
 from .coverage import Coverage, coverage_store
+from .homekit_entry import async_forget_controller
 from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_actions, keeper_store
 from .link import StandbyLink
 from .radio import Radio
@@ -128,7 +129,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | P
 async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> None:
     """Forget the primary, or what the standby holds.
 
-    The devices stay paired with the standby: unpairing them could fail halfway, and they can still be controlled there. If the entry is added again, the keeper finds those pairings through lifeboat/find_matter. The WLED and ESPHome entries on the standby stay too, and count as the user's from then on: nothing says any more that Lifeboat created them. The disabled ZHA entry and the copy of the Zigbee network are deleted: the entry would take the radio from the primary if somebody enabled it, and the copy has the key of the network in it.
+    The devices stay paired with the standby: unpairing them could fail halfway, and they can still be controlled there. If the entry is added again, the keeper finds those pairings through lifeboat/find_matter. The WLED and ESPHome entries on the standby stay too, and count as the user's from then on: nothing says any more that Lifeboat created them. Its HomeKit entries stay as well, but Lifeboat still knows them by their source if it is added again. Only the identity with which it would connect to more accessories is deleted. The disabled ZHA entry and the copy of the Zigbee network are deleted: the entry would take the radio from the primary if somebody enabled it, and the copy has the key of the network in it.
     """
     if entry.data[CONF_ROLE] == ROLE_PRIMARY:
         # The role clears its own issues when unloaded.
@@ -138,6 +139,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | P
     ir.async_delete_issue(hass, DOMAIN, NO_ACTIONS_ISSUE)
     await _async_release_network(hass, entry)
     await standby_store(hass).async_remove()
+    await async_forget_controller(hass)
 
 
 async def _async_release_network(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
