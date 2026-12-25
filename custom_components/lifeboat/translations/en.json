@@ -183,7 +183,7 @@
     },
     "zigbee_radio_not_free": {
       "title": "The standby may still be using the Zigbee radio",
-      "description": "This server is back and has asked the standby to let go of the Zigbee radio. That has not worked yet: {reason}.\n\nThe radio serves only one server at a time, so Zigbee devices may not work here until then.\n\nLifeboat asks again every minute, and this message goes away once the radio is free. If it stays, restart Home Assistant on the standby."
+      "description": "This server is back and has asked the standby to let go of the Zigbee radio. That has not worked yet: {reason}.\n\nThe radio serves only one server at a time, so Zigbee devices may not work here until then.\n\nLifeboat asks again every minute while the standby is connected, and this message goes away once the radio is free. If it stays, restart Home Assistant on the standby."
     },
     "standby_replaced": {
       "title": "The standby was replaced",
