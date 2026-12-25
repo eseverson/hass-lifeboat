@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic
 from time import time as wall_time
@@ -55,6 +55,47 @@ def _load_primary(stored: Any) -> Primary | None:
         return Primary(**_PRIMARY(stored))
     except vol.Invalid as err:
         _LOGGER.warning("The record of the main server cannot be read, so there is no outage alert until it is in contact again: %s", err)
+        return None
+
+
+@dataclass(frozen=True)
+class ZigbeeRecord:
+    """What the standby knows about its copy of the primary's Zigbee network."""
+
+    # The ID of the ZHA entry that Lifeboat created here. The primary's has the same one.
+    entry_id: str
+    # Wall-clock time at which the copy was made.
+    made: float
+    # The unique IDs of the safety sensors that were on then.
+    alarms: list[str] = field(default_factory=list)
+    # When a takeover last worked, by device, on the wall clock.
+    proven: dict[str, float] = field(default_factory=dict)
+    # How often the radio was lost in this outage, and whether the standby has given up on it.
+    losses: int = 0
+    given_up: bool = False
+
+
+_ZIGBEE = vol.Schema(
+    {
+        vol.Required("entry_id"): str,
+        vol.Required("made"): vol.Coerce(float),
+        vol.Optional("alarms"): [str],
+        vol.Optional("proven"): {str: vol.Coerce(float)},
+        vol.Optional("losses"): int,
+        vol.Optional("given_up"): bool,
+    },
+    extra=vol.REMOVE_EXTRA,
+)
+
+
+def _load_zigbee(stored: Any) -> ZigbeeRecord | None:
+    """The stored record of the Zigbee network. Without it, the next copy counts as the first one."""
+    if stored is None:
+        return None
+    try:
+        return ZigbeeRecord(**_ZIGBEE(stored))
+    except vol.Invalid as err:
+        _LOGGER.warning("The record of the Zigbee network cannot be read, so the standby does not take it over until the main server has sent it again: %s", err)
         return None
 
 
@@ -140,6 +181,8 @@ class Watcher:
         self.shown: list[str] = []
         # The config entries that Lifeboat created here. Only these are deleted when the primary takes a device back.
         self.created: list[str] = []
+        # The copy of the primary's Zigbee network, if there is one.
+        self.zigbee: ZigbeeRecord | None = None
         # Wall-clock time of the last change between reachable and down.
         self.since: float | None = None
         # Wall-clock copy of the detector's down_since, which is on the monotonic clock.
@@ -198,6 +241,7 @@ class Watcher:
             self.since = data["since"]
             self.shown = data.get("shown", [])
             self.created = data.get("created", [])
+            self.zigbee = _load_zigbee(data.get("zigbee"))
             self._down_since = data["down_since"]
             self._detector = OutageDetector(monotonic(), _status(data["status"]), self._down_since)
             pending = data.get("pending")
@@ -227,6 +271,10 @@ class Watcher:
 
     async def async_set_created(self, created: list[str]) -> None:
         self.created = list(created)
+        await self._async_save()
+
+    async def async_set_zigbee(self, record: ZigbeeRecord | None) -> None:
+        self.zigbee = record
         await self._async_save()
 
     async def async_heartbeat(self) -> None:
@@ -288,6 +336,7 @@ class Watcher:
             "primary": asdict(self.primary) if self.primary else None,
             "shown": self.shown,
             "created": self.created,
+            "zigbee": asdict(self.zigbee) if self.zigbee else None,
             # Copied, so that a later change to the list still differs from what was saved.
             "pending": {**self._pending, "actions": list(self._pending["actions"])} if self._pending else None,
         }

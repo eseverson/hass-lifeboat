@@ -19,6 +19,7 @@ from .matter import MatterFailed, MatterNotReady, OtherDevice, async_check_node,
 from .naming import async_apply, async_entities_of, async_still_shown, entity_key
 from .plan import ENTRY_KINDS, Kind
 from .watch import AlertNotAccepted, Primary, Watcher
+from .zigbee import NetworkInUse, SharedNetwork, ZigbeeFailed, async_prepare, async_release_network
 
 # Why a device would not work here in an outage, for the user of the primary.
 REASON_GONE = "The standby no longer has this device: take the label off, wait until it is released, and label it again"
@@ -39,7 +40,7 @@ def _schema(fields: dict[Any, Any]) -> vol.All:
 
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
-    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_adopt_entry, ws_release_entry, ws_describe, ws_test, ws_test_alert):
+    for command in (ws_hello, ws_heartbeat, ws_goodbye, ws_adopt_matter, ws_release_matter, ws_find_matter, ws_adopt_entry, ws_release_entry, ws_prepare_zigbee, ws_release_zigbee, ws_describe, ws_test, ws_test_alert):
         websocket_api.async_register_command(hass, command)
 
 
@@ -216,6 +217,56 @@ async def ws_release_entry(hass: HomeAssistant, connection: websocket_api.Active
         await async_release(hass, watcher, msg["entry_id"])
     except EntryFailed as err:
         connection.send_error(msg["id"], "entry_failed", str(err))
+        return
+    connection.send_result(msg["id"], {})
+
+
+@websocket_api.websocket_command(
+    _schema(
+        {
+            vol.Required("type"): "lifeboat/prepare_zigbee",
+            vol.Required("entry_id"): str,
+            vol.Required("title"): str,
+            vol.Optional("unique_id", default=None): vol.Any(str, None),
+            vol.Required("version"): int,
+            vol.Required("minor_version"): int,
+            vol.Required("data"): dict,
+            vol.Required("options"): dict,
+            vol.Required("made"): vol.Coerce(float),
+            vol.Optional("alarms", default=list): [str],
+            # Named like that in lifeboat/adopt_matter, for the same reason: it contains the key of the network.
+            vol.Required("token"): str,
+        }
+    )
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_prepare_zigbee(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Keep a copy of the primary's Zigbee network for an outage. Nothing contacts the radio."""
+    if (watcher := _watcher(hass, connection, msg)) is None:
+        return
+    try:
+        await async_prepare(hass, watcher, SharedNetwork(**{name: msg[name] for name in ("entry_id", "title", "unique_id", "version", "minor_version", "data", "options", "made", "alarms", "token")}))
+    except NetworkInUse as err:
+        connection.send_error(msg["id"], "busy", str(err))
+        return
+    except ZigbeeFailed as err:
+        connection.send_error(msg["id"], "zigbee_failed", str(err))
+        return
+    connection.send_result(msg["id"], {})
+
+
+@websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/release_zigbee"}))
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_release_zigbee(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Delete the copy of the primary's Zigbee network, which contains its key."""
+    if (watcher := _watcher(hass, connection, msg)) is None:
+        return
+    try:
+        await async_release_network(hass, watcher)
+    except ZigbeeFailed as err:
+        connection.send_error(msg["id"], "zigbee_failed", str(err))
         return
     connection.send_result(msg["id"], {})
 
