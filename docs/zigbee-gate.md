@@ -57,4 +57,4 @@ listen zigbee
 2. Start HAProxy with the configuration above.
 3. On the main server, open **Settings > Connectivity > Zigbee** and choose **Migrate** next to **Migrate adapter**. Select **Change the current adapter's settings**, and enter `socket://192.0.2.1:6638` as the serial device path. When asked about the migration, select **Migrate manually**, then **Keep adapter network settings**.
 4. If the radio has a list of allowed addresses, remove the two servers from it, so that nothing can go around the gate.
-5. [Test the takeover](../README.md#test-the-takeover). Lifeboat gives the standby the new address by itself.
+5. Lifeboat gives the standby the new address by itself. [Test the takeover](../README.md#test-the-takeover) again, because an earlier test does not count for a new address.
