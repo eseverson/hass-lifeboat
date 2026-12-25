@@ -6,10 +6,12 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from ipaddress import ip_address
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 from aiohomekit.controller.ip.pairing import IpPairing
+from aiohomekit.exceptions import AuthenticationError
 from homeassistant.components.homekit_controller.const import KNOWN_DEVICES
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -307,10 +309,19 @@ async def test_the_letter_case_does_not_matter(hass: HomeAssistant, accessory: F
 
 
 # The simulated accessory takes all of these for the same ID.
-OWN_SPELLINGS = [str, str.upper, lambda own: own.replace("-", ""), lambda own: f"{{{own}}}"]
+own_spellings = pytest.mark.parametrize(
+    "spelled",
+    [
+        pytest.param(str, id="as it is"),
+        pytest.param(str.upper, id="in capitals"),
+        pytest.param(lambda own: own.replace("-", ""), id="without dashes"),
+        pytest.param(lambda own: f"{{{own}}}", id="in braces"),
+        pytest.param(lambda own: f"urn:uuid:{own}", id="as a URN"),
+    ],
+)
 
 
-@pytest.mark.parametrize("spelled", OWN_SPELLINGS, ids=["as it is", "in capitals", "without dashes", "in braces"])
+@own_spellings
 async def test_never_removes_its_own(hass: HomeAssistant, accessory: FakeAccessory, paired: Paired, spelled: Callable[[str], str]) -> None:
     await async_add_controller(hass, paired.device_id, STANDBY, STANDBY_KEY)
     before = accessory.controllers()
@@ -319,7 +330,7 @@ async def test_never_removes_its_own(hass: HomeAssistant, accessory: FakeAccesso
     assert is_connected(hass, paired.entry)
 
 
-@pytest.mark.parametrize("spelled", OWN_SPELLINGS, ids=["as it is", "in capitals", "without dashes", "in braces"])
+@own_spellings
 async def test_never_adds_its_own(hass: HomeAssistant, accessory: FakeAccessory, paired: Paired, spelled: Callable[[str], str]) -> None:
     """That would make this server a regular controller, with a key it does not have."""
     assert (await failure(async_add_controller(hass, paired.device_id, spelled(paired.own), STANDBY_KEY)))[0] is HomeKitFailed
@@ -338,6 +349,21 @@ async def test_an_accessory_that_does_not_take_the_key(hass: HomeAssistant, acce
     """It says that it has added the controller, and has not."""
     monkeypatch.setattr(accessory.driver, "pair", lambda *_: True)
     assert await failure(async_add_controller(hass, paired.device_id, STANDBY, STANDBY_KEY)) == (HomeKitFailed, "The accessory does not list the standby after adding it")
+
+
+async def test_the_list_is_denied_after_adding(hass: HomeAssistant, accessory: FakeAccessory, paired: Paired, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The key is on the accessory then. A refusal would say that it is not, and nobody would remember it."""
+    monkeypatch.setattr(HAPServerHandler, "_handle_list_pairings", lambda handler: handler._send_authentication_error_tlv_response(HAP_TLV_STATES.M2))
+    assert await failure(async_add_controller(hass, paired.device_id, STANDBY, STANDBY_KEY)) == (HomeKitFailed, "The accessory did not say which controllers it has")
+    assert accessory.controllers()[STANDBY] == "regular"
+
+
+@pytest.mark.parametrize("listed", [AsyncMock(side_effect=AuthenticationError("M4")), AsyncMock(return_value=[{"id": STANDBY}])], ids=["rejected when connecting again", "a later library"])
+async def test_no_refusal_after_adding(hass: HomeAssistant, accessory: FakeAccessory, paired: Paired, monkeypatch: pytest.MonkeyPatch, listed: AsyncMock) -> None:
+    """What else would be a refusal, if it came before the key is on the accessory."""
+    monkeypatch.setattr(IpPairing, "list_pairings", listed)
+    assert (await failure(async_add_controller(hass, paired.device_id, STANDBY, STANDBY_KEY)))[0] is HomeKitFailed
+    assert accessory.controllers()[STANDBY] == "regular"
 
 
 async def test_an_accessory_that_does_not_list_its_controllers(hass: HomeAssistant, accessory: FakeAccessory, paired: Paired, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -392,8 +418,8 @@ async def test_a_cancelled_call_ends(hass: HomeAssistant, paired: Paired, silent
         await task
 
 
-async def test_a_reload_while_the_connection_is_lost(hass: HomeAssistant, paired: Paired, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The library then cancels its attempt to connect again, on which the call is waiting. That must not end whoever has called."""
+async def test_a_cancellation_by_the_library_is_a_failure(hass: HomeAssistant, paired: Paired, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The library cancels its attempt to connect again if the entry is unloaded, and a call can be waiting for that. It must not end whoever has called."""
 
     async def cancelled(_: IpPairing) -> None:
         raise asyncio.CancelledError

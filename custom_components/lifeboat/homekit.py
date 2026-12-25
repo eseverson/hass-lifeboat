@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Final
+from uuid import UUID
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
@@ -138,8 +139,15 @@ class _Controllers:
 
     async def add(self, controller_id: str, public_key: str) -> None:
         self._check_not_own(controller_id)
+        # The library sends this once and never repeats it, so a refusal from here means that the accessory has not taken the key.
         await self._add(controller_id, public_key, "User")
-        if controller_id.casefold() not in await self.read():
+        try:
+            controllers = await self.read()
+        except Exception as err:
+            # Not one of these may become a refusal: the key is probably on the accessory by now.
+            _LOGGER.debug("The list of controllers after adding one ended with %s", type(err).__name__)
+            raise HomeKitFailed(_NO_LIST) from None
+        if controller_id.casefold() not in controllers:
             raise HomeKitFailed(_NOT_ADDED)
 
     async def remove(self, controller_id: str) -> None:
@@ -151,9 +159,19 @@ class _Controllers:
             raise HomeKitFailed(_NOT_REMOVED)
 
     def _check_not_own(self, controller_id: str) -> None:
-        """Raise HomeKitFailed for this server's own ID. Removing that, or adding it as a regular controller, would lock this server out until the accessory is reset. An accessory may read the IDs as UUIDs, and those have more than one spelling."""
-        if _bare(controller_id) == _bare(self._own):
+        """Raise HomeKitFailed for this server's own ID. Removing that, or adding it as a regular controller, would lock this server out until the accessory is reset."""
+        if _may_be_same(controller_id, self._own):
             raise HomeKitFailed(_OWN_ID)
+
+
+def _may_be_same(controller_id: str, other: str) -> bool:
+    """Whether an accessory could take two IDs for the same. It may read them as UUIDs, and those have more than one spelling."""
+    if _bare(controller_id) == _bare(other):
+        return True
+    try:
+        return UUID(controller_id) == UUID(other)
+    except ValueError:
+        return False
 
 
 def _bare(controller_id: str) -> str:
@@ -197,7 +215,7 @@ async def async_controllers(hass: HomeAssistant, device_id: str) -> set[str]:
 
 
 async def async_add_controller(hass: HomeAssistant, device_id: str, controller_id: str, public_key: str) -> None:
-    """Let the standby read and operate an accessory. It cannot add or remove controllers itself. Raises HomeKitFailed."""
+    """Let the standby read and operate an accessory. It cannot add or remove controllers itself. Raises HomeKitRefused only if this has added nothing. After any other HomeKitFailed, the key may be on the accessory."""
     async with _controllers(hass, device_id) as controllers:
         await controllers.add(controller_id, public_key)
 
