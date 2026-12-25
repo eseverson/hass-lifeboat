@@ -1,0 +1,14 @@
+# Development
+
+The unit tests need [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv sync
+uv run pytest -q
+```
+
+The end-to-end test runs two complete Home Assistant installations with simulated devices. It needs a disposable Docker host that you can reach over SSH and that has passwordless sudo. `--fast` shortens the waiting times, and `--esphome` includes ESPHome devices:
+
+```sh
+uv run --no-project --with aiohttp --with aiomqtt tests/e2e/run.py --host my-docker-host --fast
+```

@@ -1,6 +1,6 @@
 # Zigbee gate
 
-The [Zigbee takeover](../README.md#zigbee) works without the setup on this page. A gate in front of the radio additionally makes sure that only one server is connected at a time. Lifeboat needs no setting for it.
+The [Zigbee takeover](zigbee.md) works without the setup on this page. A gate in front of the radio additionally makes sure that only one server is connected at a time. Lifeboat needs no setting for it.
 
 A gate is worth the effort in two cases:
 
@@ -58,4 +58,4 @@ listen zigbee
 3. On the main server, open **Settings > Connectivity > Zigbee** and choose **Migrate** next to **Migrate adapter**. Confirm that ZHA will be stopped. Zigbee does not work until you have finished this step. Select **Change the current adapter's settings**. Under **Serial device path**, choose **Enter manually** and enter `socket://192.0.2.1:6638`. When asked about the migration, select **Migrate manually**, then **Keep adapter network settings**.
 4. If the radio has a list of allowed addresses, remove the two servers from it, so that nothing can go around the gate.
 5. Home Assistant may now discover the radio at its own address, because ZHA only knows that of the gate, and offer to add it under **Settings > Devices & services**, on both servers. Choose **Ignore** on both. If you add it, ZHA connects to the radio directly and goes around the gate.
-6. Lifeboat gives the standby the new address by itself. [Test the takeover](../README.md#test-the-takeover) again, because an earlier test does not count for a new address.
+6. Lifeboat gives the standby the new address by itself. [Test the takeover](zigbee.md#test-the-takeover) again, because an earlier test does not count for a new address.

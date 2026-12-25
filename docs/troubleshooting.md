@@ -1,0 +1,53 @@
+# Troubleshooting
+
+## Coverage
+
+`sensor.lifeboat_coverage` on the main server shows how many of the labeled devices the standby can control. Its `total` attribute is the number of devices you labeled, and `devices` lists each of them, with a `reason` for any that is not covered. The `evidence` says how Lifeboat knows:
+
+| Evidence | Devices | Meaning |
+| --- | --- | --- |
+| `live` | Matter, ESPHome, WLED | The device has answered the standby. |
+| `mirrored` | MQTT | The standby has the state of the device from the broker. |
+| `prepared` | Zigbee | A [takeover](zigbee.md#test-the-takeover) has worked for the device. |
+
+The check only reads from your devices and never operates them.
+
+## Repair issues
+
+Lifeboat reports problems under **Settings > System > Repairs** on the main server. Only the first issue in this table appears on the standby.
+
+| Issue | What to do |
+| --- | --- |
+| Nobody is told about an outage | Select a notify action under **Configure** on the standby. |
+| The standby cannot be reached | Check that the standby and its Lifeboat integration are running. If Home Assistant also asks you to sign in to the standby again, enter a new token. Appears after 10 minutes. |
+| Outage alerts may not work | Correct the setting named in the issue. Appears after 15 minutes. If you ignore the issue, new problems stay hidden until all are corrected or the main server restarts. |
+| The standby runs an incompatible version | Update the older of the two Lifeboat installations. Outages are still detected. |
+| *Device* may not work from the standby | Follow the reason given in the issue. Appears when a device that was covered has not been for 15 minutes. |
+| The label "critical" does not exist | Create it again and label your devices. Nothing is unpaired in the meantime. |
+| Some shared devices do not have the new label | Label them, or confirm that they should be unpaired. |
+| *Device* has only one free pairing slot | Confirm that the standby may use it, or remove another controller from the device. |
+| *Device* has no free pairing slot | Remove a controller you no longer use from the device. |
+| The standby may still be paired with *device* | Open **Manage fabrics** on the device's page, remove the standby if it is listed, then confirm. |
+| The standby was replaced | Confirm to pair your devices with the new standby. Do not confirm if the old one is coming back. |
+| The standby may still be using the Zigbee radio | Wait a few minutes. Lifeboat asks the standby again every minute. If the issue stays, restart Home Assistant on the standby. |
+| The standby may still have a copy of the Zigbee network | Follow the reason given in the issue. Lifeboat tries again every 10 minutes. |
+
+## No alert arrives
+
+Lifeboat cannot alert you if:
+
+- notifications are blocked on the phone, or the app is signed out of the standby;
+- you selected a notify group, and its phones no longer exist or reject the alert;
+- the standby cannot reach the internet, for example because its DNS server runs on the main server;
+- the router is down as well. Put the router and the standby on a UPS to cover power cuts;
+- the standby fails together with the main server, for example on the same power strip.
+
+## Devices
+
+### A Matter device stays at "The standby got no answer from the device"
+
+The standby's pairing may have been removed on the device by hand. Remove the label, wait until the device is gone from **Settings > Devices & services** on the standby, and add the label again.
+
+### Both servers ask whether encryption was removed from an ESPHome device
+
+This happens when a device was flashed without its key. Confirm on the main server only, and leave the question on the standby unanswered. If you have already confirmed on the standby, it may have set a key of its own that locks out the main server. To clear that key, delete the device on the standby while it is switched on, then reload it on the main server and confirm there.
