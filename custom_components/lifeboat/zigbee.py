@@ -8,17 +8,18 @@ import sqlite3
 import zlib
 from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
+from itertools import count
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from homeassistant.config_entries import SOURCE_USER, ConfigEntry, ConfigEntryDisabler, ConfigEntryState
+from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.requirements import async_get_integration_with_requirements
-from homeassistant.setup import async_wait_component
+from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
 
-from .const import SETUP_TIMEOUT
+from .const import DOMAIN, SETUP_TIMEOUT
 from .watch import Watcher, ZigbeeRecord
 
 # ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
@@ -31,6 +32,8 @@ REASON_OWN_ZHA: Final = "The standby has a Zigbee integration of its own, which 
 
 _IN_USE: Final = "The Zigbee integration is enabled on the standby, so its copy of the network cannot be replaced now"
 _NO_ZHA: Final = "The standby could not load ZHA, Home Assistant's Zigbee integration: see the log there"
+_NOT_STARTED: Final = "ZHA, Home Assistant's Zigbee integration, could not be started on the standby. Its zha: settings in configuration.yaml may be wrong, for example name a folder that is not there. Correct them, and restart the standby"
+_NOT_STORED: Final = "The standby could not store the copy of the Zigbee network"
 _FAILED: Final = "The standby could not prepare for the Zigbee network: see the log there"
 
 # What can be wrong with a copy.
@@ -44,6 +47,8 @@ _LOGS: Final = ("-wal", "-shm")
 
 # Held while this standby reads or changes its copy or its entry.
 _LOCK: HassKey[asyncio.Lock] = HassKey("lifeboat_zigbee")
+# Whether the log already says why ZHA cannot be loaded.
+_REPORTED: HassKey[bool] = HassKey("lifeboat_zigbee_reported")
 
 
 class ZigbeeFailed(Exception):
@@ -65,17 +70,20 @@ class SharedNetwork:
     version: int
     minor_version: int
     data: dict[str, Any]
-    options: dict[str, Any]
+    # They can hold the code of the alarm panel.
+    options: dict[str, Any] = field(repr=False)
     # Wall-clock time at which the copy was made.
     made: float
     # The unique IDs of the safety sensors that were on then.
     alarms: list[str]
-    # The database, as from pack(). The field is named token because Home Assistant logs messages at debug level, and leaves out what has that name.
+    # The database, as from pack().
     token: str = field(repr=False)
 
     def as_fields(self) -> dict[str, Any]:
-        """As lifeboat/prepare_zigbee takes it."""
-        return asdict(self)
+        """As lifeboat/prepare_zigbee takes it. What nobody may see is in the field named token, because Home Assistant logs messages at debug level, and leaves out what has that name."""
+        fields = asdict(self)
+        secret = {"database": fields.pop("token"), "options": fields.pop("options")}
+        return {**fields, "token": secret}
 
 
 # The copy as a file. All of this blocks, so it belongs in the executor.
@@ -120,8 +128,9 @@ def store(token: str, database: Path, newest: int) -> None:
             raise ZigbeeFailed(reason)
         _finish_log(database, newest)
         os.replace(new, database)
+        _sync_folder(database.parent)
     except (OSError, sqlite3.Error) as err:
-        raise ZigbeeFailed(f"The standby could not store the copy of the Zigbee network: {_text(err)}") from err
+        raise ZigbeeFailed(f"{_NOT_STORED}: {_text(err)}") from err
     finally:
         with suppress(OSError):
             _delete(new)
@@ -154,12 +163,41 @@ def _finish_log(database: Path, newest: int) -> None:
     if database.exists():
         try:
             with closing(_connect(database, "rw")) as connection:
-                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                busy, *_ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                # SQLite does not raise that by itself.
+                raise sqlite3.OperationalError("the database is in use")
         except sqlite3.Error:
             # A database that is of no use anyway must not keep the new one out.
             if why_unusable(database, newest) is None:
                 raise
     _delete_logs(database)
+
+
+def _set_aside(database: Path) -> Path | None:
+    """Rename a database that is not Lifeboat's, and what belongs to it, and return its new name. It can hold the only backup of another network."""
+    if not database.exists():
+        return None
+    # The database comes last. If the power goes in between, the next attempt moves the rest to the same name.
+    suffixes = [suffix for suffix in (*_LOGS, "") if Path(f"{database}{suffix}").exists()]
+    for number in count(1):
+        aside = database.with_name(f"{database.name}.before_lifeboat{f'_{number}' if number > 1 else ''}")
+        if not any(Path(f"{aside}{suffix}").exists() for suffix in suffixes):
+            break
+    for suffix in suffixes:
+        os.rename(f"{database}{suffix}", f"{aside}{suffix}")
+    _sync_folder(database.parent)
+    return aside
+
+
+def _sync_folder(folder: Path) -> None:
+    """Make sure that files keep their new names after a power cut. Not every file system can do that, and without it, the old names are back at worst."""
+    with suppress(OSError):
+        descriptor = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def _new(database: Path) -> Path:
@@ -197,47 +235,64 @@ def _lock(hass: HomeAssistant) -> asyncio.Lock:
     return hass.data.setdefault(_LOCK, asyncio.Lock())
 
 
-async def _async_load(hass: HomeAssistant, *, wait: bool) -> tuple[Path, int]:
+async def _async_load(hass: HomeAssistant, *, start: bool) -> tuple[Path, int]:
     """Load ZHA, which may never have run here, and return where it keeps its database and the newest version of one that it can read. Raises ZigbeeFailed.
 
-    The YAML configuration can name another place than the usual one, but ZHA has that only once it is set up. While Home Assistant starts, it is worth waiting for, unless ZHA's entry can be enabled: then the wait lasts until the radio answers.
+    The YAML configuration can name another place than the usual one, but ZHA has that only once it is started. That does not contact the radio, unless its entry is enabled: then it lasts until the radio answers.
     """
+    started = True
     try:
         async with asyncio.timeout(SETUP_TIMEOUT):
             integration = await async_get_integration_with_requirements(hass, ZHA)
             # This imports it in another thread. It takes seconds on a small computer, and Home Assistant would stand still for as long.
             await integration.async_get_component()
-            if wait:
+            if start:
                 await async_wait_component(hass, ZHA)
+        if start:
+            # If there are settings for ZHA, Home Assistant has just tried to start it with them, and this only returns how that ended. Without any, this starts it. There is no time limit, because Home Assistant would take an attempt that was cut off for the result until it restarts.
+            started = await async_setup_component(hass, ZHA, {})
         from homeassistant.components.zha.const import DEFAULT_DATABASE_NAME  # noqa: PLC0415
         from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
         from zigpy.appdb import DB_VERSION  # noqa: PLC0415
         from zigpy.config import CONF_DATABASE  # noqa: PLC0415
 
-        return Path(get_zha_data(hass).yaml_config.get(CONF_DATABASE, hass.config.path(DEFAULT_DATABASE_NAME))), DB_VERSION
+        database = Path(get_zha_data(hass).yaml_config.get(CONF_DATABASE, hass.config.path(DEFAULT_DATABASE_NAME)))
     except Exception as err:
-        # Of any type: a later Home Assistant may keep these things elsewhere.
-        _LOGGER.exception("Could not load ZHA")
+        # Of any type: a later Home Assistant may keep these things elsewhere. In an outage, this is tried again and again.
+        if not hass.data.get(_REPORTED):
+            _LOGGER.exception("Could not load ZHA")
+        hass.data[_REPORTED] = True
         raise ZigbeeFailed(_NO_ZHA) from err
+    hass.data[_REPORTED] = False
+    if not started:
+        raise ZigbeeFailed(_NOT_STARTED)
+    return database, DB_VERSION
 
 
 @callback
-def _entries(hass: HomeAssistant, entry_id: str | None) -> tuple[ConfigEntry | None, list[ConfigEntry]]:
-    """Lifeboat's ZHA entry, going by its ID, and those of the user. One that is ignored is only a radio that Home Assistant has discovered."""
+def _entries(hass: HomeAssistant) -> tuple[ConfigEntry | None, bool]:
+    """Lifeboat's ZHA entry, and whether the user has one. One that is ignored is only a radio that Home Assistant has discovered."""
     entries = hass.config_entries.async_entries(ZHA, include_ignore=False)
-    return next((entry for entry in entries if entry.entry_id == entry_id), None), [entry for entry in entries if entry.entry_id != entry_id]
+    # The ID does not tell: on a standby that was set up from a backup of the primary, the user's entry has the same one.
+    return next((entry for entry in entries if entry.source == DOMAIN), None), any(entry.source != DOMAIN for entry in entries)
 
 
 @callback
-def _check_unused(entry: ConfigEntry) -> None:
-    """Raise NetworkInUse if ZHA may have the database open."""
-    if entry.disabled_by is None or entry.state is ConfigEntryState.FAILED_UNLOAD:
+def _unused_entry(hass: HomeAssistant) -> ConfigEntry | None:
+    """Lifeboat's ZHA entry, if there is one. Raises ZigbeeFailed if the user has one, and NetworkInUse if ZHA may have the database open."""
+    entry, users = _entries(hass)
+    if users:
+        raise ZigbeeFailed(REASON_OWN_ZHA)
+    if entry is not None and (entry.disabled_by is None or entry.state is ConfigEntryState.FAILED_UNLOAD):
         raise NetworkInUse(_IN_USE)
+    return entry
 
 
 async def async_prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork) -> None:
-    """Keep the primary's network ready for an outage: its database, and a ZHA entry that is disabled. Raises ZigbeeFailed. A copy that is refused changes nothing."""
-    database, newest = await _async_load(hass, wait=True)
+    """Keep the primary's network ready for an outage: its database, and a ZHA entry that is disabled. Raises ZigbeeFailed. A copy that is refused leaves the previous one, if any."""
+    # Already here, because to load ZHA can take minutes, or fail, which is then not the point.
+    _unused_entry(hass)
+    database, newest = await _async_load(hass, start=True)
     async with _lock(hass):
         try:
             await _prepare(hass, watcher, shared, database, newest)
@@ -250,19 +305,23 @@ async def async_prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNet
 
 
 async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork, database: Path, newest: int) -> None:
-    record = watcher.zigbee
-    # The record is gone if Lifeboat was removed and added again. Then a disabled entry with the primary's ID is still Lifeboat's; one that is enabled came with a backup of the primary.
-    entry, users = _entries(hass, record.entry_id if record else shared.entry_id)
-    if users or (record is None and entry is not None and entry.disabled_by is None):
-        raise ZigbeeFailed(REASON_OWN_ZHA)
-    if entry is not None:
-        # Not only below: while ZHA tries to reach the radio, the lock is taken.
-        _check_unused(entry)
+    entry = _unused_entry(hass)
+    if first := entry is None and watcher.zigbee is None:
+        await _async_set_aside(hass, database)
+        # Before there is a file, so that it is always known to be Lifeboat's, and to have the key of the network in it.
+        await watcher.async_set_zigbee(ZigbeeRecord(shared.entry_id, 0))
     # Home Assistant needs this lock to set an entry up, so ZHA cannot open the database while it is replaced.
     async with entry.setup_lock if entry else nullcontext():
-        if entry is not None:
-            _check_unused(entry)
-        await hass.async_add_executor_job(store, shared.token, database, newest)
+        # The entry may have been enabled while this waited for the lock.
+        _unused_entry(hass)
+        try:
+            await hass.async_add_executor_job(store, shared.token, database, newest)
+        except ZigbeeFailed:
+            if first:
+                with suppress(OSError):
+                    await hass.async_add_executor_job(_delete_copy, database)
+                    await watcher.async_set_zigbee(None)
+            raise
         if entry is not None and entry.entry_id == shared.entry_id:
             hass.config_entries.async_update_entry(
                 entry, title=shared.title, unique_id=shared.unique_id, version=shared.version, minor_version=shared.minor_version, data=shared.data, options=shared.options
@@ -274,7 +333,6 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
     # Read again, because it can have changed meanwhile. What it says about another network does not apply to this one.
     if (record := watcher.zigbee) is None or record.entry_id != shared.entry_id:
         record = ZigbeeRecord(shared.entry_id, shared.made)
-    # Before the entry is created, because without a record it could pass for the user's.
     await watcher.async_set_zigbee(replace(record, made=shared.made, alarms=shared.alarms))
     if entry is None:
         await hass.config_entries.async_add(
@@ -287,7 +345,8 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
                 minor_version=shared.minor_version,
                 data=shared.data,
                 options=shared.options,
-                source=SOURCE_USER,
+                # Tells it from an entry of the user's, also without the record.
+                source=DOMAIN,
                 # ZHA's own flow would contact the radio, which resets it. With this, nothing does.
                 disabled_by=ConfigEntryDisabler.USER,
                 discovery_keys=MappingProxyType({}),
@@ -296,10 +355,23 @@ async def _prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNetwork,
         )
 
 
-async def async_why_unusable(hass: HomeAssistant) -> str | None:
-    """Why ZHA must not be started here with the copy of the primary's network, or None if it can be."""
+async def _async_set_aside(hass: HomeAssistant, database: Path) -> None:
+    """Keep the database of a ZHA that the user has removed from this standby. Raises ZigbeeFailed."""
     try:
-        database, newest = await _async_load(hass, wait=False)
+        aside = await hass.async_add_executor_job(_set_aside, database)
+    except OSError as err:
+        raise ZigbeeFailed(f"{_NOT_STORED}: {_text(err)}") from err
+    if aside is not None:
+        _LOGGER.warning("There was a Zigbee database of an earlier ZHA at %s. It is now at %s, because the copy of the main server's takes its place", database, aside)
+
+
+async def async_why_unusable(hass: HomeAssistant) -> str | None:
+    """Why ZHA must not be started here with the copy of the primary's network, or None if it can be.
+
+    There are two cases in which the answer cannot be relied on. As long as ZHA's component is not set up, as while Home Assistant starts, it is about the database in the usual place, but the YAML configuration may name another one. And once the user has set up a ZHA of their own, it is about the database of that.
+    """
+    try:
+        database, newest = await _async_load(hass, start=False)
     except ZigbeeFailed as err:
         return str(err)
     async with _lock(hass):
@@ -308,11 +380,11 @@ async def async_why_unusable(hass: HomeAssistant) -> str | None:
 
 async def async_release_network(hass: HomeAssistant, watcher: Watcher) -> None:
     """Delete the entry that Lifeboat created and the copy. What the user has set up stays. Raises ZigbeeFailed."""
-    if watcher.zigbee is None:
+    if watcher.zigbee is None and _entries(hass)[0] is None:
         return
-    database, _ = await _async_load(hass, wait=True)
+    database, _ = await _async_load(hass, start=True)
     async with _lock(hass):
-        entry, users = _entries(hass, watcher.zigbee.entry_id if watcher.zigbee else None)
+        entry, users = _entries(hass)
         if entry is not None:
             await hass.config_entries.async_remove(entry.entry_id)
         # With an entry of the user's, the file belongs to that.

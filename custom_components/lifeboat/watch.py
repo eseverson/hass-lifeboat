@@ -64,7 +64,7 @@ class ZigbeeRecord:
 
     # The ID of the ZHA entry that Lifeboat created here. The primary's has the same one.
     entry_id: str
-    # Wall-clock time at which the copy was made.
+    # Wall-clock time at which the copy was made. 0 while the first one is being stored.
     made: float
     # The unique IDs of the safety sensors that were on then.
     alarms: list[str] = field(default_factory=list)

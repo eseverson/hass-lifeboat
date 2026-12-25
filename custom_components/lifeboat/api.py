@@ -231,11 +231,10 @@ async def ws_release_entry(hass: HomeAssistant, connection: websocket_api.Active
             vol.Required("version"): int,
             vol.Required("minor_version"): int,
             vol.Required("data"): dict,
-            vol.Required("options"): dict,
             vol.Required("made"): vol.Coerce(float),
             vol.Optional("alarms", default=list): [str],
-            # Named like that in lifeboat/adopt_matter, for the same reason: it contains the key of the network.
-            vol.Required("token"): str,
+            # Named like that in lifeboat/adopt_matter, for the same reason: the database contains the key of the network, and the options can hold the code of the alarm panel.
+            vol.Required("token"): {vol.Required("database"): str, vol.Required("options"): dict},
         }
     )
 )
@@ -245,8 +244,9 @@ async def ws_prepare_zigbee(hass: HomeAssistant, connection: websocket_api.Activ
     """Keep a copy of the primary's Zigbee network for an outage. Nothing contacts the radio."""
     if (watcher := _watcher(hass, connection, msg)) is None:
         return
+    fields = {name: msg[name] for name in ("entry_id", "title", "unique_id", "version", "minor_version", "data", "made", "alarms")}
     try:
-        await async_prepare(hass, watcher, SharedNetwork(**{name: msg[name] for name in ("entry_id", "title", "unique_id", "version", "minor_version", "data", "options", "made", "alarms", "token")}))
+        await async_prepare(hass, watcher, SharedNetwork(**fields, options=msg["token"]["options"], token=msg["token"]["database"]))
     except NetworkInUse as err:
         connection.send_error(msg["id"], "busy", str(err))
         return

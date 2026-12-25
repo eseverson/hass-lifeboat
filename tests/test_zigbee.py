@@ -32,8 +32,9 @@ STORE = "lifeboat.standby"
 ENTRY_ID = "01PRIMARYSZHAENTRY"
 RADIO = "192.0.2.9"
 DATA = {"device": {"path": f"socket://{RADIO}:6638", "baudrate": 115200, "flow_control": None}, "radio_type": "ezsp"}
-OPTIONS = {"custom_configuration": {"zha_options": {"default_light_transition": 1}}}
-# Nothing may log this either.
+# Nothing may log these.
+ALARM_CODE = "code-4711"
+OPTIONS = {"custom_configuration": {"zha_options": {"default_light_transition": 1}, "zha_alarm_options": {"alarm_master_code": ALARM_CODE}}}
 NETWORK_KEY = "13:37:c0:de:42:42:42:42:42:42:42:42:42:42:42:42"
 LOGS = ("-wal", "-shm")
 # The copies that the primary has sent in this test.
@@ -48,13 +49,13 @@ def hass_config_dir(hass_tmp_config_dir: str) -> str:
 
 @pytest.fixture(autouse=True)
 def no_key_in_the_log(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
-    """Whatever happens, no log has a copy or the key in it, at any level."""
+    """Whatever happens, no log has a copy, the key or the code of the alarm panel in it, at any level."""
     SENT.clear()
     # Before the primary connects, because that is when Home Assistant decides whether to log messages.
     caplog.set_level(logging.DEBUG)
     yield
     for when in ("setup", "call"):
-        assert not [record for record in caplog.get_records(when) if quotes_a_copy(caplog.handler.format(record))]
+        assert not [record for record in caplog.get_records(when) if quotes_a_secret(caplog.handler.format(record))]
 
 
 @pytest.fixture(autouse=True)
@@ -165,9 +166,9 @@ def prepare(tmp_path: Path, **changes: Any) -> dict[str, Any]:
     return {"type": "lifeboat/prepare_zigbee", **network(tmp_path, **changes).as_fields()}
 
 
-def quotes_a_copy(text: str) -> bool:
-    """Whether a text has the network key in it, or a part of a copy."""
-    return NETWORK_KEY in text or any(token[start : start + 24] in text for token in SENT for start in range(0, len(token) - 24, 24))
+def quotes_a_secret(text: str) -> bool:
+    """Whether a text has the network key in it, the code of the alarm panel, or a part of a copy."""
+    return NETWORK_KEY in text or ALARM_CODE in text or any(token[start : start + 24] in text for token in SENT for start in range(0, len(token) - 24, 24))
 
 
 def leftovers(path: Path) -> list[str]:
@@ -311,6 +312,41 @@ def test_a_failed_write_leaves_the_previous_copy_with_what_was_in_its_log(tmp_pa
     assert why_unusable(cut_off, 17) is None and marker(cut_off) == "only in the log"
 
 
+def test_a_log_that_cannot_be_written_back_is_not_deleted(tmp_path: Path, cut_off: Path) -> None:
+    """Something else is reading the database, as a tool of the user's."""
+    with closing(sqlite3.connect(cut_off)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM marker").fetchone()
+        with closing(sqlite3.connect(cut_off)) as writer:
+            writer.execute("UPDATE marker SET value = 'later'")
+            writer.commit()
+            # Without waiting for the reader, which takes 5 seconds otherwise.
+            with patch("custom_components.lifeboat.zigbee._connect", lambda database, _: sqlite3.connect(database, timeout=0)), pytest.raises(ZigbeeFailed, match="in use"):
+                store(pack(db(tmp_path / "primary")), cut_off, 17)
+            assert Path(f"{cut_off}-wal").stat().st_size
+    assert why_unusable(cut_off, 17) is None and marker(cut_off) == "later"
+
+
+def test_a_new_copy_is_there_to_stay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a power cut, the record must not be about a copy that is gone."""
+    database = tmp_path / "zigbee.db"
+    steps: list[str] = []
+    fsync, replace_file = os.fsync, os.replace
+
+    def note_sync(descriptor: int) -> None:
+        steps.append("sync the folder" if stat.S_ISDIR(os.fstat(descriptor).st_mode) else "sync the file")
+        fsync(descriptor)
+
+    def note_replace(source: Any, target: Any) -> None:
+        steps.append("replace")
+        replace_file(source, target)
+
+    monkeypatch.setattr(os, "fsync", note_sync)
+    monkeypatch.setattr(os, "replace", note_replace)
+    store(pack(db(tmp_path / "primary")), database, 17)
+    assert steps == ["sync the file", "replace", "sync the folder"]
+
+
 def test_a_damaged_previous_copy_is_replaced(tmp_path: Path) -> None:
     database = tmp_path / "zigbee.db"
     database.write_bytes(b"This is a text. " * 1000)
@@ -324,11 +360,14 @@ def test_a_damaged_previous_copy_is_replaced(tmp_path: Path) -> None:
 
 
 async def test_prepare_creates_a_disabled_entry(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, opened_sockets: list[tuple[str, int]]) -> None:
-    reply = await primary(prepare(tmp_path), added_later=1)
-    assert reply["success"]
+    message = prepare(tmp_path)
+    message["token"]["added_later"] = 1
+    assert (await primary(message, added_later=1))["success"]
     entry = hass.config_entries.async_get_entry(ENTRY_ID)
     assert (entry.domain, entry.disabled_by, entry.data, entry.options) == ("zha", ConfigEntryDisabler.USER, DATA, OPTIONS)
     assert (entry.title, entry.unique_id, entry.version, entry.minor_version, entry.state) == ("SLZB-06M", "epid=aa:bb", 5, 2, ConfigEntryState.NOT_LOADED)
+    # Tells it from one of the user's.
+    assert entry.source == "lifeboat"
     assert marker(database) == "new"
     assert stat.S_IMODE(database.stat().st_mode) == 0o600
     assert await async_why_unusable(hass) is None
@@ -407,16 +446,20 @@ async def test_an_entry_deleted_by_hand_is_created_again(hass: HomeAssistant, pr
 
 @pytest.mark.parametrize(
     "theirs",
-    [{}, {"disabled_by": ConfigEntryDisabler.USER}, {"entry_id": ENTRY_ID}],
-    # The last one is on a standby that was set up from a backup of the primary.
-    ids=["enabled", "disabled", "the primary's"],
+    [{}, {"disabled_by": ConfigEntryDisabler.USER}, {"entry_id": ENTRY_ID}, {"entry_id": ENTRY_ID, "disabled_by": ConfigEntryDisabler.USER}],
+    # The last two are on a standby that was set up from a backup of the primary.
+    ids=["enabled", "disabled", "the primary's", "the primary's, disabled"],
 )
 async def test_a_zha_entry_of_the_users_is_left_alone(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, theirs: dict[str, Any]) -> None:
     entry = MockConfigEntry(domain="zha", data=DATA, **theirs)
     entry.add_to_hass(hass)
     reply = await primary(prepare(tmp_path))
     assert reply["error"] == {"code": "zigbee_failed", "message": REASON_OWN_ZHA} and not database.exists()
+    db(tmp_path / "theirs", mark="theirs").rename(database)
+    assert (await primary(prepare(tmp_path)))["error"]["message"] == REASON_OWN_ZHA
+    assert (await primary("lifeboat/release_zigbee"))["success"]
     assert hass.config_entries.async_entries("zha") == [entry]
+    assert marker(database) == "theirs" and leftovers(database) == []
     assert standby.runtime_data.zigbee is None
 
 
@@ -432,6 +475,56 @@ async def test_a_database_of_the_users_is_left_alone(hass: HomeAssistant, primar
     assert marker(database) == "theirs"
     assert hass.config_entries.async_entries("zha") == [entry]
     assert standby.runtime_data.zigbee is None
+
+
+async def test_a_database_that_the_user_left_behind_is_kept(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """It can hold the only backup of another network."""
+    aside = Path(f"{database}.before_lifeboat")
+    for number, name in enumerate((aside, Path(f"{aside}_2"), Path(f"{aside}_3"))):
+        db(tmp_path / "theirs", mark=f"theirs {number}").rename(database)
+        for suffix in LOGS:
+            Path(f"{database}{suffix}").write_bytes(b"theirs")
+        assert (await primary(prepare(tmp_path)))["success"]
+        assert marker(database) == "new"
+        assert Path(f"{name}-wal").read_bytes() == b"theirs"
+        assert [record for record in caplog.records if record.levelno == logging.WARNING and str(name) in record.getMessage()]
+        # The next copy finds one that is Lifeboat's.
+        assert (await primary(prepare(tmp_path)))["success"]
+        assert (await primary("lifeboat/release_zigbee"))["success"]
+        assert not database.exists()
+    assert [marker(name) for name in (aside, Path(f"{aside}_2"), Path(f"{aside}_3"))] == ["theirs 0", "theirs 1", "theirs 2"]
+    assert not Path(f"{aside}_4").exists()
+
+
+async def test_a_database_that_the_user_left_behind_is_kept_whole_after_a_power_cut(hass: HomeAssistant, primary, database: Path, tmp_path: Path) -> None:
+    """The power goes between the files that belong together, and before anything says that the database is Lifeboat's."""
+    db(tmp_path / "theirs", mark="theirs").rename(database)
+    for suffix in LOGS:
+        Path(f"{database}{suffix}").write_bytes(b"theirs")
+    rename, renamed = os.rename, []
+
+    def once(source: Any, target: Any) -> None:
+        if renamed:
+            raise ValueError
+        renamed.append(source)
+        rename(source, target)
+
+    with patch("custom_components.lifeboat.zigbee.os.rename", once):
+        assert not (await primary(prepare(tmp_path)))["success"]
+    assert renamed
+    assert (await primary(prepare(tmp_path)))["success"]
+    aside = Path(f"{database}.before_lifeboat")
+    assert [Path(f"{aside}{suffix}").read_bytes() for suffix in LOGS] == [b"theirs"] * 2
+    assert marker(aside) == "theirs" and marker(database) == "new"
+
+
+async def test_a_database_that_cannot_be_kept_is_not_replaced(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
+    db(tmp_path / "theirs", mark="theirs").rename(database)
+    with patch("custom_components.lifeboat.zigbee.os.rename", side_effect=OSError(errno.EROFS, os.strerror(errno.EROFS))):
+        reply = await primary(prepare(tmp_path))
+    assert reply["error"]["code"] == "zigbee_failed"
+    assert "Read-only file system" in reply["error"]["message"]
+    assert (marker(database), standby.runtime_data.zigbee, hass.config_entries.async_entries("zha")) == ("theirs", None, [])
 
 
 async def test_an_ignored_radio_is_no_zigbee_integration(hass: HomeAssistant, primary, tmp_path: Path) -> None:
@@ -551,6 +644,64 @@ async def test_a_standby_that_cannot_load_zha_says_so(hass: HomeAssistant, prima
     assert (await primary(message))["success"]
 
 
+async def test_a_standby_whose_zha_settings_are_wrong_says_so(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
+    """The user copies the folder with the quirks by hand, and can forget it."""
+    async_set_domains_to_be_loaded(hass, {"zha"})
+    reply = asyncio.create_task(primary(prepare(tmp_path)))
+    await asyncio.sleep(0)
+    # As when Home Assistant starts.
+    assert not await async_setup_component(hass, "zha", {"zha": {"custom_quirks_path": str(tmp_path / "forgotten")}})
+    for error in ((await reply)["error"], (await primary(prepare(tmp_path)))["error"]):
+        assert error["code"] == "zigbee_failed"
+        assert "could not be started on the standby" in error["message"] and "configuration.yaml" in error["message"]
+    assert (hass.config_entries.async_entries("zha"), standby.runtime_data.zigbee, database.exists()) == ([], None, False)
+
+
+async def test_a_zha_of_the_users_is_the_first_reason(hass: HomeAssistant, primary) -> None:
+    """Whether that one starts does not matter."""
+    MockConfigEntry(domain="zha", data=DATA).add_to_hass(hass)
+    assert not await async_setup_component(hass, "zha", {"zha": {"custom_quirks_path": "/forgotten"}})
+    message = {"type": "lifeboat/prepare_zigbee", "entry_id": ENTRY_ID, "title": "", "version": 5, "minor_version": 2, "data": DATA, "made": 1.0, "token": {"database": "", "options": {}}}
+    assert (await primary(message))["error"]["message"] == REASON_OWN_ZHA
+
+
+async def test_prepare_does_not_wait_for_a_zha_that_starts_for_the_first_time(hass: HomeAssistant, primary, hass_ws_client, tmp_path: Path) -> None:
+    """After a restart of the standby, ZHA is not even loaded until its entry is enabled."""
+    MockConfigEntry(domain="zha", source="lifeboat", data=DATA, entry_id=ENTRY_ID, version=5, minor_version=2, disabled_by=ConfigEntryDisabler.USER).add_to_hass(hass)
+    connected = asyncio.Event()
+
+    async def connect(*_: Any) -> None:
+        await connected.wait()
+
+    client = await hass_ws_client(hass)
+    with patch("homeassistant.components.zha.async_setup_entry", connect), patch("homeassistant.components.zha.async_unload_entry", return_value=None):
+        enabling = hass.async_create_task(hass.config_entries.async_set_disabled_by(ENTRY_ID, None))
+        await client.send_json_auto_id(prepare(tmp_path))
+        async with asyncio.timeout(10):
+            assert (await client.receive_json())["error"]["code"] == "busy"
+        connected.set()
+        assert await enabling
+        await hass.config_entries.async_set_disabled_by(ENTRY_ID, ConfigEntryDisabler.USER)
+
+
+async def test_why_zha_cannot_be_loaded_is_logged_once(hass: HomeAssistant, primary, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """In an outage, the standby tries again and again."""
+
+    def logged() -> int:
+        return len([record for record in caplog.records if record.name == "custom_components.lifeboat.zigbee" and record.exc_info])
+
+    broken = patch("custom_components.lifeboat.zigbee.async_get_integration_with_requirements", side_effect=RequirementsNotFound("zha", ["zha==2.5.2"]))
+    with broken:
+        for _ in range(3):
+            assert "ZHA" in await async_why_unusable(hass)
+    assert logged() == 1
+    assert (await primary(prepare(tmp_path)))["success"]
+    with broken:
+        for _ in range(3):
+            assert not (await primary(prepare(tmp_path)))["success"]
+    assert logged() == 2
+
+
 async def test_a_home_assistant_that_creates_entries_differently_says_so(hass: HomeAssistant, primary, tmp_path: Path) -> None:
     """The class for entries is internal to Home Assistant, and the standby can be months ahead."""
     with patch("custom_components.lifeboat.zigbee.ConfigEntry", side_effect=TypeError):
@@ -616,7 +767,7 @@ async def test_a_record_that_cannot_be_read_does_not_end_the_watch(hass: HomeAss
 
 
 async def test_lifeboats_entry_is_recognized_without_a_record(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
-    """The record is gone if Lifeboat was removed and added again, or if its store could not be read. Nobody else gives an entry the primary's ID."""
+    """The record is gone if Lifeboat was removed and added again, or if its store could not be read."""
     await primary(prepare(tmp_path))
     entry = hass.config_entries.async_get_entry(ENTRY_ID)
     await standby.runtime_data.async_set_zigbee(None)
@@ -642,6 +793,45 @@ async def test_release_deletes_entry_and_files(hass: HomeAssistant, primary, sta
         assert hass_storage[STORE]["data"]["zigbee"] is None
 
 
+async def test_release_without_a_record_deletes_them_too(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
+    await primary(prepare(tmp_path))
+    await standby.runtime_data.async_set_zigbee(None)
+    assert (await primary("lifeboat/release_zigbee"))["result"] == {}
+    assert hass.config_entries.async_entries("zha") == []
+    assert not database.exists() and leftovers(database) == []
+
+
+async def test_release_after_a_reload_during_the_first_copy(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path) -> None:
+    def slowly(*args: Any) -> None:
+        asyncio.run_coroutine_threadsafe(hass.config_entries.async_reload(standby.entry_id), hass.loop).result()
+        store(*args)
+
+    with patch("custom_components.lifeboat.zigbee.store", slowly):
+        assert (await primary(prepare(tmp_path)))["success"]
+    assert database.exists()
+    assert (await primary("lifeboat/release_zigbee"))["result"] == {}
+    assert hass.config_entries.async_entries("zha") == []
+    assert not database.exists() and leftovers(database) == []
+
+
+async def test_a_copy_is_never_there_without_a_record(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, hass_storage: dict[str, Any]) -> None:
+    """After a power cut, the record is all that tells whose the file is, and that it has the network key in it."""
+    stored: list[dict[str, Any]] = []
+
+    def note(*args: Any) -> None:
+        stored.append(hass_storage[STORE]["data"]["zigbee"])
+        store(*args)
+        # As good as a power cut: nothing after this happens.
+        raise ValueError
+
+    with patch("custom_components.lifeboat.zigbee.store", note):
+        assert not (await primary(prepare(tmp_path)))["success"]
+    assert [(record["entry_id"], record["made"]) for record in stored] == [(ENTRY_ID, 0)]
+    assert database.exists() and hass.config_entries.async_entries("zha") == []
+    assert (await primary("lifeboat/release_zigbee"))["result"] == {}
+    assert not database.exists()
+
+
 async def test_release_without_a_copy_does_not_need_zha(primary) -> None:
     """Installing it can take minutes."""
     with patch("custom_components.lifeboat.zigbee.async_get_integration_with_requirements", side_effect=AssertionError):
@@ -662,7 +852,15 @@ async def test_a_release_that_fails_can_be_repeated(hass: HomeAssistant, primary
 # What nobody may see.
 
 
-async def test_the_copy_is_in_no_log(hass: HomeAssistant, primary, standby: MockConfigEntry, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_what_nobody_may_see_travels_in_one_field(tmp_path: Path) -> None:
+    """Home Assistant leaves out the whole value of a field with this name when it logs a message."""
+    shared = network(tmp_path)
+    message = shared.as_fields()
+    assert message["token"] == {"database": shared.token, "options": OPTIONS}
+    assert not quotes_a_secret(str({**message, "token": None}))
+
+
+async def test_the_copy_is_in_no_log(hass: HomeAssistant, primary, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     good = prepare(tmp_path)
     replies = [
         await primary(good),
@@ -671,13 +869,15 @@ async def test_the_copy_is_in_no_log(hass: HomeAssistant, primary, standby: Mock
         # These do not fit the command, so Home Assistant refuses them itself.
         await primary({**good, "made": None}),
         await primary({**good, "token": [good["token"]]}),
+        await primary({**good, "token": {"database": [good["token"]["database"]], "options": OPTIONS}}),
+        await primary({**good, "token": {"database": good["token"]["database"], "options": ALARM_CODE}}),
     ]
     await primary("lifeboat/release_zigbee")
     with patch("custom_components.lifeboat.zigbee.ConfigEntry", side_effect=ValueError(good["token"])):
         replies.append(await primary(good))
-    assert [reply["success"] for reply in replies] == [True, False, False, False, False, False]
+    assert [reply["success"] for reply in replies] == [True, *[False] * 7]
     assert "Received {'type': 'lifeboat/prepare_zigbee'" in caplog.text
-    assert quotes_a_copy(good["token"])
-    assert not quotes_a_copy(caplog.text)
-    assert not quotes_a_copy(str(replies))
-    assert not quotes_a_copy(repr(network(tmp_path)))
+    assert quotes_a_secret(str(good["token"]["database"])) and quotes_a_secret(str(good["token"]["options"]))
+    assert not quotes_a_secret(caplog.text)
+    assert not quotes_a_secret(str(replies))
+    assert not quotes_a_secret(repr(network(tmp_path)))
