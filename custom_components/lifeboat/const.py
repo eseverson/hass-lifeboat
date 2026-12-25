@@ -99,3 +99,27 @@ TEST_ALERT_TIMEOUT: Final = 75
 
 # The router is checked on its DNS port.
 ROUTER_PORT: Final = 53
+
+# The copy of the primary's Zigbee network, in seconds: how often it is made, and how long after a change, because ZHA writes its database at most every 30 s.
+ZIGBEE_COPY_INTERVAL: Final = 3600
+ZIGBEE_COPY_DELAY: Final = 40
+# For how long a copy counts for the coverage, and for how long a takeover that worked does.
+ZIGBEE_COPY_VALID_FOR: Final = 10800
+ZIGBEE_PROVEN_FOR: Final = 7776000
+# In characters, as sent. Home Assistant accepts messages of up to 4 MB.
+ZIGBEE_COPY_MAX: Final = 3500000
+
+# The Zigbee radio on the standby, in seconds: how often to look whether the primary is back, and when to try again after a failure, the last one repeatedly.
+RADIO_CHECK_INTERVAL: Final = 5
+RADIO_RETRIES: Final = (60, 300, 900)
+# How often it can be lost in one outage until the standby gives up, and how long it has to be held for that count to start again.
+RADIO_LOSSES: Final = 3
+RADIO_SETTLED_AFTER: Final = 1800
+# How long the primary's port has to stay closed before the standby takes the radio again after letting go of it.
+QUIET_BEFORE_RETAKE: Final = 180
+# The takeover test, in seconds. The standby ends it before the primary gives up.
+ZIGBEE_TEST_LIMIT: Final = 300
+ZIGBEE_TEST_STANDBY_LIMIT: Final = 240
+
+# The device classes of the binary sensors that are announced during an outage.
+SAFETY_CLASSES: Final = frozenset({"moisture", "smoke", "gas", "carbon_monoxide", "heat"})
