@@ -12,7 +12,8 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.naming import entity_key
+from custom_components.lifeboat.naming import async_describe, entity_key
+from custom_components.lifeboat.plan import Adopted, Kind
 
 from .fake_matter import FakeDevice, FakeMatterHelpers, FakeNode
 from .home import Home
@@ -226,6 +227,45 @@ async def test_mqtt_entities_are_found_by_unique_id(standby: MockConfigEntry, pr
     assert copy.devices.async_get(device_id).name_by_user == "Kettle"
     assert copy.entry("switch.pump").name == "Pump"
     assert standby.runtime_data.shown == ["switch.kettle", "switch.pump"]
+
+
+@pytest.mark.parametrize("platform", [kind.value for kind in Kind if kind is not Kind.UNSUPPORTED])
+def test_the_primary_says_what_a_sensor_is_shown_as(hass: HomeAssistant, home: Home, platform: str) -> None:
+    """The standby has to announce the same sensors that the label picks on the primary."""
+    device = home.device(platform, "sink", labeled=True)
+    home.entity("binary_sensor.cable", platform, device, original_device_class="problem")
+    home.entities.async_update_entity("binary_sensor.cable", device_class="moisture")
+    home.entity("binary_sensor.leak", platform, device, original_device_class="moisture")
+    home.entity("binary_sensor.other", platform, device)
+    home.entity("sensor.humidity", platform, device, original_device_class="moisture")
+    [target] = home.targets()
+    [item] = async_describe(hass, [target], {device: Adopted(target.kind, ["sink"])})[device]
+    assert {entity["entity_id"]: entity.get("device_class", "not said") for entity in item["entities"]} == {
+        "binary_sensor.cable": "moisture",
+        "binary_sensor.leak": "moisture",
+        "binary_sensor.other": None,
+        "sensor.humidity": "not said",
+    }
+
+
+@pytest.mark.parametrize(
+    ("says", "before", "described", "after"),
+    [
+        ("problem", None, {"device_class": "moisture"}, "moisture"),
+        ("moisture", None, {"device_class": "moisture"}, None),
+        # The user has set it back on the primary, or taken a false alarm out.
+        ("problem", "moisture", {"device_class": "problem"}, None),
+        ("moisture", None, {"device_class": "door"}, "door"),
+        # A primary that is older than this says nothing about it.
+        ("problem", "moisture", {}, "moisture"),
+    ],
+)
+async def test_a_sensor_is_shown_as_on_the_primary(standby: MockConfigEntry, primary, copy: Copy, home: Home, says: str, before: str | None, described: dict[str, str], after: str | None) -> None:
+    home.entity("binary_sensor.cable", "mqtt", home.device("mqtt", "sink"), original_device_class=says)
+    home.entities.async_update_entity("binary_sensor.cable", device_class=before)
+    entity = {"key": "cable", "platform": "mqtt", "entity_id": "binary_sensor.cable", "show": True, **described}
+    assert await describe(primary, {"kind": "mqtt", "standby_ref": ["cable"], "entities": [entity]}) == []
+    assert copy.entry("binary_sensor.cable").device_class == after
 
 
 async def test_a_child_device_gets_its_own_name(standby: MockConfigEntry, primary, copy: Copy, home: Home) -> None:

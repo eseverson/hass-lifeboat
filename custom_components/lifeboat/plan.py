@@ -5,12 +5,14 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum, auto
 from typing import Any, Final
 
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
 from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integration
 
+from .const import SAFETY_CLASSES
 from .entries import REASON_BLUETOOTH_PROXY, async_why_exclusive
 from .matter import Pairings, async_node_of
 
@@ -22,6 +24,7 @@ class Kind(StrEnum):
     MQTT = auto()
     WLED = auto()
     ESPHOME = auto()
+    ZHA = auto()
     UNSUPPORTED = auto()
 
 
@@ -96,7 +99,7 @@ KEPT_NO_LABEL: Final = "Still shared with the standby: the label is missing, see
 # The last part of the identifier of a Matter node's own device.
 _MATTER_NODE_PART: Final = "MatterNodeDevice"
 
-_KIND_NAMES: Final = {Kind.MATTER: "Matter", Kind.MQTT: "MQTT", Kind.WLED: "WLED", Kind.ESPHOME: "ESPHome"}
+_KIND_NAMES: Final = {Kind.MATTER: "Matter", Kind.MQTT: "MQTT", Kind.WLED: "WLED", Kind.ESPHOME: "ESPHome", Kind.ZHA: "Zigbee"}
 
 # The standby connects to these per config entry, sub-devices and all.
 ENTRY_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED})
@@ -135,7 +138,7 @@ def find_targets(hass: HomeAssistant, label: str) -> list[Target]:
             if labeled.disabled or device.disabled:
                 continue
             chosen = selected.setdefault(_paired_device_id(hass, device), {})
-            chosen.update((entry.entity_id, entry) for entry in er.async_entries_for_device(entities, device.id) if _is_control(entry))
+            chosen.update((entry.entity_id, entry) for entry in er.async_entries_for_device(entities, device.id) if _is_picked(entry))
 
     for entry in er.async_entries_for_label(entities, label):
         if entry.disabled:
@@ -245,9 +248,20 @@ def _find_disabled(hass: HomeAssistant, label: str, targets: set[str]) -> list[T
     return [Target(device_id, Kind.UNSUPPORTED, (), REASON_DISABLED) for device_id in found]
 
 
-def _is_control(entry: er.RegistryEntry) -> bool:
-    """Whether labeling the device is enough to pick this entity."""
-    return entry.entity_category is None and entry.domain in CONTROL_DOMAINS
+def effective_class(entry: er.RegistryEntry) -> str | None:
+    """The device class of an entity. What the user has chosen under "Show as" counts before what its integration says."""
+    return entry.device_class or entry.original_device_class
+
+
+def safety_class(entry: er.RegistryEntry) -> str | None:
+    """The device class of a sensor that is announced in an outage, or None if this is none."""
+    device_class = effective_class(entry)
+    return device_class if entry.domain == Platform.BINARY_SENSOR and device_class in SAFETY_CLASSES else None
+
+
+def _is_picked(entry: er.RegistryEntry) -> bool:
+    """Whether labeling the device is enough to pick this entity: what controls something, and what warns of a danger."""
+    return entry.entity_category is None and (entry.domain in CONTROL_DOMAINS or safety_class(entry) is not None)
 
 
 def _paired_per_entry(hass: HomeAssistant, device: dr.AnyDeviceEntry) -> bool:
@@ -333,7 +347,7 @@ def _classify(hass: HomeAssistant, device_id: str, selected: list[er.RegistryEnt
         if entry.platform == kind or entry.entity_id not in direct:
             continue
         # Only the kind's own entities will exist on the standby, so take the ones that do the same job there.
-        counterparts = [other for other in paired if other.platform == kind and _is_control(other) and (other.device_id, other.domain) == (entry.device_id, entry.domain)]
+        counterparts = [other for other in paired if other.platform == kind and _is_picked(other) and (other.device_id, other.domain, safety_class(other)) == (entry.device_id, entry.domain, safety_class(entry))]
         provided.update((other.entity_id, other) for other in counterparts)
         if not counterparts:
             reason = f"No counterpart on the standby: it gets this device through {_KIND_NAMES[kind]}, which has no such entity"

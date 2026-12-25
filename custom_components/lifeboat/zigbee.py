@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -9,10 +11,13 @@ import zlib
 from collections.abc import Iterable
 from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
+from ipaddress import ip_address
 from itertools import count
 from pathlib import Path
+from time import time as wall_time
 from types import MappingProxyType
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import CoreState, HomeAssistant, callback
@@ -20,7 +25,7 @@ from homeassistant.requirements import async_get_integration_with_requirements
 from homeassistant.setup import async_setup_component, async_wait_component
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DOMAIN, SETUP_TIMEOUT
+from .const import CONF_ADDRESS, DOMAIN, SETUP_TIMEOUT
 from .watch import Watcher, ZigbeeRecord
 
 # ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
@@ -30,6 +35,12 @@ _LOGGER = logging.getLogger(__name__)
 ZHA: Final = "zha"
 
 REASON_OWN_ZHA: Final = "The standby has a Zigbee integration of its own, which Lifeboat leaves alone"
+
+# Why the primary cannot share its network.
+_PLUGGED_IN: Final = "The Zigbee radio is plugged into this server, where the standby cannot reach it"
+_RADIO_TYPE: Final = "Zigbee radios of this type are not supported yet"
+_NOT_RUNNING: Final = "ZHA, Home Assistant's Zigbee integration, is not running on this server"
+_NOT_READ: Final = "The Zigbee database on this server could not be read"
 
 _IN_USE: Final = "The Zigbee integration is enabled on the standby, so its copy of the network cannot be replaced now"
 _NO_ZHA: Final = "The standby could not load ZHA, Home Assistant's Zigbee integration: see the log there"
@@ -47,6 +58,9 @@ _NO_BACKUP: Final = "The copy of the Zigbee network has no backup of the network
 
 # ZHA's name for its database in the config folder. Its own constant is only there once it is loaded.
 _USUAL: Final = "zigbee.db"
+
+# Names by which an address leads to the server itself. The second one is that of the add-on for radios that also do Thread.
+_OWN_NAMES: Final = ("localhost", "core-silabs-multiprotocol")
 
 # What SQLite keeps next to a database.
 _LOGS: Final = ("-wal", "-shm")
@@ -310,12 +324,7 @@ def _text(err: OSError | sqlite3.Error) -> str:
     return (err.strerror if isinstance(err, OSError) else str(err)) or type(err).__name__
 
 
-# On the standby.
-
-
-@callback
-def _lock(hass: HomeAssistant) -> asyncio.Lock:
-    return hass.data.setdefault(_LOCK, asyncio.Lock())
+# On both.
 
 
 @callback
@@ -328,6 +337,95 @@ def _zhas_database(hass: HomeAssistant) -> Path | None:
     from zigpy.config import CONF_DATABASE  # noqa: PLC0415
 
     return Path(get_zha_data(hass).yaml_config.get(CONF_DATABASE, hass.config.path(DEFAULT_DATABASE_NAME))).absolute()
+
+
+# On the primary.
+
+
+@callback
+def async_why_not_shared(hass: HomeAssistant) -> str | None:
+    """Why the standby could not use this server's Zigbee radio, or None if nothing speaks against it."""
+    entries = hass.config_entries.async_entries(ZHA, include_ignore=False, include_disabled=False)
+    if not entries:
+        return None
+    data = entries[0].data
+    try:
+        address = urlsplit(data["device"]["path"])
+        if not address.scheme or (address.scheme == "socket" and _is_own(hass, address.hostname or "")):
+            return _PLUGGED_IN
+        return None if (address.scheme, data["radio_type"]) == ("socket", "ezsp") else _RADIO_TYPE
+    except (KeyError, TypeError, ValueError):
+        # Not an address, or kept elsewhere by a later Home Assistant.
+        return _RADIO_TYPE
+
+
+@callback
+def _is_own(hass: HomeAssistant, host: str) -> bool:
+    """Whether an address leads to this server itself, as far as that can be told without asking the network."""
+    with suppress(ValueError):
+        if ip_address(host).is_loopback:
+            return True
+    known_as = [urlsplit(entry.data.get(CONF_ADDRESS, "")).hostname for entry in hass.config_entries.async_entries(DOMAIN)]
+    return host in (*_OWN_NAMES, *known_as, hass.config.api and hass.config.api.local_ip)
+
+
+@callback
+def _running_entry(hass: HomeAssistant) -> ConfigEntry | None:
+    return next(iter(hass.config_entries.async_loaded_entries(ZHA)), None)
+
+
+@callback
+def async_fingerprint(hass: HomeAssistant) -> str | None:
+    """A text that changes with the settings of the Zigbee network or of ZHA and tells nothing about them, or None if ZHA is not running."""
+    if (entry := _running_entry(hass)) is None:
+        return None
+    try:
+        from homeassistant.components.zha.helpers import get_zha_gateway  # noqa: PLC0415
+
+        network = get_zha_gateway(hass).state.network_info
+        settings = [str(setting) for setting in (network.channel, network.pan_id, network.extended_pan_id, network.network_key.seq)]
+    except Exception:
+        # Of any type: a later Home Assistant may keep this elsewhere. A change is then in the next hourly copy.
+        settings = []
+    return hashlib.sha256(json.dumps([entry.entry_id, settings, dict(entry.data), dict(entry.options)], sort_keys=True, default=str).encode()).hexdigest()
+
+
+async def async_make_copy(hass: HomeAssistant, alarms: list[str]) -> SharedNetwork:
+    """The Zigbee network as it is now, with the unique IDs of the safety sensors that are on. Raises ZigbeeFailed."""
+    if (entry := _running_entry(hass)) is None or (database := _zhas_database(hass)) is None:
+        raise ZigbeeFailed(_NOT_RUNNING)
+    made = wall_time()
+    try:
+        token = await hass.async_add_executor_job(pack, database)
+    except sqlite3.Error as err:
+        raise ZigbeeFailed(f"{_NOT_READ}: {_text(err)}") from err
+    return SharedNetwork(
+        entry_id=entry.entry_id,
+        title=entry.title,
+        unique_id=entry.unique_id,
+        version=entry.version,
+        minor_version=entry.minor_version,
+        data=dict(entry.data),
+        options=dict(entry.options),
+        made=made,
+        alarms=alarms,
+        token=token,
+    )
+
+
+# On the standby.
+
+
+@callback
+def async_prepared_entry(hass: HomeAssistant, watcher: Watcher) -> ConfigEntry | None:
+    """The ZHA entry that stands in for the primary's, or None if there is none."""
+    entry = hass.config_entries.async_get_entry(watcher.zigbee.entry_id) if watcher.zigbee else None
+    return entry if entry is not None and entry.source == DOMAIN else None
+
+
+@callback
+def _lock(hass: HomeAssistant) -> asyncio.Lock:
+    return hass.data.setdefault(_LOCK, asyncio.Lock())
 
 
 @callback

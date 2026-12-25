@@ -103,6 +103,8 @@ ROUTER_PORT: Final = 53
 # The copy of the primary's Zigbee network, in seconds: how often it is made, and how long after a change, because ZHA writes its database at most every 30 s.
 ZIGBEE_COPY_INTERVAL: Final = 3600
 ZIGBEE_COPY_DELAY: Final = 40
+# How often to look whether the network has other settings, which nothing announces. Together with the delay, that is less than a minute.
+ZIGBEE_LOOK_INTERVAL: Final = 15
 # For how long a copy counts for the coverage, and for how long a takeover that worked does.
 ZIGBEE_COPY_VALID_FOR: Final = 10800
 ZIGBEE_PROVEN_FOR: Final = 7776000

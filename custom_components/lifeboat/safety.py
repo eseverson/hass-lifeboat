@@ -15,6 +15,7 @@ from .const import SAFETY_CLASSES, SAFETY_CLEAR_AFTER
 from .naming import async_name
 from .outage import Status
 from .outbox import Outbox, compose
+from .plan import effective_class
 
 if TYPE_CHECKING:
     from .watch import LifeboatConfigEntry, Watcher
@@ -35,7 +36,7 @@ def _hazard(hass: HomeAssistant, entity_id: str) -> str | None:
     if split_entity_id(entity_id)[0] != Platform.BINARY_SENSOR:
         return None
     state, entry = hass.states.get(entity_id), er.async_get(hass).async_get(entity_id)
-    device_class = (state and state.attributes.get(ATTR_DEVICE_CLASS)) or (entry and (entry.device_class or entry.original_device_class))
+    device_class = (state and state.attributes.get(ATTR_DEVICE_CLASS)) or (entry and effective_class(entry))
     if device_class not in SAFETY_CLASSES:
         return None
     return "water" if device_class == "moisture" else device_class.replace("_", " ")

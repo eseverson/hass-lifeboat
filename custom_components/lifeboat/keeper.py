@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Coroutine
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import timedelta
 from time import monotonic
+from time import time as wall_time
 from typing import TYPE_CHECKING, Any, Final
 
 import probatio as vol
@@ -52,6 +53,8 @@ from .plan import (
     paired_entities,
     why_kept,
 )
+from .zigbee import async_why_not_shared
+from .zigbee_sharing import NetworkRecord, ZigbeeSharing, load_network
 
 # It imports this module.
 if TYPE_CHECKING:
@@ -108,7 +111,7 @@ def _pick(described: dict[str, list[dict[str, Any]]], entity_ids: Collection[str
     return {device_id: found for device_id, group in described.items() if (found := [entity["entity_id"] for item in group for entity in item["entities"] if entity["entity_id"] in entity_ids])}
 
 
-class Keeper(MatterSharing, EntrySharing):
+class Keeper(MatterSharing, EntrySharing, ZigbeeSharing):
     """Share the labeled devices with the standby, take back the others, and remember what the standby holds."""
 
     def __init__(self, hass: HomeAssistant, entry: PrimaryConfigEntry, link: StandbyLink) -> None:
@@ -136,6 +139,21 @@ class Keeper(MatterSharing, EntrySharing):
         # The records of both that this version cannot read, as they were stored. These devices are left alone.
         self._unreadable: dict[str, Any] = {}
         self._unreadable_replaced: dict[str, Any] = {}
+        # When the last copy of the Zigbee network that the standby has accepted was made, on the wall clock. None if there is none since the start.
+        self.zigbee_copied: float | None = None
+        # That the standby has a copy, or may have one, which is stored.
+        self._network: NetworkRecord | None = None
+        # Whether a Zigbee device is shared or to be shared, as far as the last run knows, and why the standby has no copy for it or still has one.
+        self._network_wanted = False
+        self._network_problem: str | None = None
+        # Whether the next run makes a copy, and what cancels the wait for one after a change.
+        self._copy_due = True
+        self._cancel_copy: CALLBACK_TYPE | None = None
+        # What the settings of the network were like when that was last looked at. None if ZHA was not running.
+        self._fingerprint: str | None = None
+        # The unique IDs of the labeled Zigbee safety sensors by entity ID, and those that were on in the last copy.
+        self._safety_sensors: dict[str, str] = {}
+        self._alarms_sent: list[str] = []
         # The label whose absence releases a device.
         self._label: Label | None = None
         # What had that label, as registry IDs by device ID. It tells a part that is missing from one whose label was taken off.
@@ -174,10 +192,12 @@ class Keeper(MatterSharing, EntrySharing):
             self._last_slot = set(data["last_slot"])
             self._label = self._read_label(data.get("label"))
             self._carriers = data.get("carriers", {})
+            self._network = load_network(data.get("zigbee"))
         self.entry.async_on_unload(self.link.on_connected(self._async_describe_anew))
         for event_type in (ar.EVENT_AREA_REGISTRY_UPDATED, dr.EVENT_DEVICE_REGISTRY_UPDATED, er.EVENT_ENTITY_REGISTRY_UPDATED, lr.EVENT_LABEL_REGISTRY_UPDATED):
             self.entry.async_on_unload(self.hass.bus.async_listen(event_type, self._async_changed))
         self.entry.async_on_unload(async_track_time_interval(self.hass, self._async_describe_anew, timedelta(seconds=RUN_INTERVAL)))
+        self._follow_network()
         self.entry.async_on_unload(async_at_started(self.hass, self.async_request))
 
     def _read(self, stored: dict[str, Any]) -> tuple[dict[str, Adopted], dict[str, Any]]:
@@ -204,7 +224,7 @@ class Keeper(MatterSharing, EntrySharing):
     def halt(self) -> None:
         """Start nothing any more, and cancel what is running. A pairing in flight goes on at the standby, and is found there the next time."""
         self._stopped = True
-        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe):
+        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe, self._cancel_copy):
             if cancel is not None:
                 cancel()
         for task in self._tasks:
@@ -266,6 +286,9 @@ class Keeper(MatterSharing, EntrySharing):
         """Run, and send the description even if it is unchanged."""
         # After connecting, the standby may be another one or have lost what it was told. And once a day, what was blocked there or edited there is put right.
         self._described = None
+        # Not every time that a bad connection comes back: each copy wears the standby's storage.
+        if self.zigbee_copied is None or wall_time() - self.zigbee_copied >= RETRY_AFTER:
+            self._copy_due = True
         self.async_request()
 
     @callback
@@ -325,6 +348,7 @@ class Keeper(MatterSharing, EntrySharing):
             begun = [device_id for device_id, held in self.adopted.items() if held.releasing]
             await self._share_matter(Changes([], begun))
             await self._share_entries([], begun)
+            await self._share_zigbee([], begun)
             return
         self._clear_issue(LABEL_ISSUE)
         targets = self._find_targets(label)
@@ -339,13 +363,18 @@ class Keeper(MatterSharing, EntrySharing):
         await self._share_matter(changes)
         await self._share_mqtt(targets, changes.release)
         await self._share_entries(targets, changes.release)
-        await self._describe(targets)
+        copied = await self._share_zigbee(targets, changes.release)
+        # With a copy, the standby may have created its ZHA entry anew, without any devices.
+        await self._describe(targets, again=copied)
 
     @callback
     def _find_targets(self, label: Label) -> list[Target]:
-        """The labeled devices. The standby may have those whose record cannot be read, so they are not to be shared again."""
-        unreadable = self._unreadable.keys() | self._unreadable_replaced.keys()
-        return [replace(target, kind=Kind.UNSUPPORTED, reason=REASON_UNREADABLE) if target.device_id in unreadable else target for target in find_targets(self.hass, label.label_id)]
+        """The labeled devices. The standby may have those whose record cannot be read, so they are not to be shared again, and it cannot use every Zigbee radio."""
+        reasons = dict.fromkeys(self._unreadable.keys() | self._unreadable_replaced.keys(), REASON_UNREADABLE)
+        targets = find_targets(self.hass, label.label_id)
+        if (reason := async_why_not_shared(self.hass)) is not None:
+            reasons = dict.fromkeys((target.device_id for target in targets if target.kind is Kind.ZHA), reason) | reasons
+        return [replace(target, kind=Kind.UNSUPPORTED, reason=reasons[target.device_id]) if target.device_id in reasons else target for target in targets]
 
     @callback
     def _check_releases(self, label: Label, targets: list[Target]) -> Changes:
@@ -421,17 +450,47 @@ class Keeper(MatterSharing, EntrySharing):
 
     async def _share_mqtt(self, targets: list[Target], release: list[str]) -> None:
         """Record the MQTT devices. The standby gets them from the broker by itself, so nothing is paired or released: a release only drops the record."""
-        self.adopted = {device_id: held for device_id, held in self.adopted.items() if held.kind is not Kind.MQTT or device_id not in release}
+        self._drop_records(Kind.MQTT, release)
+        self._record_by_entities(targets, Kind.MQTT)
+        await self._async_save()
+
+    # MQTT and Zigbee, of which the standby has no more than the entities.
+
+    @callback
+    def _drop_records(self, kind: Kind, device_ids: Collection[str]) -> None:
+        """Forget those of the devices that are of this kind."""
+        for device_id in device_ids:
+            if device_id in self.adopted and self.adopted[device_id].kind is kind:
+                del self.adopted[device_id]
+                self.problems.pop(device_id, None)
+
+    @callback
+    def _record_by_entities(self, targets: list[Target], kind: Kind) -> None:
+        """Record the devices of this kind with the unique IDs of their entities, which are the same on the standby."""
         entities = er.async_get(self.hass)
         for target in targets:
             device_id = target.device_id
             # A record of another kind stays as it is.
-            if target.kind is not Kind.MQTT or (device_id in self.adopted and self.adopted[device_id].kind is not Kind.MQTT):
+            if target.kind is not kind or (device_id in self.adopted and self.adopted[device_id].kind is not kind):
                 continue
             entries = [entry] if (entry := entities.async_get(device_id)) else paired_entities(self.hass, device_id)
-            held = self.adopted.get(device_id) or Adopted(Kind.MQTT, [])
-            self.adopted[device_id] = replace(held, standby_ref=sorted(entry.unique_id for entry in entries if entry.platform == Kind.MQTT))
-        await self._async_save()
+            held = self.adopted.get(device_id) or Adopted(kind, [])
+            self.adopted[device_id] = replace(held, standby_ref=sorted(entry.unique_id for entry in entries if entry.platform == kind))
+
+    # Zigbee.
+
+    async def _copy_again(self) -> None:
+        """Only the Zigbee network: a whole run would also retry releases ahead of their time."""
+        async with self._lock:
+            try:
+                label = choose_label(self.hass, self.entry.data[CONF_LABEL], self._label)
+                # Without the label, the network stays as up to date as before.
+                targets = self._find_targets(label) if label is not None else []
+                if await self._share_zigbee(targets, []) and label is not None:
+                    await self._describe(targets, again=True)
+            except Exception:
+                _LOGGER.exception("Could not copy the Zigbee network to the standby")
+            self._notify(True)
 
     # Names and areas.
 
@@ -528,6 +587,7 @@ class Keeper(MatterSharing, EntrySharing):
             "last_slot": sorted(self._last_slot),
             "label": self._label and asdict(self._label),
             "carriers": self._carriers,
+            "zigbee": self._network and asdict(self._network),
         }
 
     async def _async_save(self) -> None:
