@@ -2,11 +2,11 @@
 
 Runs on a developer machine and drives everything on a throwaway Docker host over SSH (default `cachy`, which needs passwordless sudo):
 
-    uv run --no-project --with aiohttp --with aiomqtt tests/e2e/run.py [--fast] [--esphome]
+    uv run --no-project --with aiohttp --with aiomqtt tests/e2e/run.py [--fast] [--esphome] [--homekit]
 
 The containers come from compose.yml. This script reaches them through SSH port forwards, and the standby's notifications come back through a reverse forward to a stub here. Everything it creates on the host is removed at the end, also after a failure or Ctrl-C; images stay.
 
---fast installs the integration with shortened timing constants. --esphome adds three ESPHome devices on ESPHome's host platform, two of which must not be shared. --screenshots DIR also operates the standby's page in a phone-sized Chromium (add `--with playwright`). --logs DIR keeps the container logs.
+--fast installs the integration with shortened timing constants. --esphome adds three ESPHome devices on ESPHome's host platform, two of which must not be shared. --homekit adds two simulated HomeKit accessories, a thermostat and a bridge. --screenshots DIR also operates the standby's page in a phone-sized Chromium (add `--with playwright`). --logs DIR keeps the container logs.
 """
 
 import argparse
@@ -45,6 +45,9 @@ PRIMARY_PORT, STANDBY_PORT, MATTER_PRIMARY_PORT, MATTER_STANDBY_PORT, MQTT_PORT 
 LIGHT_PORT, NOTIFY_PORT = 5540, 8199
 # Not 6054, where Home Assistant listens for devices that connect by themselves.
 ESPHOME_PORTS = {"switch": 6053, "serial": 6056, "open": 6055}
+# As in accessories.py. The names are those they have on the network, which end with a part of the accessory's ID.
+ACCESSORY_PORTS = (51826, 51827)
+SETUP_CODES = {"E2E thermostat 000001": "163-29-457", "E2E bridge 000002": "728-41-936"}
 
 ESPHOME_DEVICE = """\
 esphome:
@@ -147,9 +150,15 @@ LEAK = {"entity_id": "binary_sensor.sink_water", "name": "Sink water", "area": "
 RELAY = {"entity_id": "switch.garage_relay", "name": "Garage relay", "area": "Garage"}
 SERIAL = {"entity_id": "switch.cellar_serial", "name": "Cellar serial", "area": "Cellar"}
 KEYLESS = {"entity_id": "switch.attic_fan", "name": "Attic fan", "area": "Attic"}
+HEATING = {"entity_id": "climate.hall_heating", "name": "Hall thermostat", "area": "Hallway"}
+BACK_DOOR = {"entity_id": "lock.back_entrance", "name": "Back door", "area": "Hallway"}
+CELLAR = {"entity_id": "binary_sensor.cellar_floor", "name": "Cellar floor", "area": "Cellar"}
+# What stands for the door and the cellar in the coverage. Nobody gives it another name.
+BRIDGE = {"name": "E2E bridge"}
 # By name, how the coverage sensor on the primary has to say each was tested.
-EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored", LEAK["name"]: "mirrored", RELAY["name"]: "live"}
+EVIDENCE = {LIGHT["name"]: "live", LOCK["name"]: "mirrored", BUTTON["name"]: "mirrored", LEAK["name"]: "mirrored", RELAY["name"]: "live", HEATING["name"]: "live", BRIDGE["name"]: "live"}
 NO_ANSWER = "The standby got no answer from the device"
+REPLACED = "The standby was replaced: confirm it in Repairs"
 REFUSED = {
     SERIAL["name"]: "Serial adapter: a second connection could take it away from this server",
     KEYLESS["name"]: "Give the device an encryption key in ESPHome: without one, the standby could set its own and lock this server out",
@@ -173,6 +182,7 @@ MQTT_DEVICES = {
 OPENS_PAGE = {"url": "/lifeboat", "clickAction": "/lifeboat"}
 URGENT = {**OPENS_PAGE, "priority": "high", "channel": "Lifeboat safety", "importance": "high", "push": {"interruption-level": "time-sensitive"}}
 WET, DRY = f"Water detected: {LEAK['name']}", f"No more water: {LEAK['name']}"
+CELLAR_WET, CELLAR_DRY = f"Water detected: {CELLAR['name']}", f"No more water: {CELLAR['name']}"
 
 
 class Abort(Exception):
@@ -480,6 +490,17 @@ class HomeAssistant:
         require(result.get("type") == "create_entry", f"{self.label}: {handler} is set up", {key: result.get(key) for key in ("type", "step_id", "errors", "reason", "message")})
         return result
 
+    async def offers(self, handler: str, name: str) -> bool:
+        """Whether the dialog that adds an integration lists this among what it has found on the network."""
+        url = f"{self.url}/api/config/config_entries/flow"
+        async with self.session.post(url, headers=self._headers, json={"handler": handler}) as response:
+            result = await response.json()
+        if result["type"] != "form":
+            return False
+        async with self.session.delete(f"{url}/{result['flow_id']}", headers=self._headers) as response:
+            response.raise_for_status()
+        return name in json.dumps(result["data_schema"])
+
     async def state(self, entity_id: str) -> dict | None:
         async with self.session.get(f"{self.url}/api/states/{entity_id}", headers=self._headers) as response:
             return await response.json() if response.status == 200 else None
@@ -490,11 +511,25 @@ class HomeAssistant:
 
         return bool(await until(probe, limit, 1))
 
-    async def call(self, action: str, entity_id: str) -> None:
+    async def call(self, action: str, entity_id: str, **fields) -> None:
         domain, service = action.split(".")
-        async with self.session.post(f"{self.url}/api/services/{domain}/{service}", headers=self._headers, json={"entity_id": entity_id}) as response:
+        async with self.session.post(f"{self.url}/api/services/{domain}/{service}", headers=self._headers, json={"entity_id": entity_id, **fields}) as response:
             if response.status != 200:
                 log(f"{self.label}: {action} {entity_id} answered {response.status}: {await response.text()}")
+
+    async def issue(self, issue_id: str) -> dict | None:
+        """A repair issue of Lifeboat's, if it is there."""
+        issues = (await self.ws("repairs/list_issues"))["issues"]
+        return next((found for found in issues if (found["domain"], found["issue_id"]) == ("lifeboat", issue_id)), None)
+
+    async def confirm(self, issue_id: str) -> None:
+        """Answer the question in a repair issue of Lifeboat's with yes."""
+        url = f"{self.url}/api/repairs/issues/fix"
+        async with self.session.post(url, headers=self._headers, json={"handler": "lifeboat", "issue_id": issue_id}) as response:
+            result = await response.json()
+        async with self.session.post(f"{url}/{result['flow_id']}", headers=self._headers, json={}) as response:
+            result = await response.json()
+        require(result.get("type") == "create_entry", f"{self.label}: {issue_id} is confirmed", {key: result.get(key) for key in ("type", "step_id", "errors", "reason", "message")})
 
     async def registries(self) -> tuple[list, dict, dict]:
         entities = await self.ws("config/entity_registry/list")
@@ -709,6 +744,279 @@ async def esphome_devices(host: Host, primary: HomeAssistant, standby: HomeAssis
         check(key not in await host.logs(service), f"the key is not in the log of {service}")
 
 
+# HomeKit.
+
+# What the primary logs, once for each, when it cannot remove the standby's key because the accessory is off.
+OFF_WHEN_RELEASED = tuple(f"{device['name']}: This server is not connected to the accessory" for device in (HEATING, BRIDGE))
+
+
+async def homekit_accessories(args: argparse.Namespace, host: Host, primary: HomeAssistant, standby: HomeAssistant, notifications: Notifications, page) -> None:
+    """Accessories to which the primary adds a key of the standby's: a thermostat, and a bridge with a lock and a leak sensor."""
+    retry_after = FAST["RETRY_AFTER"] if args.fast else 600
+    alone, shared = "1 admin", "1 admin, 1 regular"
+
+    async def entries(instance: HomeAssistant) -> list[tuple[str, str, str]]:
+        return sorted((entry["title"], entry["source"], entry["state"]) for entry in await instance.ws("config_entries/get", domain="homekit_controller"))
+
+    async def controllers() -> tuple[list[str], list[str]]:
+        """Who the controllers of the thermostat and of the bridge were, from the start until now."""
+        logs = await host.logs("accessories")
+        return re.findall(r"E2E thermostat: controllers: (.+)", logs), re.findall(r"E2E bridge: controllers: (.+)", logs)
+
+    async def controllers_become(wanted: str, limit: float, what: str) -> bool:
+        async def probe():
+            return all(known and known[-1] == wanted for known in await controllers())
+
+        return check(await until(probe, limit), f"{what}: {wanted}", await controllers())
+
+    async def controllers_since(before: list[int]) -> list[list[str]]:
+        """Who they have been since there were that many lines about each accessory."""
+        return [known[length:] for known, length in zip(await controllers(), before, strict=True)]
+
+    async def identity() -> dict[str, str]:
+        """What accessories know the standby by, with the private key, which must not be anywhere else."""
+        return json.loads(await host.arun(f"sudo cat {WORK}/standby/.storage/lifeboat.homekit"))["data"]
+
+    async def sees(instance: HomeAssistant, temperature: float, state: str, limit: float = 30) -> None:
+        found = None
+
+        async def probe():
+            nonlocal found
+            heating, door = await instance.state(HEATING["entity_id"]), await instance.state(BACK_DOOR["entity_id"])
+            found = heating and heating["attributes"].get("temperature"), door and door["state"]
+            return found == (temperature, state)
+
+        check(await until(probe, limit, 1), f"{instance.label} sees the thermostat at {temperature} and the door {state}", found)
+
+    async def operate(instance: HomeAssistant, temperature: float, state: str, *others: HomeAssistant) -> None:
+        """Operate both accessories from one server. They have to say so themselves, and the others have to see it."""
+        wanted = [f"E2E thermostat: target temperature is now {temperature}", f"E2E side door: lock is now {state.replace('lock', 'secur')}"]
+        logs = await host.logs("accessories")
+        before = [logs.count(text) for text in wanted]
+        await instance.call("climate.set_temperature", HEATING["entity_id"], temperature=temperature)
+        await instance.call(f"lock.{state.removesuffix('ed')}", BACK_DOOR["entity_id"])
+        after = before
+
+        async def reached():
+            nonlocal after
+            logs = await host.logs("accessories")
+            after = [logs.count(text) for text in wanted]
+            return all(now > then for now, then in zip(after, before, strict=True))
+
+        check(await until(reached, 30), f"{instance.label} sets the thermostat to {temperature} and has the door {state}, say the accessories", (before, after))
+        for server in (instance, *others):
+            await sees(server, temperature, state)
+
+    async def label(labels: list[str]) -> None:
+        for device_id in (heating_id, door_id):
+            await primary.add_label(device_id, labels)
+
+    async def label_cellar(labels: list[str]) -> None:
+        await primary.ws("config/entity_registry/update", entity_id=CELLAR["entity_id"], labels=labels)
+
+    log("--- HomeKit: pairing the accessories with the primary")
+
+    async def running():
+        return all(await controllers())
+
+    require(await until(running, 300, 5), "the accessories are running")
+    check(await controllers() == (["none"], ["none"]), "nobody is paired with them", await controllers())
+    for name, code in SETUP_CODES.items():
+        require(await until(lambda name=name: primary.offers("homekit_controller", name), 120, 3), f"primary finds {name} on the network")
+        await primary.flow("homekit_controller", {"device": name}, {"pairing_code": code})
+    await controllers_become(alone, 30, "each accessory has the primary as its controller")
+    heating_id = await name_on_primary(primary, "homekit_controller", "climate", HEATING)
+    door_id = await name_on_primary(primary, "homekit_controller", "lock", BACK_DOOR)
+    await name_on_primary(primary, "homekit_controller", "binary_sensor", CELLAR)
+    await operate(primary, 20.5, "unlocked")
+    check(await entries(standby) == [], "the standby has no HomeKit entry yet", await entries(standby))
+
+    log("--- HomeKit: labeling the thermostat and the door")
+    labeled = time.monotonic()
+    await label(["critical"])
+    require(await mirrored(standby, "homekit_controller", "climate", HEATING, 180), "the thermostat reached the standby")
+    require(await mirrored(standby, "homekit_controller", "lock", BACK_DOOR, 60), "and so did the door")
+    log(f"      after {time.monotonic() - labeled:.0f} s")
+    await controllers_become(shared, 10, "each accessory has the standby as a second one, which cannot manage the others")
+    ours = [("E2E bridge", "lifeboat", "loaded"), ("E2E thermostat", "lifeboat", "loaded")]
+    check(await entries(standby) == ours, "the standby has an entry of Lifeboat's for each", await entries(standby))
+    await coverage(primary, [LOCK, BUTTON, LEAK, HEATING, BRIDGE], 180, "with the thermostat and the door labeled")
+
+    async def shown() -> list[str]:
+        content = await standby.page()
+        return [device["entity_id"] for device in (HEATING, BACK_DOOR, CELLAR) if device["entity_id"] in content]
+
+    check(await shown() == [HEATING["entity_id"], BACK_DOOR["entity_id"]], "the standby's page lists both, but not the leak sensor behind the same bridge", await shown())
+    await operate(standby, 21.5, "locked", primary)
+    await operate(primary, 18.5, "unlocked", standby)
+
+    log("--- HomeKit: labeling the leak sensor alone")
+    await label_cellar(["critical"])
+
+    async def all_shown():
+        return len(await shown()) == 3
+
+    check(await until(all_shown, 90), "the standby's page lists the leak sensor too", await shown())
+    require(await mirrored(standby, "homekit_controller", "binary_sensor", CELLAR, 10), "with the primary's name for it")
+    await coverage(primary, [LOCK, BUTTON, LEAK, HEATING, BRIDGE], 180, "with the leak sensor labeled")
+    if page:
+        await page.shot("homekit")
+
+    async def saved():
+        stored = json.loads(await host.arun(f"sudo cat {WORK}/primary/.storage/core.entity_registry"))
+        return any(entry["entity_id"] == CELLAR["entity_id"] and entry["labels"] for entry in stored["data"]["entities"])
+
+    # Home Assistant saves a label only 10 s later. Killed before that, it would come back without it.
+    require(await until(saved, 60), "the primary has saved the label")
+
+    log("--- HomeKit: killing the primary")
+    count = len(notifications.received)
+    await host.arun(f"docker kill {PREFIX}-ha-primary")
+
+    async def told(title: str):
+        return title in notifications.titles(count)
+
+    check(await until(lambda: told("Home is down"), 400), "the 'down' alert arrives", notifications.titles(count))
+    await operate(standby, 22.5, "locked")
+    await operate(standby, 19.5, "unlocked")
+    await host.arun(f"touch {WORK}/accessories/leak")
+    check(await until(lambda: told(CELLAR_WET), 30), "water in the cellar arrives as an alert", notifications.titles(count))
+    if wet := notifications.find(CELLAR_WET, count):
+        check(wet["message"] == f"{CELLAR['area']}. Noticed by the standby while Home is down.", "with the area and who noticed it", wet["message"])
+        check(wet["data"] == URGENT, "and the data that make a phone wake up for it", wet["data"])
+    await host.arun(f"rm {WORK}/accessories/leak")
+    check(await until(lambda: told(CELLAR_DRY), 120), "and so does its end", notifications.titles(count))
+    await host.arun(f"docker start {PREFIX}-ha-primary")
+    check(await until(lambda: told("Home is back"), 400), "and the 'back' message", notifications.titles(count))
+    await sees(primary, 19.5, "unlocked", 180)
+    await operate(primary, 20.5, "locked", standby)
+    await coverage(primary, [LOCK, BUTTON, LEAK, HEATING, BRIDGE], 180, "with the primary back")
+    check(await until(all_shown, 30), "and the standby's page still lists all three", await shown())
+
+    log("--- HomeKit: the accessories lose the standby's key")
+    before = [len(known) for known in await controllers()]
+    dropped = time.monotonic()
+    await host.arun(f"touch {WORK}/accessories/drop")
+
+    async def forgotten():
+        return await controllers_since(before) == [[alone]] * 2
+
+    require(await until(forgotten, 15, 1), "both accessories have forgotten the standby", await controllers_since(before))
+    found: list[dict] = []
+
+    async def look() -> bool:
+        """Note what the coverage sensor says of the two."""
+        state = await primary.state("sensor.lifeboat_coverage")
+        found[:] = [device for device in state["attributes"]["devices"] if device["name"] in (HEATING["name"], BRIDGE["name"])] if state else []
+        return len(found) == 2
+
+    async def judged(covered: bool, since: datetime) -> bool:
+        """Whether a live test after that time has found both to be covered, or neither."""
+        return await look() and all((device["covered"], device["evidence"]) == (covered, "live") and datetime.fromisoformat(device["tested"]) >= since for device in found)
+
+    if args.fast:
+        since = datetime.fromisoformat(await host.now())
+        # Until then, each run of the primary tries to add the key again, in vain.
+        require(await until(lambda: judged(False, since), FAST["RUN_INTERVAL"] + 30), "the sensor drops both", found)
+        log(f"      after {time.monotonic() - dropped:.0f} s")
+        check([device["reason"] for device in found] == [NO_ANSWER] * 2, "because the standby's read got no answer", found)
+        check(await controllers_since(before) == [[alone]] * 2, "and the accessories still do not know the standby", await controllers_since(before))
+        await sees(standby, 20.5, "locked", 0)
+        log("      so its entities do not show anything wrong")
+    else:
+        log("Not run without --fast, as the next test of a covered device is a day away: that the coverage notices")
+    await host.arun(f"rm {WORK}/accessories/drop")
+    allowed = time.monotonic()
+    since = datetime.fromisoformat(await host.now())
+    if not args.fast:
+        # Any change makes the primary go through everything that it shares.
+        await primary.ws("config/area_registry/create", name="Garden")
+
+    async def added_again():
+        return await controllers_since(before) == [[alone, shared]] * 2
+
+    # Without --fast, the change is what counts, and that takes less than a minute.
+    require(await until(added_again, 90), "once they accept controllers again, the primary has added the key again", await controllers_since(before))
+    log(f"      after {time.monotonic() - allowed:.0f} s")
+    if args.fast:
+        check(await until(lambda: judged(True, since), max(1, allowed + retry_after + 30 - time.monotonic())), "and the sensor has both back", found)
+        log(f"      after {time.monotonic() - allowed:.0f} s")
+    await operate(standby, 21.5, "unlocked", primary)
+
+    log("--- HomeKit: replacing the standby")
+    identities = [await identity()]
+    before = [len(known) for known in await controllers()]
+    (entry,) = await standby.ws("config_entries/get", domain="lifeboat")
+    async with standby.session.delete(f"{standby.url}/api/config/config_entries/entry/{entry['entry_id']}", headers=standby._headers) as response:
+        require(response.status == 200, "Lifeboat is removed from the standby, and with it what the accessories know it by", response.status)
+    await standby.flow("lifeboat", {"next_step_id": "standby"}, {"notify_actions": ["notify.e2e"], "away_hint": AWAY_HINT})
+    added = time.monotonic()
+    require(await until(lambda: primary.issue("standby_replaced"), 180), "the primary asks whether the standby was replaced")
+    log(f"      after {time.monotonic() - added:.0f} s")
+    asked = await primary.issue("standby_replaced")
+    check(asked["translation_placeholders"] == {"devices": f"{BRIDGE['name']}, {HEATING['name']}"}, "and names both accessories", asked)
+
+    async def in_question():
+        return await look() and all((device["covered"], device["reason"]) == (False, REPLACED) for device in found)
+
+    check(await until(in_question, 30), "the sensor has neither until that is answered", found)
+    # A primary that did not wait for the answer would add the new key in the run that asks.
+    await asyncio.sleep(15)
+    check(await controllers_since(before) == [[], []], "and the new standby has not been given access", await controllers_since(before))
+    check(await entries(standby) == ours, "while what Lifeboat had set up there is still there", await entries(standby))
+    identities.append(await identity())
+    check(all(identities[0][key] != identities[1][key] for key in ("controller_id", "public_key", "private_key")), "it has an ID and keys of its own")
+    since = datetime.fromisoformat(await host.now())
+    confirmed = time.monotonic()
+    await primary.confirm("standby_replaced")
+    require(await until(added_again, 120), "each accessory has lost the key of the previous standby and got the new one", await controllers_since(before))
+    check(await until(lambda: judged(True, since), 120), "and the sensor has both back", found)
+    log(f"      after {time.monotonic() - confirmed:.0f} s")
+    check(await primary.issue("standby_replaced") is None, "the question is gone")
+    check(await until(all_shown, 30), "the standby's page lists all three again", await shown())
+    await operate(standby, 19.5, "locked", primary)
+    await operate(primary, 21.5, "unlocked", standby)
+
+    log("--- HomeKit: taking the labels off while the accessories are off")
+    since = await host.now()
+    await host.arun(f"docker stop {PREFIX}-accessories")
+    await label([])
+    await label_cellar([])
+
+    async def let_go():
+        entities, _, _ = await standby.registries()
+        return await entries(standby) == [] and not any(entry["platform"] == "homekit_controller" for entry in entities)
+
+    check(await until(let_go, 180, 5), "the standby's entries and entities are gone all the same", await entries(standby))
+
+    async def put_off():
+        logs = await host.logs("ha-primary", since)
+        return all(warning in logs for warning in OFF_WHEN_RELEASED)
+
+    check(await until(put_off, 60), "and the primary says that it cannot reach the accessories to remove the keys")
+    await coverage(primary, [LOCK, BUTTON, LEAK], 180, "after unlabeling the accessories")
+    since = await host.now()
+    await host.arun(f"docker start {PREFIX}-accessories")
+    back = time.monotonic()
+    # It may try once right before it has a connection again.
+    await controllers_become(alone, 2 * retry_after + 30, "the accessories are back, and the primary has removed the keys")
+    log(f"      after {time.monotonic() - back:.0f} s")
+    await operate(primary, 22.5, "locked")
+    await operate(primary, 20.5, "unlocked")
+    check("without being paired first" not in await host.logs("accessories", since), "the standby has not tried to connect again")
+    check(await entries(standby) == [], "and still has no HomeKit entry", await entries(standby))
+    # That is how Home Assistant ends when Lifeboat keeps it from contacting the accessory. It is not Lifeboat's error, so complaints() does not have it.
+    deletions = [record.splitlines() for record in split_records(await host.logs("ha-standby")) if "Error calling entry remove callback" in record]
+    ends = [lines[-1].split(":")[0] for lines in deletions]
+    check(ends == ["aiohomekit.exceptions.TransportNotSupportedError"] * 2, "Home Assistant deleted both entries without contacting the accessories", [(lines[0], lines[-1][:300]) for lines in deletions])
+
+    here, there = await host.logs("ha-primary"), await host.logs("ha-standby")
+    # Otherwise the next check would prove nothing.
+    check(all(stored["public_key"] in there for stored in identities), "the log of ha-standby has both public keys")
+    for service, logs in (("ha-primary", here), ("ha-standby", there)):
+        check(not any(stored["private_key"] in logs for stored in identities), f"neither private key is in the log of {service}")
+
+
 async def clock_offset(host: Host) -> timedelta:
     """How far the host's clock is ahead of this one."""
     before = datetime.now(UTC)
@@ -722,10 +1030,23 @@ def last_heartbeat(logs: str, before: datetime) -> datetime | None:
     return next((at for stamp in reversed(received) if (at := datetime.fromisoformat(stamp)) < before), None)
 
 
-def complaints(logs: str) -> list[str]:
-    """The log records in which Lifeboat warns, or in whose traceback it appears."""
-    records = re.split(r"(?m)^(?=\d{4}-\d\d-\d\d )", ANSI.sub("", logs))
-    return [record[:600] for record in records if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|custom_components/lifeboat", record) and not _expected(record)]
+def split_records(logs: str) -> list[str]:
+    """The records in a log of Home Assistant, each with its traceback."""
+    return re.split(r"(?m)^(?=\d{4}-\d\d-\d\d )", ANSI.sub("", logs))
+
+
+def complaints(logs: str, brought_about: tuple[str, ...] = ()) -> list[str]:
+    """The log records in which Lifeboat warns, or in whose traceback it appears. Each of the warnings that the test has brought about is let through once."""
+    found = [record for record in split_records(logs) if re.search(r"(WARNING|ERROR) .*\[custom_components\.lifeboat|custom_components/lifeboat", record) and not _expected(record)]
+    for warning in brought_about:
+        if (record := next((record for record in found if _is_warning(record, warning)), None)) is not None:
+            found.remove(record)
+    return [record[:600] for record in found]
+
+
+def _is_warning(record: str, text: str) -> bool:
+    """Whether a log record is a warning of Lifeboat's that says just this."""
+    return bool(re.fullmatch(rf"\S+ \S+ WARNING \(\w+\) \[custom_components\.lifeboat\.\w+\] {re.escape(text)}\s*", record))
 
 
 def _expected(record: str) -> bool:
@@ -784,8 +1105,7 @@ async def alerts(args: argparse.Namespace, primary: HomeAssistant, standby: Home
     await send_test_alert(primary, notifications)
 
     async def issue() -> dict | None:
-        issues = (await primary.ws("repairs/list_issues"))["issues"]
-        return next((found for found in issues if (found["domain"], found["issue_id"]) == ("lifeboat", "alert_not_ready")), None)
+        return await primary.issue("alert_not_ready")
 
     # The missing one first: a standby that gave up at the first failure would leave the phone without its message.
     await set_notify_actions(standby, [MISSING_ACTION, "notify.e2e"])
@@ -832,11 +1152,15 @@ async def pair_again_as_new(host: Host, primary: HomeAssistant, standby: HomeAss
 # The rig.
 
 
-def stage(directory: Path, host: Host, fast: bool, key: str | None) -> None:
+def stage(directory: Path, host: Host, fast: bool, key: str | None, homekit: bool) -> None:
     """Everything the host needs: compose file, configurations and the integration."""
     shutil.copy(Path(__file__).with_name("compose.yml"), directory)
     interface = re.search(r" dev (\S+)", host.run("ip route show default"))[1]
-    (directory / ".env").write_text(f"MATTER_IFACE={interface}\n" + ("COMPOSE_PROFILES=esphome\n" if key else ""))
+    profiles = [name for name, wanted in (("esphome", key), ("homekit", homekit)) if wanted]
+    (directory / ".env").write_text(f"MATTER_IFACE={interface}\n" + (f"COMPOSE_PROFILES={','.join(profiles)}\n" if profiles else ""))
+    if homekit:
+        (directory / "accessories").mkdir()
+        shutil.copy(Path(__file__).with_name("accessories.py"), directory / "accessories")
     if key:
         for number, (kind, port) in enumerate(ESPHOME_PORTS.items(), 1):
             device = directory / "esphome" / kind
@@ -1117,18 +1441,21 @@ async def scenario(args: argparse.Namespace, host: Host, tunnel: Tunnel, devices
 
     if key:
         await esphome_devices(host, primary, standby, notifications, key, page)
+    if args.homekit:
+        await homekit_accessories(args, host, primary, standby, notifications, page)
 
     log("--- Nothing left to complain about")
     for instance, service in ((primary, "ha-primary"), (standby, "ha-standby")):
         issues = [issue["issue_id"] for issue in (await instance.ws("repairs/list_issues"))["issues"] if issue["domain"] == "lifeboat"]
         check(issues == [], f"{instance.label}: no Lifeboat repair issues", issues)
         # The primary was killed and restarted, but none of that is an error of Lifeboat's.
-        errors = complaints(await host.logs(service))
+        errors = complaints(await host.logs(service), OFF_WHEN_RELEASED if args.homekit and instance is primary else ())
         check(errors == [], f"{instance.label}: Lifeboat logged no warnings or errors", errors[:3])
     check(len(complaints(UNEXPECTED)) == 1, "which a failure nobody asked for would have broken")
     # Every message of the whole run, so that one that came late, twice or out of turn is noticed wherever it came from.
     tests, outage = ["Lifeboat test alert"] * 3, ["Home is down", "Home is back"]
-    wanted = [[*tests, *first, DRY, "Home is back", *(outage if key else [])] for first in (("Home is down", WET), (WET, "Home is down"))]
+    later = [*(outage if key else []), *(["Home is down", CELLAR_WET, CELLAR_DRY, "Home is back"] if args.homekit else [])]
+    wanted = [[*tests, *first, DRY, "Home is back", *later] for first in (("Home is down", WET), (WET, "Home is down"))]
     check(notifications.titles() in wanted, f"the phone got {len(wanted[0])} messages in all, and these", notifications.titles())
 
 
@@ -1263,10 +1590,10 @@ class Page:
         check(await standby.state_is(LIGHT["entity_id"], "off", 15), "and off again")
 
 
-async def collect_logs(host: Host, notifications: Notifications, directory: Path, esphome: bool) -> None:
+async def collect_logs(host: Host, notifications: Notifications, directory: Path, esphome: bool, homekit: bool) -> None:
     log("Collecting the container logs")
     directory.mkdir(parents=True, exist_ok=True)
-    more = tuple(f"esphome-{kind}" for kind in ESPHOME_PORTS) if esphome else ()
+    more = (*(f"esphome-{kind}" for kind in ESPHOME_PORTS if esphome), *(["accessories"] if homekit else []))
     for service in ("ha-primary", "ha-standby", "matter-primary", "matter-standby", "light", "mosquitto", *more):
         with contextlib.suppress(Exception):
             (directory / f"{service}.log").write_text(await host.logs(service))
@@ -1285,14 +1612,14 @@ async def run(args: argparse.Namespace) -> None:
     host = Host(args.host)
     if args.clean:
         host.clean()
-    host.preflight(tuple(ESPHOME_PORTS.values()) if args.esphome else ())
+    host.preflight((*(ESPHOME_PORTS.values() if args.esphome else ()), *(ACCESSORY_PORTS if args.homekit else ())))
     # Made for this run alone, like the passwords.
     key = base64.b64encode(secrets.token_bytes(32)).decode() if args.esphome else None
     notifications = Notifications()
     stub_port = await notifications.start()
     tunnel = None
     with tempfile.TemporaryDirectory() as directory:
-        stage(Path(directory), host, args.fast, key)
+        stage(Path(directory), host, args.fast, key, args.homekit)
         host.claim()
         # From here on the host has something of this run's, so nothing may get between an interrupt and the cleanup.
         try:
@@ -1307,7 +1634,7 @@ async def run(args: argparse.Namespace) -> None:
         finally:
             try:
                 if args.logs:
-                    await collect_logs(host, notifications, args.logs, args.esphome)
+                    await collect_logs(host, notifications, args.logs, args.esphome, args.homekit)
             finally:
                 try:
                     remove_everything(host)
@@ -1321,6 +1648,7 @@ async def main() -> int:
     parser.add_argument("--host", default="cachy", help="SSH name of the Docker host")
     parser.add_argument("--fast", action="store_true", help="shortened timing constants")
     parser.add_argument("--esphome", action="store_true", help="also three ESPHome devices on the host platform")
+    parser.add_argument("--homekit", action="store_true", help="also two simulated HomeKit accessories")
     parser.add_argument("--clean", action="store_true", help="first remove what a killed run left behind")
     parser.add_argument("--screenshots", type=Path, metavar="DIR")
     parser.add_argument("--logs", type=Path, metavar="DIR")
