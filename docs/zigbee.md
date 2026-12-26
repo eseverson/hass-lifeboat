@@ -15,13 +15,13 @@ The copy includes the key of your Zigbee network and ZHA's options, such as the 
 
 If Zigbee devices already have the label from before Lifeboat supported them, updating Lifeboat on both servers is enough: it then copies the network and prepares the takeover by itself. If you do not want that, remove the label from these devices first.
 
-Update Home Assistant on the standby along with the main server. It cannot use a copy from a newer version of ZHA.
+Keep Home Assistant up to date on both servers, and [update the standby first](../README.md#updating). It cannot use a copy from a newer version of ZHA.
 
 Optionally, a [gate](zigbee-gate.md) in front of the radio makes sure that the two servers never use it at the same time.
 
 ## Test the takeover
 
-A Zigbee device counts as covered only after a takeover has worked for it, either in this test or in a real outage. Run the test once you have labeled your devices, and again after you change your quirks, the radio or its address.
+A Zigbee device counts as covered only after a takeover has worked for it, either in this test or in a real outage. Run the test once you have labeled your devices, and again after you change your quirks, the radio or its address. It is also a good idea after an update of Home Assistant on the standby, which can bring a new version of ZHA: Lifeboat does not ask for a new test then.
 
 On the main server, signed in as an administrator, run **Test Zigbee takeover** (`lifeboat.test_zigbee_takeover`) under **Settings > Tools > Actions**. The standby takes over the radio, checks the devices and gives the radio back. **Zigbee does not work on the main server in the meantime,** for up to 5 minutes plus the time that ZHA needs to start again. Do not reload or enable ZHA there yourself while the test is running. Nothing is switched, but you get an alert for each Zigbee safety sensor that is on. If a leak begins during the test, only the standby alerts you, and automations on the main server do not react to it. The response lists the labeled Zigbee devices, with a reason for any that did not work. It also has a `warning` if ZHA is not running again on the main server. Battery-powered devices sleep most of the time, so the test only checks that the standby has them.
 

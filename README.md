@@ -89,6 +89,16 @@ Sharing the first HomeKit accessory loads Home Assistant's Bluetooth and discove
 - **Alert:** on the main server, run **Send test alert** (`lifeboat.send_test_alert`) under **Settings > Tools > Actions**. Check that it arrives on your phone, tap it, and operate a device on the page. Repeat this whenever you change phones.
 - **Zigbee:** [test the takeover](docs/zigbee.md#test-the-takeover). Zigbee devices are not covered before that.
 
+## Updating
+
+Update the standby first, then the main server. This goes for both Home Assistant and Lifeboat: a newer standby can work with an older main server, but not always the other way around. In particular, the standby cannot use a copy of the Zigbee network from a newer version of ZHA.
+
+1. Update the standby while the main server is running, and wait until `sensor.lifeboat_coverage` on the main server shows your devices as covered again.
+2. Update the main server.
+3. If you have Zigbee devices, [test the takeover](docs/zigbee.md#test-the-takeover) again.
+
+The two servers do not need to run exactly the same version. Lifeboat reports under **Settings > System > Repairs** if the standby falls behind.
+
 ## Documentation
 
 - [Zigbee](docs/zigbee.md), and an optional [gate for the radio](docs/zigbee-gate.md)
