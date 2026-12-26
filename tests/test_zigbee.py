@@ -435,14 +435,34 @@ async def test_prepare_again_updates_data_and_options(hass: HomeAssistant, prima
     # What the standby has noted in the meantime. That a device has worked says nothing about another radio.
     await standby.runtime_data.async_set_zigbee(replace(standby.runtime_data.zigbee, proven={"aa:bb-1": 5.0}, losses=2, given_up=True))
     data = {**DATA, "device": {**DATA["device"], "path": "socket://192.0.2.10:6638"}}
-    changes = {"title": "Radio", "unique_id": None, "version": 6, "minor_version": 1, "data": data, "options": {}, "made": 1766588700.0}
+    changes = {"title": "Radio", "unique_id": None, "version": 5, "minor_version": 3, "data": data, "options": {}, "made": 1766588700.0}
     assert (await primary(prepare(tmp_path, **changes, token=pack(db(tmp_path / "primary", mark="newer")))))["success"]
     assert hass.config_entries.async_entries("zha") == [entry]
-    assert (entry.title, entry.unique_id, entry.version, entry.minor_version, entry.data, entry.options) == ("Radio", None, 6, 1, data, {})
+    assert (entry.title, entry.unique_id, entry.version, entry.minor_version, entry.data, entry.options) == ("Radio", None, 5, 3, data, {})
     assert entry.disabled_by is ConfigEntryDisabler.USER
     assert marker(database) == "newer"
     assert standby.runtime_data.zigbee == ZigbeeRecord(ENTRY_ID, 1766588700.0, {}, 2, True, [database.name])
     assert opened_sockets == []
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["the first copy", "a later one"])
+async def test_a_copy_with_an_entry_of_a_newer_zha_is_refused(hass: HomeAssistant, primary, standby: MockConfigEntry, database: Path, tmp_path: Path, prepared: bool) -> None:
+    """Home Assistant would not start ZHA with it. What there is stays."""
+    if prepared:
+        await primary(prepare(tmp_path))
+    record = standby.runtime_data.zigbee
+    error = (await primary(prepare(tmp_path, version=6, minor_version=1, made=9.0, token=pack(db(tmp_path / "primary", mark="newer")))))["error"]
+    assert (error["code"], error["message"]) == ("zigbee_failed", "The copy of the Zigbee network is from a newer ZHA: update Home Assistant on the standby")
+    assert standby.runtime_data.zigbee == record
+    assert [entry.version for entry in hass.config_entries.async_entries("zha")] == ([5] if prepared else [])
+    assert marker(database) == "new" if prepared else not database.exists()
+
+
+async def test_a_copy_is_unusable_after_a_downgrade_below_its_zha_entry(hass: HomeAssistant, primary, tmp_path: Path) -> None:
+    await primary(prepare(tmp_path))
+    assert await async_why_unusable(hass) is None
+    hass.config_entries.async_update_entry(hass.config_entries.async_get_entry(ENTRY_ID), version=6)
+    assert "newer ZHA" in await async_why_unusable(hass)
 
 
 @pytest.mark.parametrize("deleted", [False, True], ids=["still there", "deleted by hand"])

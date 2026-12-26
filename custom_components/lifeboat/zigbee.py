@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryDisabler, ConfigEntryState, UnknownEntry
+from homeassistant.config_entries import HANDLERS, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry, ConfigEntryDisabler, ConfigEntryState, UnknownEntry
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
@@ -576,8 +576,8 @@ def _likely_database(hass: HomeAssistant) -> Path:
     return _zhas_database(hass) or Path(hass.config.path(_USUAL))
 
 
-async def async_load_zha(hass: HomeAssistant, *, start: bool) -> tuple[Path, int]:
-    """Load ZHA, which may never have run here, and return where it keeps its database and the newest version of one that it can read. Raises ZigbeeFailed.
+async def async_load_zha(hass: HomeAssistant, *, start: bool) -> tuple[Path, int, int]:
+    """Load ZHA, which may never have run here, and return where it keeps its database, and the newest versions of a database and of an entry that it can read. Raises ZigbeeFailed.
 
     To be sure about the place, ZHA has to be started. That does not contact the radio, unless its entry is enabled: then it lasts until the radio answers.
     """
@@ -587,6 +587,7 @@ async def async_load_zha(hass: HomeAssistant, *, start: bool) -> tuple[Path, int
             integration = await async_get_integration_with_requirements(hass, ZHA)
             # This imports it in another thread. It takes seconds on a small computer, and Home Assistant would stand still for as long.
             await integration.async_get_component()
+            await integration.async_get_platform("config_flow")
             if start:
                 await async_wait_component(hass, ZHA)
         if start:
@@ -595,6 +596,8 @@ async def async_load_zha(hass: HomeAssistant, *, start: bool) -> tuple[Path, int
         from zigpy.appdb import DB_VERSION  # noqa: PLC0415
 
         database = _likely_database(hass)
+        # Home Assistant does not start an entry with a higher one. A higher minor version is fine.
+        newest_entry = HANDLERS[ZHA].VERSION
     except Exception as err:
         # Of any type: a later Home Assistant may keep these things elsewhere. In an outage, this is tried again and again.
         if not hass.data.get(_REPORTED):
@@ -604,7 +607,7 @@ async def async_load_zha(hass: HomeAssistant, *, start: bool) -> tuple[Path, int
     hass.data[_REPORTED] = False
     if not started:
         raise ZigbeeFailed(_NOT_STARTED)
-    return database, DB_VERSION
+    return database, DB_VERSION, newest_entry
 
 
 @callback
@@ -746,7 +749,9 @@ async def async_prepare(hass: HomeAssistant, watcher: Watcher, shared: SharedNet
     await _async_make_way(hass, watcher)
     # Already here, because to load ZHA can take minutes, or fail, which is then not the point.
     _unused_entry(hass)
-    database, newest = await async_load_zha(hass, start=True)
+    database, newest, newest_entry = await async_load_zha(hass, start=True)
+    if shared.version > newest_entry:
+        raise ZigbeeFailed(_TOO_NEW)
     async with _lock(hass):
         if hass.data.get(_RELEASES, 0) != releases:
             # The primary does one thing after the other, so it has given up on this copy, and nothing would delete it any more.
@@ -848,9 +853,13 @@ async def async_why_unusable(hass: HomeAssistant) -> str | None:
     There are two cases in which the answer cannot be relied on. As long as ZHA's component is not set up, as while Home Assistant starts, it is about the database in the usual place, but the YAML configuration may name another one. And if the user has set up a ZHA of their own with the file that was the copy, it is about the database of that.
     """
     try:
-        database, newest = await async_load_zha(hass, start=False)
+        database, newest, newest_entry = await async_load_zha(hass, start=False)
     except ZigbeeFailed as err:
         return str(err)
+    entry, _ = async_zha_entries(hass)
+    if entry is not None and entry.version > newest_entry:
+        # As after a downgrade of Home Assistant.
+        return _TOO_NEW
     async with _lock(hass):
         watcher = async_get_watcher(hass, starting=True)
         copies = _copies(hass, watcher) if watcher is not None and watcher.zigbee is not None else []

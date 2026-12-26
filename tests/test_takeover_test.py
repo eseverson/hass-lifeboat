@@ -426,7 +426,7 @@ async def test_proof_is_about_one_network_and_one_radio(scene: Scene, zigbee: Ne
     await zigbee.prove(zigbee.hall)
     match change:
         case None:
-            changes = {"options": {}, "title": "Radio", "version": 6}
+            changes = {"options": {}, "title": "Radio", "minor_version": 3}
         case "radio":
             changes = {"data": {**DATA, "device": {**DATA["device"], "path": "socket://192.0.2.10:6638"}}}
         case "network":
