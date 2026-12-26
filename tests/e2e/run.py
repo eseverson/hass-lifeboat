@@ -484,6 +484,9 @@ class HomeAssistant:
         url = f"{self.url}/api/config/config_entries/flow"
         async with self.session.post(url, headers=self._headers, json={"handler": handler}) as response:
             result = await response.json()
+        # From 2027.1 on, MQTT first asks how to connect.
+        if handler == "mqtt" and result["type"] == "menu":
+            steps = ({"next_step_id": "broker"}, *steps)
         for data in steps:
             async with self.session.post(f"{url}/{result['flow_id']}", headers=self._headers, json=data) as response:
                 result = await response.json()

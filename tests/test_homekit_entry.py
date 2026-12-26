@@ -796,14 +796,16 @@ async def test_the_test_changes_nothing(hass: HomeAssistant, accessory: FakeAcce
     await authorize(hass, accessory)
     entry = await adopt(accessory)
     written: list[Any] = []
-    set_characteristics = accessory.driver.set_characteristics
+    # HAP-python 6 answers a controller through the first of these, and version 5 through the second.
+    name = next(name for name in ("_set_characteristics_for_controller", "set_characteristics") if hasattr(accessory.driver, name))
+    set_characteristics = getattr(accessory.driver, name)
 
-    def note(query: dict[str, Any], client: Any) -> Any:
+    def note(query: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         # To subscribe to changes looks the same, but has no value.
         written.extend(item for item in query["characteristics"] if "value" in item)
-        return set_characteristics(query, client)
+        return set_characteristics(query, *args, **kwargs)
 
-    with patch.object(accessory.driver, "set_characteristics", note):
+    with patch.object(accessory.driver, name, note):
         before = dict(entry.data), pairing(hass, entry), accessory.controllers(), hass.states.async_all()
         assert (await ask(entry))["ok"]
         assert (dict(entry.data), pairing(hass, entry), accessory.controllers(), hass.states.async_all()) == before

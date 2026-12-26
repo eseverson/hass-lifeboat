@@ -9,7 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
@@ -194,6 +194,8 @@ async def main_server(scene: Scene, config_dir: str | None = None) -> AsyncItera
         async with async_test_home_assistant(config_dir=config_dir) as hass:
             # The real one registers something for the whole process, which works only once.
             mock_component(hass, "usb")
+            # From 2027.1 on, ZHA registers there for radios that are plugged in again.
+            hass.data["usb"] = Mock()
             entry = MockConfigEntry(domain="zha", entry_id=ENTRY_ID, title="SLZB-06M", unique_id="epid=aa:bb", data=DATA, options=OPTIONS, version=5, minor_version=2)
             lifeboat = MockConfigEntry(domain="lifeboat", data={"role": "primary", "label": "critical"})
             for added in (entry, lifeboat):
