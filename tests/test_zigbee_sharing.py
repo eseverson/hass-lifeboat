@@ -1232,6 +1232,8 @@ async def radio(house: Household, zigbee: Zigbee) -> AsyncIterator[Stage]:
     ):
         await house.start()
         await until(lambda: stage.steps.count("coverage") == 2)
+        # The answer to the second one can still be on its way.
+        await until(lambda: all(device["tested"] for device in house.entry.runtime_data.coverage.devices))
         yield stage
 
 
