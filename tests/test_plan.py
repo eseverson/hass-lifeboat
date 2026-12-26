@@ -12,7 +12,7 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.homekit import REASON_TRANSPORT
 from custom_components.lifeboat.matter import Pairings
-from custom_components.lifeboat.plan import KEPT_NOT_RUNNING, Adopted, Changes, Kind, SlotDecision, Target, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots, why_kept
+from custom_components.lifeboat.plan import KEPT_DISABLED, KEPT_NOT_RUNNING, Adopted, Changes, Kind, SlotDecision, Target, choose_label, diff, find_label, find_pairing, is_labeled, may_remove, slots, why_kept
 
 from .home import Home
 
@@ -447,9 +447,27 @@ def test_an_ignored_discovery_does_not_count_as_an_entry(home: Home) -> None:
     assert why_kept(home.hass, Kind.HOMEKIT, "gone") is None
 
 
-def test_a_disabled_integration_releases_nothing(home: Home) -> None:
-    home.entry("homekit_controller", disabled_by=ConfigEntryDisabler.USER)
-    assert why_kept(home.hass, Kind.HOMEKIT, "gone") == KEPT_NOT_RUNNING
+@pytest.mark.parametrize("disabled_by", [ConfigEntryDisabler.USER, None], ids=["disabled", "not loaded"])
+def test_only_the_entry_of_an_accessory_says_anything_about_it(home: Home, disabled_by: ConfigEntryDisabler | None) -> None:
+    """One whose entry was deleted is gone, whatever the others do. One whose entry only does not run is still there."""
+    home.entry("homekit_controller", disabled_by=disabled_by)
+    device = home.device("homekit_controller", "thermostat")
+    assert why_kept(home.hass, Kind.HOMEKIT, "gone") is None
+    assert why_kept(home.hass, Kind.HOMEKIT, device) == KEPT_NOT_RUNNING
+    another = MockConfigEntry(domain="homekit_controller")
+    another.add_to_hass(home.hass)
+    another.mock_state(home.hass, ConfigEntryState.LOADED)
+    home.devices.async_update_device(device, disabled_by=dr.DeviceEntryDisabler.USER)
+    assert why_kept(home.hass, Kind.HOMEKIT, device) == KEPT_DISABLED
+    another.mock_state(home.hass, ConfigEntryState.NOT_LOADED)
+
+
+@pytest.mark.parametrize("kind", [Kind.MATTER, Kind.MQTT, Kind.WLED, Kind.ESPHOME, Kind.ZHA])
+def test_a_device_of_any_other_kind_is_kept_while_nothing_runs(home: Home, kind: Kind) -> None:
+    """Even if it is gone: removing an integration removes its devices, and that is no wish to unpair them."""
+    assert why_kept(home.hass, kind, "gone") == KEPT_NOT_RUNNING
+    home.entry(kind)
+    assert why_kept(home.hass, kind, "gone") == KEPT_NOT_RUNNING
 
 
 def test_mqtt_entity_without_a_device(home: Home) -> None:

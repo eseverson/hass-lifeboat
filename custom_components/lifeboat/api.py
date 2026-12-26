@@ -1,5 +1,6 @@
 """The commands the primary sends to the standby."""
 
+import asyncio
 import re
 from time import time as wall_time
 from typing import Any
@@ -413,8 +414,8 @@ async def ws_describe(hass: HomeAssistant, connection: websocket_api.ActiveConne
     except (KeyError, TypeError, vol.Invalid):
         # It could be about any of them.
         return
-    await async_release_others(hass, watcher, held, wanted)
-    await async_release_other_accessories(hass, held, wanted)
+    # Both at once, so that each takes its turn now. What the primary asks for after this description is not in it, and then has to wait behind them.
+    await asyncio.gather(async_release_others(hass, watcher, held, wanted), async_release_other_accessories(hass, held, wanted))
 
 
 @websocket_api.websocket_command(

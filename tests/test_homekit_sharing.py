@@ -768,6 +768,27 @@ async def test_the_standby_does_not_let_go(house: Household, homekit: HomeKit, h
     assert (homekit.entries, house.keeper.problems) == ({}, {})
 
 
+async def test_an_older_standby_does_not_let_go(house: Household, homekit: HomeKit, hass_storage: dict[str, Any]) -> None:
+    """As after a downgrade there. It says yes to everything that it did not set up, and keeps the entry."""
+    thermostat = await homekit.add()
+    await house.start()
+    greeting = house.server.replies["lifeboat/hello"]
+    house.server.replies |= {"lifeboat/hello": {key: value for key, value in greeting.items() if not key.startswith("homekit")}, "lifeboat/release_entry": {}}
+    await house.reconnect()
+    house.label(thermostat, False)
+    await house.keeper.reconcile()
+    # It loses its access all the same.
+    assert homekit.knows_standby(thermostat) is None
+    assert house.keeper.adopted == {thermostat: finished(releasing=True)}
+    assert stored(hass_storage) == {thermostat: (["e-1"], STANDBY, True)}
+    assert house.keeper.problems == {thermostat: REASON_UPDATE}
+
+    house.server.replies |= {"lifeboat/hello": greeting, "lifeboat/release_entry": homekit.release}
+    await house.reconnect()
+    await until(lambda: house.keeper.adopted == {})
+    assert (homekit.entries, house.keeper.problems) == ({}, {})
+
+
 @pytest.mark.parametrize("is_connected_to_standby", [True, False])
 async def test_neither_the_standby_nor_the_accessory_lets_go(house: Household, homekit: HomeKit, is_connected_to_standby: bool) -> None:
     """The user hears about the accessory: the standby still has access to it, and only the user can turn it on."""
@@ -894,15 +915,16 @@ async def test_releases_of_other_kinds_are_left_to_them(house: Household, homeki
     assert house.keeper.adopted == records
 
 
-@pytest.mark.parametrize("others", ["none", "one that runs", "one that is ignored"])
+@pytest.mark.parametrize("others", ["none", "one that runs", "one that is ignored", "one that is disabled", "one that is not loaded"])
 @pytest.mark.parametrize("is_off", [False, True])
 async def test_deleting_the_accessory_here(house: Household, homekit: HomeKit, others: str, is_off: bool) -> None:
     """The accessory forgets everybody together with its last admin. If it is off, this server cannot remove anything from it any more."""
     thermostat = await homekit.add()
     if others == "one that runs":
         await homekit.add(labeled=False)
-    elif others == "one that is ignored":
-        MockConfigEntry(domain="homekit_controller", unique_id="ignored", source=SOURCE_IGNORE).add_to_hass(house.hass)
+    elif others != "none":
+        changes = {"one that is ignored": {"source": SOURCE_IGNORE}, "one that is disabled": {"disabled_by": ConfigEntryDisabler.USER}, "one that is not loaded": {}}[others]
+        MockConfigEntry(domain="homekit_controller", unique_id="another", **changes).add_to_hass(house.hass)
     await house.start()
     if is_off:
         await homekit.turn_off(thermostat)
@@ -1573,12 +1595,13 @@ async def test_a_disabled_accessory_is_still_wanted_from_a_replaced_standby(hous
     assert house.sent("describe")[-1] == {"devices": [], "held": [], "wanted": [entry.data["AccessoryPairingID"].lower()]}
 
 
-async def test_a_standby_that_reports_no_identity_is_not_another_one(house: Household, homekit: HomeKit) -> None:
-    """As after a rollback there. The key can be removed without the standby saying anything."""
+@pytest.mark.parametrize("error", [None, "The disk is full"], ids=["an older version", "it says why"])
+async def test_a_standby_that_reports_no_identity_is_not_another_one(house: Household, homekit: HomeKit, error: str | None) -> None:
+    """The key can be removed without the standby saying who it is. But an older version does not let go of the accessory, so that waits for the update."""
     first, second = await homekit.add(), await homekit.add()
     await house.start()
     records = dict(house.keeper.adopted)
-    house.hello(homekit_controller=None, homekit_key=None)
+    house.hello(homekit_controller=None, homekit_key=None, homekit_error=error)
     await house.reconnect()
     await house.keeper.reconcile()
     assert [house.keeper.homekit_mismatch(device_id) for device_id in (first, second)] == [None, None]
@@ -1587,7 +1610,8 @@ async def test_a_standby_that_reports_no_identity_is_not_another_one(house: Hous
     house.label(first, False)
     await house.keeper.reconcile()
     assert (homekit.knows_standby(first), homekit.knows_standby(second)) == (None, "regular")
-    assert house.keeper.adopted == {second: records[second]}
+    left = {} if error else {first: dataclasses.replace(records[first], releasing=True)}
+    assert house.keeper.adopted == {second: records[second], **left}
 
 
 async def test_an_identity_that_turns_out_to_be_another_one(house: Household, homekit: HomeKit) -> None:

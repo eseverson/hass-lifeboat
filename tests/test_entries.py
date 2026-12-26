@@ -16,7 +16,10 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.const import REASON_UPDATE
+from custom_components.lifeboat.entries import _lock as entries_lock
 from custom_components.lifeboat.entries import async_shared_entry
+from custom_components.lifeboat.homekit_entry import _ENTRY_LOCK
+from custom_components.lifeboat.homekit_entry import _lock as homekit_lock
 
 from .conftest import HELLO
 from .fake_devices import NEW_PSK, NOISE_PSK, ESPHomeNetwork, FakeESPHome, WLEDNetwork, set_up_by_user
@@ -679,6 +682,22 @@ async def test_an_entry_the_primary_does_not_know_is_deleted(hass: HomeAssistant
     assert await left(wanted=[None]) == everything
     assert await left(**held) == {users.entry_id, desk}
     assert await left() == {users.entry_id}
+
+
+@pytest.mark.parametrize("held_up_by", [entries_lock, lambda hass: homekit_lock(hass, _ENTRY_LOCK)], ids=["another device", "a HomeKit accessory"])
+@pytest.mark.parametrize("was_there", [True, False])
+async def test_a_device_shared_after_a_description_stays(hass: HomeAssistant, primary, wled: WLEDNetwork, held_up_by: Callable[[HomeAssistant], asyncio.Lock], was_there: bool, hass_storage: dict[str, Any]) -> None:
+    """The standby answers before it cleans up, and the primary goes on. What it shares after that is not in the description."""
+    wled.devices["shelf.test"] = "aabbccddeeff"
+    if was_there:
+        await primary(SHELF)
+    async with held_up_by(hass):
+        assert (await primary("lifeboat/describe", devices=[]))["success"]
+        adopting = asyncio.ensure_future(primary(SHELF))
+        await asyncio.sleep(0.05)
+    entry_id = (await adopting)["result"]["entry_id"]
+    await settle(hass)
+    assert [entry.entry_id for entry in hass.config_entries.async_entries("wled")] == created(hass_storage) == [entry_id]
 
 
 # Whether it would work in an outage.

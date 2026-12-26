@@ -39,6 +39,7 @@ from .plan import (
     KEPT_DISABLED,
     KEPT_LABEL_CHANGED,
     KEPT_NO_LABEL,
+    KEPT_NOT_RUNNING,
     REASON_UNREADABLE,
     Adopted,
     Changes,
@@ -421,8 +422,8 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
         kept = {device_id: unsupported.get(device_id) or KEPT_DISABLED for device_id in changes.release if device_id not in (*begun, *harmful, *unlabeled)}
         kept |= {device_id: reason for device_id in unlabeled if (reason := why_kept(self.hass, self.adopted[device_id].kind, device_id, self._carriers.get(device_id, [])))}
         release = [device_id for device_id in unlabeled if device_id not in kept]
-        entries = self.hass.config_entries
-        if any(not entries.async_loaded_entries(kind) and entries.async_entries(kind, include_ignore=False, include_disabled=False) for kind in {self.adopted[device_id].kind for device_id in unlabeled}):
+        waiting = {self.adopted[device_id].kind for device_id in unlabeled if kept.get(device_id) == KEPT_NOT_RUNNING}
+        if any(self.hass.config_entries.async_entries(kind, include_ignore=False, include_disabled=False) for kind in waiting):
             # The integration will be back, and nothing says when.
             self._follow_up()
         # What cannot be read may lack the label too.

@@ -28,8 +28,9 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.lifeboat.const import DOMAIN, REASON_NO_ANSWER
 from custom_components.lifeboat.entries import REASON_IGNORED
+from custom_components.lifeboat.entries import _lock as entries_lock
 from custom_components.lifeboat.homekit import REASON_OWN_ENTRY, HomeKitFailed, SharedAccessory
-from custom_components.lifeboat.homekit_entry import _CONTROLLER, Controller, async_answers, async_controller, async_is_ours, async_release_accessory, async_release_other_accessories, async_set_up_accessory
+from custom_components.lifeboat.homekit_entry import _CONTROLLER, _ENTRY_LOCK, Controller, _lock, async_answers, async_controller, async_is_ours, async_release_accessory, async_release_other_accessories, async_set_up_accessory
 
 from .conftest import HELLO
 from .fake_accessory import PRIVATE_KEY, FakeAccessory, is_connected, set_up_entry
@@ -581,6 +582,34 @@ async def test_describing_deletes_what_is_neither_held_nor_wanted(hass: HomeAssi
     assert await left(held=[record]) == {users, first}
     assert await left() == {users}
     assert list(theirs.controllers().values()) == ["admin"]
+
+
+async def test_an_accessory_shared_after_a_description_stays(hass: HomeAssistant, primary, accessories, adopt) -> None:
+    """The standby answers before it cleans up, and the primary goes on. What it shares after that is not in the description."""
+    old, new = await accessories(), await accessories()
+    for accessory in (old, new):
+        accessory.pair()
+        await authorize(hass, accessory)
+    await adopt(old)
+    # As while a WLED device is being set up.
+    async with entries_lock(hass):
+        assert (await primary("lifeboat/describe", devices=[]))["success"]
+        entry = await adopt(new)
+    await settle(hass)
+    assert hass.config_entries.async_entries("homekit_controller") == [entry]
+
+
+async def test_an_accessory_asked_for_before_a_description_is_judged_by_it(hass: HomeAssistant, primary, accessory: FakeAccessory) -> None:
+    """The primary has given up on it, and has the label taken off meanwhile. The standby creates the entry only now, because it was busy with another accessory."""
+    controller = await authorize(hass, accessory)
+    async with _lock(hass, _ENTRY_LOCK):
+        adopting = hass.async_create_background_task(async_set_up_accessory(hass, shared(accessory), controller.controller_id), "adopting")
+        assert (await primary("lifeboat/describe", devices=[]))["success"]
+        assert hass.config_entries.async_entries("homekit_controller") == []
+    entry = await adopting
+    await settle(hass)
+    assert entry.unique_id == accessory.driver.state.mac.lower()
+    assert hass.config_entries.async_entries("homekit_controller") == []
 
 
 async def test_a_deletion_that_fails_does_not_keep_the_others(hass: HomeAssistant, accessories, adopt, caplog: pytest.LogCaptureFixture) -> None:

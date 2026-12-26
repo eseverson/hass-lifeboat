@@ -170,6 +170,9 @@ class HomeKitSharing(ABC):
         if not self.link.connected:
             # Connecting starts another run.
             return Refused(REASON_NOT_CONNECTED)
+        if self.link.info.homekit_controller is None and self.link.info.homekit_error is None:
+            # An older version, as after a downgrade. It would say yes and keep the entry, because it does not know that Lifeboat has created that. After the update, connecting starts another run.
+            return Refused(REASON_UPDATE)
         try:
             await self._call_entry("lifeboat/release_entry", RELEASE_TIMEOUT, entry_id=held.standby_ref[0])
         except (Refused, StandbyUnavailable, StandbyError) as err:

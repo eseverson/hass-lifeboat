@@ -216,14 +216,14 @@ def find_missing(hass: HomeAssistant, carriers: Iterable[str]) -> set[str]:
 
 
 def why_kept(hass: HomeAssistant, kind: Kind, device_id: str, carriers: Iterable[str] = ()) -> str | None:
-    """Why a missing label does not mean that somebody took it off, given what used to have it. None if it does. Disabling an integration disables its devices and removing it removes them, and neither is a wish to unpair them. HomeKit is different: each accessory is an entry of its own, which unpairs it when it is deleted. So without any entry the user has deleted them all. An accessory that could be reached then has forgotten the standby too, and from any other this server can no longer remove it."""
-    entries = hass.config_entries
-    if not entries.async_loaded_entries(kind) and (kind is not Kind.HOMEKIT or entries.async_entries(kind, include_ignore=False)):
-        return KEPT_NOT_RUNNING
+    """Why a missing label does not mean that somebody took it off, given what used to have it. None if it does. Disabling an integration disables its devices and removing it removes them, and neither is a wish to unpair them. HomeKit is different: each accessory is an entry of its own, which unpairs it when it is deleted. So one that is gone was deleted by the user, whatever the others do. If it could be reached then, it has forgotten the standby too, and from any other this server can no longer remove it."""
     entry = er.async_get(hass).async_get(device_id) or dr.async_get(hass).async_get(device_id)
+    is_running = bool(hass.config_entries.async_loaded_entries(kind))
     # Gone as a whole.
-    if entry is None:
+    if entry is None and (is_running or kind is Kind.HOMEKIT):
         return None
+    if not is_running:
+        return KEPT_NOT_RUNNING
     if entry.disabled:
         return KEPT_DISABLED
     return REASON_PART_MISSING if find_missing(hass, carriers) else None
