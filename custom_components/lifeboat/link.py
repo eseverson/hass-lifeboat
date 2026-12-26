@@ -83,6 +83,9 @@ class HelloInfo:
     homekit_key: str | None = None
     # Why it has neither, for the user. An older version does not say it.
     homekit_error: str | None = None
+    # An older version says neither.
+    ha_version: str | None = None
+    lifeboat_version: str | None = None
 
     @classmethod
     def from_reply(cls, reply: Mapping[str, Any]) -> Self:

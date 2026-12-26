@@ -19,6 +19,7 @@ from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_acti
 from .link import StandbyLink
 from .radio import Radio
 from .updates import async_withhold_updates
+from .versions import Versions, versions_store
 from .watch import LifeboatConfigEntry, Watcher, async_get_watcher, standby_store
 from .zigbee import ZigbeeFailed, async_release_network
 
@@ -97,6 +98,7 @@ async def _async_setup_primary(hass: HomeAssistant, entry: PrimaryConfigEntry) -
     entry.async_on_unload(hass.async_add_shutdown_job(HassJob(primary.stop, f"{DOMAIN} goodbye")))
     await primary.coverage.async_start()
     await primary.keeper.async_start()
+    await Versions(hass, entry, link).async_start()
     await hass.config_entries.async_forward_entry_setups(entry, PRIMARY_PLATFORMS)
     await link.start()
     return True
@@ -135,6 +137,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | P
         # The role clears its own issues when unloaded.
         await keeper_store(hass).async_remove()
         await coverage_store(hass).async_remove()
+        await versions_store(hass).async_remove()
         return
     ir.async_delete_issue(hass, DOMAIN, NO_ACTIONS_ISSUE)
     await _async_release_network(hass, entry)

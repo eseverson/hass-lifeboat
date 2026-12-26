@@ -1,5 +1,6 @@
 """Constants for Lifeboat."""
 
+from datetime import timedelta
 from typing import Final
 
 DOMAIN: Final = "lifeboat"
@@ -94,6 +95,10 @@ REASON_NO_COPY: Final = "The standby has no usable copy of the Zigbee network"
 
 # How long the standby has to find the same thing wrong with its alerts until the user is told, in seconds. Right after its start, the action of a phone can still be missing.
 ALERT_REPORTED_AFTER: Final = 900
+
+# How long Home Assistant on the standby has to be a release behind until the user is told, in seconds, and how often to look.
+HA_BEHIND_REPORTED_AFTER: Final = 1209600
+VERSIONS_INTERVAL: Final = timedelta(hours=1)
 
 # In seconds.
 EVALUATE_INTERVAL: Final = 15

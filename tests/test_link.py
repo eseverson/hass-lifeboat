@@ -17,7 +17,7 @@ from pytest_homeassistant.common import MockConfigEntry, MockUser, async_fire_ti
 from custom_components.lifeboat.const import DOMAIN
 from custom_components.lifeboat.link import HelloInfo, StandbyError, StandbyLink, StandbyUnavailable
 
-from .fake_standby import TOKEN, FakeStandby, Pauses, until
+from .fake_standby import HA_VERSION, LIFEBOAT_VERSION, TOKEN, FakeStandby, Pauses, until
 
 
 async def set_up(hass: HomeAssistant, entry: MockConfigEntry) -> StandbyLink:
@@ -59,7 +59,7 @@ async def test_hello_then_a_heartbeat_every_30_s(link: StandbyLink, server: Fake
     del hello["id"]
     assert hello == {"type": "lifeboat/hello", "protocol": 1, "primary_name": "noir", "primary_host": "primary.test", "primary_port": 8123, "router_host": "router.test"}
     assert link.connected
-    assert link.info == HelloInfo(protocol=1, matter_fabric="0000000000000ABC", matter_label="Lifeboat")
+    assert link.info == HelloInfo(protocol=1, matter_fabric="0000000000000ABC", matter_label="Lifeboat", ha_version=HA_VERSION, lifeboat_version=LIFEBOAT_VERSION)
     for count in (2, 3):
         await pauses.end()
         await until(lambda: server.types().count("heartbeat") == count)
@@ -73,7 +73,7 @@ async def test_optional_fields_of_hello_have_defaults(hass: HomeAssistant, prima
     hass.config_entries.async_update_entry(primary_entry, data={**primary_entry.data, "router_host": ""})
     link = await set_up(hass, primary_entry)
     await until(lambda: link.connected)
-    assert link.info == HelloInfo(protocol=1, matter_fabric=None, matter_label=None, homekit_controller=None, homekit_key=None, homekit_error=None)
+    assert link.info == HelloInfo(protocol=1, matter_fabric=None, matter_label=None, homekit_controller=None, homekit_key=None, homekit_error=None, ha_version=None, lifeboat_version=None)
     assert "router_host" not in server.received[0]
 
 

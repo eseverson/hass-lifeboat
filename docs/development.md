@@ -12,3 +12,5 @@ The end-to-end test runs two complete Home Assistant installations with simulate
 ```sh
 uv run --no-project --with aiohttp --with aiomqtt tests/e2e/run.py --host my-docker-host --fast
 ```
+
+Give each release a new version in `custom_components/lifeboat/manifest.json` and `pyproject.toml`, then run `uv lock`. The main server compares its version with the standby's to tell the user when the standby is out of date.

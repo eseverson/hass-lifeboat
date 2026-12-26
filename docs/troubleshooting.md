@@ -10,6 +10,8 @@
 | `mirrored` | MQTT | The standby has the state of the device from the broker. |
 | `prepared` | Zigbee | A [takeover](zigbee.md#test-the-takeover) has worked for the device. |
 
+`standby_home_assistant` and `standby_lifeboat` are the versions that the standby runs.
+
 The check only reads from your devices and never operates them.
 
 ## Repair issues
@@ -22,6 +24,8 @@ Lifeboat reports problems under **Settings > System > Repairs** on the main serv
 | The standby cannot be reached | Check that the standby and its Lifeboat integration are running. If Home Assistant also asks you to sign in to the standby again, enter a new token. Appears after 10 minutes. |
 | Outage alerts may not work | Correct the setting named in the issue. Appears after 15 minutes. If you ignore the issue, new problems stay hidden until all are corrected or the main server restarts. |
 | The standby runs an incompatible version | Update the older of the two Lifeboat installations. Outages are still detected. |
+| Home Assistant on the standby is out of date | Update it. Appears when the standby has been at least one monthly release behind the main server for 14 days. |
+| Lifeboat on the standby is out of date | Update it, then restart the standby. |
 | *Device* may not work from the standby | Follow the reason given in the issue. Appears when a device that was covered has not been for 15 minutes. |
 | The label "critical" does not exist | Create it again and label your devices. Nothing is unpaired in the meantime. |
 | Some shared devices do not have the new label | Label them, or confirm that they should be unpaired. |

@@ -1,13 +1,17 @@
 """A standby's WebSocket API and a pause the tests control."""
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
+from homeassistant.const import __version__ as HA_VERSION
 
 TOKEN = "s3cret-long-lived-token"
+LIFEBOAT_VERSION = json.loads((Path(__file__).parent.parent / "custom_components/lifeboat/manifest.json").read_text())["version"]
 
 
 class FakeStandby:
@@ -19,7 +23,9 @@ class FakeStandby:
         self.received: list[dict[str, Any]] = []
         self.connections = 0
         # Replies by command type: a result dict, an error code, None for no reply at all, a future with one of these for later, or a function that takes the message and returns one of all these.
-        self.replies: dict[str, dict[str, Any] | str | Awaitable[Any] | Callable[[dict[str, Any]], Any] | None] = {"lifeboat/hello": {"protocol": 1, "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "added_later": 1}}
+        self.replies: dict[str, dict[str, Any] | str | Awaitable[Any] | Callable[[dict[str, Any]], Any] | None] = {
+            "lifeboat/hello": {"protocol": 1, "matter_fabric": "0000000000000ABC", "matter_label": "Lifeboat", "ha_version": HA_VERSION, "lifeboat_version": LIFEBOAT_VERSION, "added_later": 1}
+        }
         self.silent_auth = False
         self._sockets: list[web.WebSocketResponse] = []
         self._late: set[asyncio.Task[None]] = set()

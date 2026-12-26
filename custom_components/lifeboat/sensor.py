@@ -42,7 +42,11 @@ class CoverageSensor(SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         if self._coverage.devices is None:
             return {}
-        return {"total": len(self._coverage.devices), "devices": self._coverage.devices}
+        attributes = {"total": len(self._coverage.devices), "devices": self._coverage.devices}
+        if (info := self._coverage.link.info) is not None:
+            attributes |= {"standby_home_assistant": info.ha_version, "standby_lifeboat": info.lifeboat_version}
+        return attributes
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(self._coverage.async_listen(self.async_write_ha_state))
+        self.async_on_remove(self._coverage.link.on_connected(self.async_write_ha_state))

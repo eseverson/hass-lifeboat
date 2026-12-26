@@ -171,7 +171,8 @@ async def test_an_identity_that_cannot_be_stored_is_not_used(hass: HomeAssistant
     with patch("homeassistant.helpers.storage._FileStoreIO.async_write", side_effect=WriteError("No space left on device")):
         with pytest.raises(HomeKitFailed):
             await async_controller(hass)
-        assert (await primary(HELLO))["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None, "homekit_controller": None, "homekit_key": None, "homekit_error": "The standby has no key for HomeKit accessories: it could not be stored"}
+        result = (await primary(HELLO))["result"]
+        assert (result["protocol"], result["homekit_controller"], result["homekit_key"], result["homekit_error"]) == (1, None, None, "The standby has no key for HomeKit accessories: it could not be stored")
     assert (await primary(HELLO))["result"]["homekit_controller"] == hass_storage[STORE]["data"]["controller_id"]
 
 

@@ -11,12 +11,14 @@ from homeassistant.components.lock import CONF_DEFAULT_CODE
 from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import CoreState, HomeAssistant, State, callback, split_entity_id
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
+from homeassistant.loader import async_get_integration
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DASHBOARD_PATH, PROTOCOL, REASON_NO_ANSWER, REASON_NO_COPY, REASON_NO_MATTER, REASON_NO_RADIO, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR, ZIGBEE_TEST_STANDBY_LIMIT
+from .const import DASHBOARD_PATH, DOMAIN, PROTOCOL, REASON_NO_ANSWER, REASON_NO_COPY, REASON_NO_MATTER, REASON_NO_RADIO, REASON_STARTING, REASON_UPDATE, ZIGBEE_PROVEN_FOR, ZIGBEE_TEST_STANDBY_LIMIT
 from .entries import REASON_OWN_KEY, EntryFailed, SharedEntry, async_has_set_key, async_release, async_release_others, async_set_up
 from .homekit import HomeKitFailed, SharedAccessory
 from .homekit_entry import async_answers, async_controller, async_release_accessory, async_release_other_accessories, async_set_up_accessory
@@ -108,7 +110,8 @@ async def ws_hello(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         # Everything else works without it. The primary tells the user, who would otherwise be told to update Lifeboat.
         error = str(err)
     homekit = {"homekit_controller": controller and controller.controller_id, "homekit_key": controller and controller.public_key, "homekit_error": error}
-    connection.send_result(msg["id"], {"protocol": PROTOCOL, "matter_fabric": fabric, "matter_label": label, **homekit})
+    versions = {"ha_version": HA_VERSION, "lifeboat_version": str((await async_get_integration(hass, DOMAIN)).version)}
+    connection.send_result(msg["id"], {"protocol": PROTOCOL, "matter_fabric": fabric, "matter_label": label, **homekit, **versions})
 
 
 @websocket_api.websocket_command(_schema({vol.Required("type"): "lifeboat/heartbeat"}))

@@ -26,7 +26,7 @@ from custom_components.lifeboat.homekit_entry import async_controller
 
 from .conftest import HELLO
 from .fake_matter import CODE, FakeDevice, FakeMatterClient, FakeMatterHelpers, FakeNode
-from .fake_standby import until
+from .fake_standby import HA_VERSION, LIFEBOAT_VERSION, until
 from .home import Home
 
 STORE = "lifeboat.standby"
@@ -70,7 +70,8 @@ async def test_hello(hass: HomeAssistant, primary) -> None:
     reply = await primary(HELLO)
     assert reply["success"]
     controller = await async_controller(hass)
-    assert reply["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None, "homekit_controller": controller.controller_id, "homekit_key": controller.public_key, "homekit_error": None}
+    identity = {"homekit_controller": controller.controller_id, "homekit_key": controller.public_key, "homekit_error": None}
+    assert reply["result"] == {"protocol": 1, "matter_fabric": None, "matter_label": None, **identity, "ha_version": HA_VERSION, "lifeboat_version": LIFEBOAT_VERSION}
 
 
 async def test_hello_says_why_there_is_no_identity(hass: HomeAssistant, primary) -> None:

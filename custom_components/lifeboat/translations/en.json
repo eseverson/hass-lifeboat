@@ -125,6 +125,14 @@
       "title": "The standby runs an incompatible version",
       "description": "The two instances run incompatible versions of Lifeboat. Outages are still detected, but nothing else is kept up to date. Update the older one."
     },
+    "standby_home_assistant_outdated": {
+      "title": "Home Assistant on the standby is out of date",
+      "description": "The standby runs Home Assistant {standby}, and this server {primary}. An outdated standby may not be able to control your devices in an outage: for example, it cannot use a copy of the Zigbee network from a newer version of ZHA. Update Home Assistant on the standby."
+    },
+    "standby_lifeboat_outdated": {
+      "title": "Lifeboat on the standby is out of date",
+      "description": "The standby runs Lifeboat {standby}, and this server {primary}. Update Lifeboat on the standby and restart it."
+    },
     "coverage_lost": {
       "title": "{device} may not work from the standby",
       "description": "Lifeboat checks every day whether the standby could control the labeled devices in an outage. {device} passed that check before, but is not covered any more: {reason}.\n\nFor a Zigbee device, the standby has to have two things:\n- A copy of the Zigbee network that is less than 3 hours old. This server sends one every hour while ZHA, its Zigbee integration, is running and the standby is connected.\n- Proof that it can reach the device with the Zigbee radio, from an outage or from the takeover test in the last 90 days. To run the test, open Settings > Tools > Actions on this server and choose \"Test Zigbee takeover\". Zigbee devices do not work here for up to 5 minutes meanwhile.\n\nThis message goes away once {device} is covered again, or no longer has the label."
