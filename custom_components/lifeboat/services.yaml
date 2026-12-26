@@ -4,7 +4,9 @@ remove_orphaned_pairing:
       required: true
       selector:
         device:
-          integration: matter
+          filter:
+            - integration: matter
+            - integration: homekit_controller
 retry_zigbee_takeover:
 send_test_alert:
 test_zigbee_takeover:

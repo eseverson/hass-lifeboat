@@ -190,8 +190,8 @@
       "fix_flow": {
         "step": {
           "confirm": {
-            "title": "Pair these devices with the new standby?",
-            "description": "The standby has a new Matter identity, as after a reinstallation. The pairings of the previous one are still on these devices: {devices}.\n\nIf you confirm, Lifeboat removes the previous standby's pairing from each of them and pairs those that have the label with the new one. The previous standby can then no longer control them.\n\nIf the previous standby will be back, do not confirm. Until one of the two happens, no Matter device is paired or unpaired."
+            "title": "Share these devices with the new standby?",
+            "description": "The standby has a new identity, as after a reinstallation. The keys or pairings of the previous one are still on these devices: {devices}.\n\nIf you confirm, Lifeboat removes them and shares the devices that have the label with the new standby. The previous one can then no longer control them.\n\nIf the previous standby will be back, do not confirm. Until one of the two happens, none of these devices is shared or taken back."
           }
         },
         "abort": {
@@ -233,11 +233,11 @@
   "services": {
     "remove_orphaned_pairing": {
       "name": "Remove orphaned pairing",
-      "description": "Removes the standby's pairing from a Matter device without the standby's help, for example because the standby no longer exists. Does nothing unless the pairing is still recognizably the standby's.",
+      "description": "Removes the standby's pairing from a Matter device or a HomeKit accessory without the standby's help, for example because the standby no longer exists. Does nothing unless the pairing is still recognizably the standby's.",
       "fields": {
         "device_id": {
           "name": "Device",
-          "description": "The Matter device to remove the pairing from."
+          "description": "The device to remove the pairing from."
         }
       }
     },

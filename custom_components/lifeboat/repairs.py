@@ -29,6 +29,7 @@ class KeeperRepairFlow(ConfirmRepairFlow):
                 # The form's own data, from when it was opened: the issue may ask about something else by now.
                 if not await keeper.async_confirm_label(self.data["label_id"], self.data["created_at"], self.data["devices"]):
                     return self.async_abort(reason="nothing_to_confirm")
-            elif not await keeper.async_confirm_replaced():
+            # These too are from when it was opened. What it did not name is not confirmed.
+            elif not await keeper.async_confirm_replaced(self.data.get("fabric"), self.data.get("controller")):
                 return self.async_abort(reason="not_replaced")
         return await super().async_step_confirm(user_input)

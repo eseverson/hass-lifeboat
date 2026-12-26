@@ -2,18 +2,16 @@
 
 import logging
 from abc import ABC, abstractmethod
-from asyncio import Lock
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace
 from typing import Any, Final
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 
-from .const import CALL_TIMEOUT, DOMAIN, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
+from .const import CALL_TIMEOUT, PAIRING_TIMEOUT, QUICK_RETRIES, REASON_NO_MATTER, RELEASE_TIMEOUT, RETRY_AFTER, RUN_INTERVAL
 from .homekit import HomeKitFailed, HomeKitRefused
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .matter import MatterFailed, MatterNotReady, Pairings, async_fabric_id, async_identity, async_open_window, async_pairings, async_remove_pairing, async_slots
@@ -21,7 +19,6 @@ from .plan import Adopted, Changes, Kind, SlotDecision, find_pairing, may_remove
 
 _LOGGER = logging.getLogger(__name__)
 
-REPLACED_ISSUE: Final = "standby_replaced"
 LAST_SLOT_ISSUE: Final = "last_slot"
 NO_SLOT_ISSUE: Final = "no_slot"
 MAY_REMAIN_ISSUE: Final = "pairing_may_remain"
@@ -53,9 +50,7 @@ class MatterSharing(ABC):
     _fabric: str | None
     _replaced: dict[str, Adopted]
     _unreadable: dict[str, Any]
-    _unreadable_replaced: dict[str, Any]
     _last_slot: set[str]
-    _lock: Lock
     _failures: dict[str, int]
     _waiting: dict[str, CALLBACK_TYPE]
 
@@ -75,10 +70,16 @@ class MatterSharing(ABC):
     def _name(self, device_id: str) -> str: ...
 
     @abstractmethod
-    def _names(self, device_ids: list[str]) -> str: ...
+    def _unreadable_of(self, kind: Kind) -> list[str]: ...
 
     @abstractmethod
-    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, lasting: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None: ...
+    def _note_replaced(self, kind: Kind, now: str | None, device_ids: list[str]) -> None: ...
+
+    @abstractmethod
+    def _set_aside(self, device_ids: list[str]) -> None: ...
+
+    @abstractmethod
+    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, lasting: bool = False, device_id: str | None = None, data: dict[str, str | None] | None = None) -> None: ...
 
     @abstractmethod
     def _clear_issue(self, issue_id: str) -> None: ...
@@ -89,11 +90,12 @@ class MatterSharing(ABC):
         adopt = [target.device_id for target in changes.adopt if target.kind is Kind.MATTER]
         # Paired, but the pairing could not be told apart yet.
         adopt += [device_id for device_id in held if self.adopted[device_id].fabric_index is None and device_id not in release]
+        replaced = [device_id for device_id, record in self._replaced.items() if record.kind is Kind.MATTER]
         # The node ID in a record that cannot be read is another device's on another standby all the same.
-        bound = [*held, *self._unreadable_matter()]
+        bound = [*held, *self._unreadable_of(Kind.MATTER)]
         if not bound:
-            self._clear_issue(REPLACED_ISSUE)
-            if not adopt and not self._replaced:
+            self._note_replaced(Kind.MATTER, None, [])
+            if not adopt and not replaced:
                 return
         if (problem := await self._matter_problem(bound)) is not None:
             # A device waiting to be paired again keeps the reason for that.
@@ -106,7 +108,7 @@ class MatterSharing(ABC):
                 if self.adopted[device_id].fabric_label != label:
                     # The new name reaches a device some time after hello.
                     self._follow_up()
-        for device_id in list(self._replaced):
+        for device_id in replaced:
             if await self._failed(device_id, self._remove_replaced):
                 self._follow_up()
         for device_id in release:
@@ -122,9 +124,6 @@ class MatterSharing(ABC):
             if await self._failed(device_id, self._adopt_matter):
                 self._retry_later(device_id)
 
-    def _unreadable_matter(self) -> list[str]:
-        return [device_id for device_id, record in self._unreadable.items() if isinstance(record, dict) and record.get("kind") == Kind.MATTER]
-
     async def _matter_problem(self, held: list[str]) -> str | None:
         """Why nothing at all can be paired or released right now, if so."""
         try:
@@ -137,15 +136,15 @@ class MatterSharing(ABC):
             return REASON_NO_MATTER
         if info.matter_fabric == async_fabric_id(self.hass):
             # Taking a device back from there would unpair this server.
-            self._clear_issue(REPLACED_ISSUE)
+            self._note_replaced(Kind.MATTER, None, [])
             return REASON_OWN_SERVER
         if info.matter_fabric != self._fabric:
             if held:
                 # The recorded node IDs can belong to other devices there.
-                self._raise_issue(REPLACED_ISSUE, REPLACED_ISSUE, {"devices": self._names(held)}, fixable=True)
+                self._note_replaced(Kind.MATTER, info.matter_fabric, held)
                 return REASON_REPLACED
             self._fabric = info.matter_fabric
-        self._clear_issue(REPLACED_ISSUE)
+        self._note_replaced(Kind.MATTER, None, [])
         return None
 
     async def _failed(self, device_id: str, step: Callable[[str], Awaitable[None]]) -> bool:
@@ -225,7 +224,7 @@ class MatterSharing(ABC):
     def _is_other_node(self, device_id: str, found: dict[str, Any], pairings: Pairings) -> bool:
         """Whether the node that the standby found is certainly not its pairing with this device. It can be another device's, because not every maker gives its devices IDs of their own, or a pairing that was removed."""
         records = [held.standby_ref for other, held in self.adopted.items() if other != device_id and held.kind is Kind.MATTER]
-        records += [self._unreadable[other].get("standby_ref") for other in self._unreadable_matter()]
+        records += [self._unreadable[other].get("standby_ref") for other in self._unreadable_of(Kind.MATTER)]
         index = found.get("fabric_index")
         return [str(found.get("node_id"))] in records or (index is not None and index not in pairings.labels)
 
@@ -344,30 +343,16 @@ class MatterSharing(ABC):
         await self._async_save()
         self.async_request()
 
-    async def async_confirm_replaced(self) -> bool:
-        """Remove the pairings of the previous standby and share everything with the new one. False if there is no new one."""
-        async with self._lock:
-            if self.link.info is None or self.link.info.matter_fabric in (None, self._fabric, async_fabric_id(self.hass)):
-                return False
-            self._replaced |= {device_id: held for device_id, held in self.adopted.items() if held.kind is Kind.MATTER}
-            self.adopted = {device_id: held for device_id, held in self.adopted.items() if held.kind is not Kind.MATTER}
-            self._unreadable_replaced |= {device_id: self._unreadable.pop(device_id) for device_id in self._unreadable_matter()}
-            self._fabric = self.link.info.matter_fabric
-            await self._async_save()
-        self.async_request()
+    def _replace_matter(self, fabric: str | None) -> bool:
+        """Go by the new fabric, which the user has confirmed. False if the standby does not say that one now."""
+        info = self.link.info
+        if fabric is None or info is None or info.matter_fabric != fabric or fabric in (self._fabric, async_fabric_id(self.hass)):
+            return False
+        self._set_aside([*(device_id for device_id, held in self.adopted.items() if held.kind is Kind.MATTER), *self._unreadable_of(Kind.MATTER)])
+        self._fabric = fabric
         return True
 
-    async def async_remove_orphaned_pairing(self, device_id: str) -> None:
-        """Remove the standby's pairing from a device without the standby, which may be gone for good."""
-        name = self._name(device_id)
-        async with self._lock:
-            records = self._replaced if device_id in self._replaced else self.adopted
-            if (held := records.get(device_id)) is None or held.kind is not Kind.MATTER:
-                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_pairing", translation_placeholders={"device": name})
-            try:
-                pairings = await self._read_pairings(device_id)
-                await self._remove(device_id, records[device_id], pairings)
-            except MatterFailed as err:
-                raise HomeAssistantError(translation_domain=DOMAIN, translation_key="pairing_not_removed", translation_placeholders={"device": name, "reason": str(err)}) from err
-            del records[device_id]
-            await self._async_save()
+    async def _remove_orphaned_matter(self, device_id: str, records: dict[str, Adopted]) -> None:
+        pairings = await self._read_pairings(device_id)
+        # The record can have followed a new name by now.
+        await self._remove(device_id, records[device_id], pairings)

@@ -28,9 +28,10 @@ from homeassistant.helpers.storage import Store
 from .const import CHANGE_DELAY, CHANGE_LIMIT, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, TEST_ALERT_TIMEOUT, ZIGBEE_CHANGE_COPIES
 from .entries import async_does_harm
 from .entry_sharing import EntrySharing
+from .homekit import HomeKitFailed
 from .homekit_sharing import HomeKitSharing
 from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
-from .matter import async_fabric_id
+from .matter import MatterFailed, async_fabric_id
 from .matter_sharing import REASON_OWN_SERVER, REASON_REPLACED, MatterSharing
 from .naming import async_describe, async_name
 from .plan import (
@@ -65,6 +66,7 @@ _LOGGER = logging.getLogger(__name__)
 
 LABEL_ISSUE: Final = "label_missing"
 LABEL_CHANGED_ISSUE: Final = "label_changed"
+REPLACED_ISSUE: Final = "standby_replaced"
 REMOVE_ORPHANED_PAIRING: Final = "remove_orphaned_pairing"
 SEND_TEST_ALERT: Final = "send_test_alert"
 TEST_ZIGBEE_TAKEOVER: Final = "test_zigbee_takeover"
@@ -137,8 +139,10 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
         self._cancel_describe: CALLBACK_TYPE | None = None
         # The standby's Matter controller, which the node IDs in the records belong to.
         self._fabric: str | None = None
-        # The pairings of a replaced standby that are still on their devices.
+        # The pairings of a replaced standby that are still on their devices, and its keys that are still on accessories.
         self._replaced: dict[str, Adopted] = {}
+        # For the question whether the standby was replaced: what it says it is now, or None if that is no news, and the devices on record with another one.
+        self._replacements: dict[Kind, tuple[str | None, list[str]]] = {Kind.MATTER: (None, []), Kind.HOMEKIT: (None, [])}
         # The records of both that this version cannot read, as they were stored. These devices are left alone.
         self._unreadable: dict[str, Any] = {}
         self._unreadable_replaced: dict[str, Any] = {}
@@ -594,7 +598,57 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
                 _LOGGER.exception("Could not describe the devices to the standby")
             self._notify(True)
 
+    # Another standby.
+
+    def _unreadable_of(self, kind: Kind) -> list[str]:
+        """The devices of this kind whose record cannot be read otherwise."""
+        return [device_id for device_id, record in self._unreadable.items() if isinstance(record, dict) and record.get("kind") == kind]
+
+    @callback
+    def _note_replaced(self, kind: Kind, now: str | None, device_ids: list[str]) -> None:
+        """Ask the user whether this standby, which now says that it is this one, may take over these devices from another. Without an identity, there is nothing to ask about this kind any more. Both kinds are one question."""
+        self._replacements[kind] = (now, device_ids)
+        (fabric, nodes), (controller, accessories) = self._replacements[Kind.MATTER], self._replacements[Kind.HOMEKIT]
+        if fabric is None and controller is None:
+            self._clear_issue(REPLACED_ISSUE)
+        else:
+            self._raise_issue(REPLACED_ISSUE, REPLACED_ISSUE, {"devices": self._names([*nodes, *accessories])}, fixable=True, data={"fabric": fabric, "controller": controller})
+
+    @callback
+    def _set_aside(self, device_ids: list[str]) -> None:
+        """Treat these records as those of a previous standby: what they are about has to go from the devices before those are shared again."""
+        for device_id in device_ids:
+            if device_id in self.adopted:
+                self._replaced[device_id] = self.adopted.pop(device_id)
+            else:
+                self._unreadable_replaced[device_id] = self._unreadable.pop(device_id)
+
     # What the user decides.
+
+    async def async_confirm_replaced(self, fabric: str | None, controller: str | None) -> bool:
+        """Remove what the previous standby has on the devices, and share them with the new one. The user was asked about this Matter fabric and this controller ID, None standing for what the question did not name. Each counts only if the standby still says it. False if neither does."""
+        async with self._lock:
+            has_changed = [self._replace_matter(fabric), self._replace_homekit(controller)]
+            if not any(has_changed):
+                return False
+            await self._async_save()
+        self.async_request()
+        return True
+
+    async def async_remove_orphaned_pairing(self, device_id: str) -> None:
+        """Remove the standby's pairing from a device without the standby, which may be gone for good."""
+        name = self._name(device_id)
+        steps = {Kind.MATTER: self._remove_orphaned_matter, Kind.HOMEKIT: self._remove_orphaned_accessory}
+        async with self._lock:
+            records = self._replaced if device_id in self._replaced else self.adopted
+            if (held := records.get(device_id)) is None or held.kind not in steps:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_pairing", translation_placeholders={"device": name})
+            try:
+                await steps[held.kind](device_id, records)
+            except (MatterFailed, HomeKitFailed) as err:
+                raise HomeAssistantError(translation_domain=DOMAIN, translation_key="pairing_not_removed", translation_placeholders={"device": name, "reason": str(err)}) from err
+            del records[device_id]
+            await self._async_save()
 
     async def async_confirm_label(self, label_id: str, created_at: str, devices: str) -> bool:
         """Go by the new label, which releases the devices that do not have it. False if that is not what the user was asked: there is no question any more, the label is yet another one, or it would release more devices."""
@@ -641,7 +695,7 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
         return ", ".join(sorted(self._name(device_id) for device_id in device_ids))
 
     @callback
-    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, lasting: bool = False, device_id: str | None = None, data: dict[str, str] | None = None) -> None:
+    def _raise_issue(self, issue_id: str, translation_key: str, placeholders: dict[str, str], *, fixable: bool = False, lasting: bool = False, device_id: str | None = None, data: dict[str, str | None] | None = None) -> None:
         """Show an issue until it is cleared. A lasting one is about something that nothing here remembers, so it stays until the user confirms it or removes the entry."""
         if not lasting:
             self._issues[issue_id] = device_id

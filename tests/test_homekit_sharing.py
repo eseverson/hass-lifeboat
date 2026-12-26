@@ -1,6 +1,7 @@
 """Tests for sharing the primary's HomeKit accessories with the standby. The primary has them through Home Assistant's own integration, and the accessories are simulated; the standby is fake."""
 
 import asyncio
+import dataclasses
 import logging
 from contextlib import suppress
 from typing import Any
@@ -9,13 +10,17 @@ from uuid import UUID
 
 import pytest
 from homeassistant.components.homekit_controller.const import KNOWN_DEVICES
+from homeassistant.components.repairs import repairs_flow_manager
 from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigEntryDisabler, ConfigEntryState
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import label_registry as lr
 from pyhap.hap_handler import HAPServerHandler
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.const import CHANGE_LIMIT, PROTOCOL, REASON_UPDATE
+from custom_components.lifeboat.const import CHANGE_LIMIT, DOMAIN, PROTOCOL, REASON_UPDATE
 from custom_components.lifeboat.entry_sharing import REASON_NOT_CONNECTED, REASON_NOT_SEEN
 from custom_components.lifeboat.homekit import REASON_NO_ROOM, REASON_NOT_ADMIN
 from custom_components.lifeboat.link import StandbyLink
@@ -30,9 +35,16 @@ from .test_keeper import store
 
 MINUTES = 60
 STORE = "lifeboat.primary"
-# What accessories know another standby by.
+# What accessories know another standby by, and yet another one.
 OTHER = "0d7e6a3c-41c8-4f0e-9a55-7c1b2e9d8f22"
 OTHER_KEY = "0c" * 32
+THIRD = "7b1f2d90-6c3e-4d11-8f0a-93e5a4c6b733"
+KEYS = {STANDBY: STANDBY_KEY, OTHER: OTHER_KEY, THIRD: "0d" * 32, None: None}
+# The same for Matter.
+FABRIC = "0000000000000ABC"
+OTHER_FABRIC = "0000000000000DEF"
+REPLACED = "standby_replaced"
+NOT_CONNECTED = "This server is not connected to the accessory"
 
 
 class HomeKit:
@@ -45,12 +57,15 @@ class HomeKit:
         self.accessories: dict[str, FakeAccessory] = {}
         # The standby's entries: the IDs of their accessories by entry ID.
         self.entries: dict[str, str] = {}
+        # What each standby has: its entries by its controller ID, and its Matter nodes by its fabric.
+        self._entries = {STANDBY: self.entries}
+        self._nodes = {FABRIC: house.nodes}
         self.count = 0
         self._other_tests = house.server.replies["lifeboat/test"]
         house.hello(homekit_controller=STANDBY, homekit_key=STANDBY_KEY)
         house.server.replies |= {"lifeboat/adopt_homekit": self.adopt, "lifeboat/release_entry": self.release, "lifeboat/test": self._test}
 
-    async def add(self, *, labeled: bool = True, bridge: bool = False, admin: bool = True) -> str:
+    async def add(self, name: str | None = None, *, labeled: bool = True, bridge: bool = False, admin: bool = True) -> str:
         """Pair this server with a new accessory, and return the ID of the device that stands for it."""
         accessory = await self._start(bridge=bridge)
         if not admin:
@@ -59,6 +74,7 @@ class HomeKit:
         entry = await set_up_entry(self.house.hass, accessory.pair(admin=admin), title="Bridge" if bridge else "Thermostat")
         [device_id] = [device.id for device in self.devices(entry) if device.via_device_id is None]
         self.accessories[device_id] = accessory
+        self.house.home.devices.async_update_device(device_id, name_by_user=name)
         self.house.label(device_id, labeled)
         return device_id
 
@@ -89,7 +105,25 @@ class HomeKit:
         entry = self.entry(device_id)
         await until(lambda: is_connected(self.house.hass, entry) and self.house.hass.data[KNOWN_DEVICES][entry.data["AccessoryPairingID"]].pairing.connection._connector.done())
 
-    def adopt(self, message: dict[str, Any]) -> dict[str, Any]:
+    @property
+    def controller(self) -> str | None:
+        """What the standby says accessories know it by."""
+        return self.house.server.replies["lifeboat/hello"]["homekit_controller"]
+
+    async def connect_as(self, controller: str | None, fabric: str | None = FABRIC) -> None:
+        """The standby connects again and says that it is this one. If it does not say one of the two, it is still the same."""
+        if controller is not None:
+            self.entries = self._entries.setdefault(controller, {})
+        if fabric is not None:
+            self.house.nodes = self._nodes.setdefault(fabric, {})
+        self.house.hello(homekit_controller=controller, homekit_key=KEYS[controller], matter_fabric=fabric)
+        self.house.server.received.clear()
+        await self.house.reconnect()
+        await self.house.keeper.reconcile()
+
+    def adopt(self, message: dict[str, Any]) -> dict[str, Any] | str:
+        if message["controller"] != self.controller:
+            return "homekit_failed"
         entry_id = next((known for known, accessory_id in self.entries.items() if accessory_id == message["accessory_id"]), None)
         if entry_id is None:
             self.count += 1
@@ -105,7 +139,7 @@ class HomeKit:
         if message["kind"] != Kind.HOMEKIT:
             return self._other_tests(message)
         accessory_id = self.entries.get(message["standby_ref"][0])
-        if STANDBY not in {known for accessory in self.accessories.values() if accessory.driver.state.mac == accessory_id for known in accessory.controllers()}:
+        if (self.controller or STANDBY) not in {known for accessory in self.accessories.values() if accessory.driver.state.mac == accessory_id for known in accessory.controllers()}:
             return {"ok": False, "evidence": "live", "reason": "The standby got no answer from the device"}
         return {"ok": True, "evidence": "live", "confirmed": [entity["entity_id"] for entity in message["entities"]]}
 
@@ -115,8 +149,8 @@ def homekit(house: Household, accessories) -> HomeKit:
     return HomeKit(house, accessories)
 
 
-def finished(entry_id: str = "e-1", *, releasing: bool = False) -> Adopted:
-    return Adopted(Kind.HOMEKIT, [entry_id], controller=STANDBY, releasing=releasing)
+def finished(entry_id: str = "e-1", *, releasing: bool = False, controller: str = STANDBY) -> Adopted:
+    return Adopted(Kind.HOMEKIT, [entry_id], controller=controller, releasing=releasing)
 
 
 UNFINISHED = Adopted(Kind.HOMEKIT, [], controller=STANDBY)
@@ -956,18 +990,47 @@ async def test_an_accessory_that_no_longer_lets_this_server_remove_a_key(house: 
 # Another standby.
 
 
-async def test_a_replaced_standby_gets_nothing(house: Household, homekit: HomeKit) -> None:
-    shared, unlabeled, new = await homekit.add(), await homekit.add(), await homekit.add(labeled=False)
+def asked_about(house: Household) -> tuple[str, str | None, str | None] | None:
+    """What the question in Repairs names: the devices, and the new Matter fabric and controller ID."""
+    if (issue := house.issue(REPLACED)) is None:
+        return None
+    assert issue.is_fixable
+    return (issue.translation_placeholders["devices"], issue.data["fabric"], issue.data["controller"])
+
+
+async def open_form(house: Household) -> str:
+    return (await repairs_flow_manager(house.hass).async_init(DOMAIN, context={"issue_id": REPLACED}))["flow_id"]
+
+
+async def submit(house: Household, flow_id: str) -> str | None:
+    """Confirm. Returns why nothing came of it, if so."""
+    result = await repairs_flow_manager(house.hass).async_configure(flow_id, {})
+    assert (result["type"] is FlowResultType.ABORT) == ("reason" in result)
+    return result.get("reason")
+
+
+def note_controllers(homekit: HomeKit, monkeypatch: pytest.MonkeyPatch) -> list[set[str]]:
+    """Whenever a key is added to an accessory, what standbys it knows until then."""
+    add, noted = HAPServerHandler._handle_add_pairing, []
+
+    def note(handler: HAPServerHandler, request: dict[bytes, Any]) -> None:
+        [accessory] = [accessory for accessory in homekit.accessories.values() if accessory.driver.state is handler.state]
+        noted.append(accessory.controllers().keys() & KEYS.keys())
+        add(handler, request)
+
+    monkeypatch.setattr(HAPServerHandler, "_handle_add_pairing", note)
+    return noted
+
+
+async def test_another_standby_gets_nothing(house: Household, homekit: HomeKit) -> None:
+    shared, unlabeled, new = await homekit.add("The hall"), await homekit.add("The bedroom"), await homekit.add("The attic", labeled=False)
     lock = house.add()
     await house.start()
     records = dict(house.keeper.adopted)
     before = {device_id: accessory.controllers() for device_id, accessory in homekit.accessories.items()}
     house.label(unlabeled, False)
     house.label(new, True)
-    house.hello(homekit_controller=OTHER, homekit_key=OTHER_KEY)
-    house.server.received.clear()
-    await house.reconnect()
-    await house.keeper.reconcile()
+    await homekit.connect_as(OTHER)
     assert house.keeper.problems == dict.fromkeys((shared, unlabeled, new), REASON_REPLACED)
     assert {device_id: house.keeper.homekit_mismatch(device_id) for device_id in (shared, unlabeled, new, lock)} == {shared: REASON_REPLACED, unlabeled: REASON_REPLACED, new: None, lock: None}
     assert {device_id: accessory.controllers() for device_id, accessory in homekit.accessories.items()} == before
@@ -976,13 +1039,424 @@ async def test_a_replaced_standby_gets_nothing(house: Household, homekit: HomeKi
     assert sorted(reasons(house)) == [(False, REASON_REPLACED), (False, REASON_REPLACED), (True, None)]
     described = house.sent("describe")[-1]
     assert ([item["kind"] for item in described["devices"]], described["held"]) == (["matter"], [])
+    # Only these have a key of the previous one.
+    assert asked_about(house) == ("The bedroom, The hall", None, OTHER)
 
-    # The previous one is back.
-    house.hello(homekit_controller=STANDBY, homekit_key=STANDBY_KEY)
+
+async def test_confirming_moves_the_accessories(house: Household, homekit: HomeKit, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    thermostat, unlabeled = await homekit.add(), await homekit.add()
+    before = {device_id: homekit.accessories[device_id].controllers() for device_id in (thermostat, unlabeled)}
+    await house.start()
+    await homekit.connect_as(OTHER)
+    house.label(unlabeled, False)
+    await house.keeper.reconcile()
+    known, second_form = note_controllers(homekit, monkeypatch), await open_form(house)
+    assert (await house.confirm(REPLACED))["type"] is FlowResultType.CREATE_ENTRY
+    assert homekit.accessories[thermostat].controllers() == {**before[thermostat], OTHER: "regular"}
+    assert homekit.accessories[thermostat].driver.state.paired_clients[UUID(OTHER)].hex() == OTHER_KEY
+    # An accessory that is full has no room before.
+    assert known == [set()]
+    assert homekit.accessories[unlabeled].controllers() == before[unlabeled]
+    assert house.keeper.adopted == {thermostat: finished("e-3", controller=OTHER)}
+    assert stored(hass_storage) == {thermostat: (["e-3"], OTHER, False)}
+    assert hass_storage[STORE]["data"]["replaced"] == {}
+    # The new one has nothing to let go of.
+    assert house.sent("release_entry") == []
+    assert (house.issue(REPLACED), house.keeper.problems) == (None, {})
+    await until(lambda: reasons(house) == [(True, None)])
+
+    # Confirming the same in another window does nothing.
+    records = dict(house.keeper.adopted)
+    assert await submit(house, second_form) is None
+    await house.keeper.reconcile()
+    assert (house.keeper.adopted, house.keeper._replaced, len(known)) == (records, {}, 1)
+
+
+async def test_the_previous_standby_comes_back(house: Household, homekit: HomeKit) -> None:
+    shared, unlabeled, new = await homekit.add(), await homekit.add(), await homekit.add(labeled=False)
+    await house.start()
+    entries, before = dict(homekit.entries), {device_id: homekit.accessories[device_id].controllers() for device_id in (shared, unlabeled)}
+    await homekit.connect_as(OTHER)
+    form = await open_form(house)
+    await homekit.connect_as(STANDBY)
+    assert (house.issue(REPLACED), house.keeper.problems) == (None, {})
+    assert (homekit.entries, house.sent("release_entry")) == (entries, [])
+    assert {device_id: homekit.accessories[device_id].controllers() for device_id in before} == before
+    # A form that is still open changes nothing either.
+    assert await submit(house, form) == "not_replaced"
+    house.label(unlabeled, False)
+    house.label(new, True)
+    await house.keeper.reconcile()
+    assert {device_id: homekit.knows_standby(device_id) for device_id in (shared, unlabeled, new)} == {shared: "regular", unlabeled: None, new: "regular"}
+
+
+async def test_only_homekit_changed(house: Household, homekit: HomeKit, hass_storage: dict[str, Any]) -> None:
+    """As after Lifeboat was removed from the standby and added again: its Matter server is still the same."""
+    thermostat, lock = await homekit.add("The hall"), house.add()
+    await house.start()
+    record = house.keeper.adopted[lock]
+    await homekit.connect_as(OTHER)
+    assert asked_about(house) == ("The hall", None, OTHER)
+    await house.confirm(REPLACED)
+    assert house.keeper.adopted == {thermostat: finished("e-2", controller=OTHER), lock: record}
+    assert hass_storage[STORE]["data"]["matter_fabric"] == FABRIC
+    assert (house.sent("adopt_matter"), house.sent("release_matter"), house.client.made("remove_matter_fabric")) == ([], [], [])
+
+
+async def test_only_matter_changed(house: Household, homekit: HomeKit) -> None:
+    thermostat, new, lock = await homekit.add(), await homekit.add(labeled=False), house.add()
+    await house.start()
+    record = house.keeper.adopted[thermostat]
+    await homekit.connect_as(STANDBY, OTHER_FABRIC)
+    assert asked_about(house) == ("The lock", OTHER_FABRIC, None)
+    # Accessories do not have to wait for the answer.
+    house.label(new, True)
+    await house.keeper.reconcile()
+    assert homekit.knows_standby(new) == "regular"
+    await house.confirm(REPLACED)
+    assert house.keeper.adopted == {thermostat: record, new: finished("e-2"), lock: house.record(lock, "7", 2)}
+    assert (homekit.knows_standby(thermostat), house.sent("release_entry")) == ("regular", [])
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert house.issue(REPLACED) is None
+
+
+async def test_both_changed_is_one_issue(house: Household, homekit: HomeKit, hass_storage: dict[str, Any]) -> None:
+    thermostat, lock = await homekit.add("The hall"), house.add()
+    await house.start()
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    assert asked_about(house) == ("The hall, The lock", OTHER_FABRIC, OTHER)
+    await house.confirm(REPLACED)
+    assert house.issue(REPLACED) is None
+    assert house.keeper.adopted == {thermostat: finished("e-2", controller=OTHER), lock: house.record(lock, "7", 2)}
+    assert (homekit.knows_standby(thermostat), homekit.knows_standby(thermostat, OTHER)) == (None, "regular")
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    data = hass_storage[STORE]["data"]
+    assert (data["matter_fabric"], data["replaced"]) == (OTHER_FABRIC, {})
+
+
+@pytest.mark.parametrize(
+    ("controller", "fabric", "moved", "still_asked"),
+    [(STANDBY, OTHER_FABRIC, "lock", None), (OTHER, FABRIC, "thermostat", None), (OTHER, None, "thermostat", "The lock"), (None, OTHER_FABRIC, "lock", None)],
+    ids=["HomeKit is back", "Matter is back", "Matter is starting", "no HomeKit identity"],
+)
+async def test_an_open_form_moves_only_what_still_holds(house: Household, homekit: HomeKit, controller: str | None, fabric: str | None, moved: str, still_asked: str | None) -> None:
+    """The form is about both, and one of them has changed since."""
+    devices = {"thermostat": await homekit.add("The hall"), "lock": house.add()}
+    await house.start()
+    records = dict(house.keeper.adopted)
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    form = await open_form(house)
+    await homekit.connect_as(controller, fabric)
+    # A standby whose Matter server is starting may still be the new one.
+    assert asked_about(house) == {
+        (STANDBY, OTHER_FABRIC): ("The lock", OTHER_FABRIC, None),
+        (OTHER, FABRIC): ("The hall", None, OTHER),
+        (OTHER, None): ("The hall, The lock", OTHER_FABRIC, OTHER),
+        (None, OTHER_FABRIC): ("The lock", OTHER_FABRIC, None),
+    }[controller, fabric]
+    assert await submit(house, form) is None
+    await house.keeper.reconcile()
+    [stays] = devices.keys() - {moved}
+    assert house.keeper.adopted[devices[stays]] == records[devices[stays]]
+    assert (homekit.knows_standby(devices["thermostat"]) is None) == (moved == "thermostat")
+    assert (house.client.made("remove_matter_fabric") == [(15, 2)]) == (moved == "lock")
+    assert (still_asked and (still_asked, OTHER_FABRIC, None)) == asked_about(house)
+
+
+@pytest.mark.parametrize("noticed", [True, False])
+@pytest.mark.parametrize("now", [THIRD, STANDBY, None], ids=["yet another one", "the previous one", "it does not say"])
+async def test_a_change_after_the_question(house: Household, homekit: HomeKit, now: str | None, noticed: bool) -> None:
+    thermostat = await homekit.add("The hall")
+    await house.start()
+    records, before = dict(house.keeper.adopted), homekit.accessories[thermostat].controllers()
+    await homekit.connect_as(OTHER)
+    form = await open_form(house)
+    if noticed:
+        await homekit.connect_as(now)
+    else:
+        link = house.entry.runtime_data.link
+        link.info = dataclasses.replace(link.info, homekit_controller=now)
+    assert await submit(house, form) == "not_replaced"
+    assert house.keeper._replaced == {}
+    await house.keeper.reconcile()
+    assert (house.keeper.adopted, homekit.accessories[thermostat].controllers()) == (records, before)
+    # Asked again about the one that there is now.
+    assert asked_about(house) == (("The hall", None, THIRD) if now == THIRD else None)
+
+
+async def test_matter_appears_after_confirming_homekit(house: Household, homekit: HomeKit) -> None:
+    """The Matter server of the new standby starts later than Home Assistant there. To confirm one is not to confirm the other."""
+    thermostat, lock = await homekit.add("The hall"), house.add()
+    await house.start()
+    record = house.keeper.adopted[lock]
+    await homekit.connect_as(OTHER, None)
+    assert asked_about(house) == ("The hall", None, OTHER)
+    assert await submit(house, await open_form(house)) is None
+    # Nobody has to wait for the next change or day.
+    await until(lambda: house.keeper.adopted == {thermostat: finished("e-2", controller=OTHER), lock: record})
+    await house.keeper.reconcile()
+    assert house.issue(REPLACED) is None
+
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    assert asked_about(house) == ("The lock", OTHER_FABRIC, None)
+    assert house.keeper.adopted[lock] == record
+    assert (house.sent("adopt_matter"), house.client.made("remove_matter_fabric")) == ([], [])
+    await house.confirm(REPLACED)
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert homekit.knows_standby(thermostat, OTHER) == "regular"
+
+
+async def test_a_form_does_not_confirm_what_came_after_it(house: Household, homekit: HomeKit) -> None:
+    """It names the accessory only. The other question stays, although Home Assistant deletes the issue when a form is done."""
+    thermostat, lock = await homekit.add("The hall"), house.add()
+    await house.start()
+    record = house.keeper.adopted[lock]
+    await homekit.connect_as(OTHER)
+    form = await open_form(house)
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    assert asked_about(house) == ("The hall, The lock", OTHER_FABRIC, OTHER)
+    assert await submit(house, form) is None
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {thermostat: finished("e-2", controller=OTHER), lock: record}
+    assert asked_about(house) == ("The lock", OTHER_FABRIC, None)
+
+
+async def test_a_confirmation_that_names_no_standby(house: Household, homekit: HomeKit) -> None:
+    """As with an issue that an earlier version has raised: it did not say what it was about."""
+    await homekit.add(), house.add()
+    await house.start()
+    records = dict(house.keeper.adopted)
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    ir.async_create_issue(house.hass, DOMAIN, REPLACED, data={"device_id": None}, is_fixable=True, severity=ir.IssueSeverity.WARNING, translation_key=REPLACED, translation_placeholders={"devices": "The lock"})
+    assert await submit(house, await open_form(house)) == "not_replaced"
+    await house.keeper.reconcile()
+    assert (house.keeper.adopted, house.keeper._replaced) == (records, {})
+
+    # Matter is unknown now, which is no answer to a question that does not name it.
+    await homekit.connect_as(None, None)
+    assert not await house.keeper.async_confirm_replaced(None, None)
+    assert (house.keeper.adopted, house.keeper._replaced) == (records, {})
+
+
+@pytest.mark.parametrize("then", [OTHER, THIRD], ids=["still the same", "yet another one"])
+async def test_a_confirmation_during_a_run(house: Household, homekit: HomeKit, then: str) -> None:
+    """It waits for the run, and what counts is what the standby says after it."""
+    thermostat = await homekit.add("The hall")
+    await house.start()
+    records = dict(house.keeper.adopted)
+    await homekit.connect_as(OTHER)
+    form = await open_form(house)
+    house.add()
+    answer = asyncio.get_running_loop().create_future()
+    house.server.replies["lifeboat/find_matter"] = answer
+    run = asyncio.create_task(house.keeper.reconcile())
+    await until(lambda: house.sent("find_matter"))
+    confirmation = asyncio.create_task(submit(house, form))
+    await asyncio.sleep(0.05)
+    assert not confirmation.done()
+    assert house.keeper.adopted == records
+
+    link = house.entry.runtime_data.link
+    house.hello(homekit_controller=then, homekit_key=KEYS[then])
+    link.info = dataclasses.replace(link.info, homekit_controller=then, homekit_key=KEYS[then])
+    answer.set_result({"node_id": None, "fabric_index": None})
+    await run
+    assert await confirmation == (None if then == OTHER else "not_replaced")
+    await house.keeper.reconcile()
+    known = {controller for controller in KEYS if controller and homekit.knows_standby(thermostat, controller)}
+    assert known == ({OTHER} if then == OTHER else {STANDBY})
+    assert asked_about(house) == (None if then == OTHER else ("The hall", None, THIRD))
+
+
+async def test_confirming_while_the_standby_is_away(house: Household, homekit: HomeKit) -> None:
+    """The old key can go at once. Whatever takes the new standby waits, and nobody is asked twice."""
+    thermostat, lock = await homekit.add("The hall"), house.add()
+    await house.start()
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    await go_offline(house)
+    await house.confirm(REPLACED)
+    assert (homekit.knows_standby(thermostat), homekit.knows_standby(thermostat, OTHER)) == (None, None)
+    assert (house.keeper.adopted, list(house.keeper._replaced)) == ({}, [lock])
+    assert house.keeper.problems[thermostat] == REASON_NOT_CONNECTED
+    assert house.issue(REPLACED) is None
     await house.reconnect()
     await house.keeper.reconcile()
-    assert house.keeper.problems == {}
-    assert {device_id: homekit.knows_standby(device_id) for device_id in (shared, unlabeled, new)} == {shared: "regular", unlabeled: None, new: "regular"}
+    assert house.keeper.adopted == {thermostat: finished("e-2", controller=OTHER), lock: house.record(lock, "7", 2)}
+    assert house.issue(REPLACED) is None
+
+
+# The keys of the previous standby.
+
+
+async def test_the_accessory_is_off_while_confirming(house: Household, homekit: HomeKit, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    off, on = await homekit.add(), await homekit.add()
+    await house.start()
+    await homekit.connect_as(OTHER)
+    await homekit.turn_off(off)
+    known = note_controllers(homekit, monkeypatch)
+    await house.confirm(REPLACED)
+    # Only the one waits.
+    assert (homekit.knows_standby(on), homekit.knows_standby(on, OTHER)) == (None, "regular")
+    assert list(house.keeper.adopted) == [on]
+    assert homekit.knows_standby(off) == "regular"
+    assert {device_id: record["controller"] for device_id, record in hass_storage[STORE]["data"]["replaced"].items()} == {off: STANDBY}
+    assert house.keeper.problems == {off: NOT_CONNECTED}
+    assert (False, NOT_CONNECTED) in reasons(house)
+    # The question is settled all the same.
+    assert house.issue(REPLACED) is None
+
+    await let_changes_settle(house)
+    await homekit.turn_on(off)
+    await house.later(11 * MINUTES)
+    await until(lambda: set(house.keeper.adopted) == {off, on})
+    assert (homekit.knows_standby(off), homekit.knows_standby(off, OTHER)) == (None, "regular")
+    assert known == [set(), set()]
+    assert (hass_storage[STORE]["data"]["replaced"], house.keeper.problems) == ({}, {})
+
+
+@pytest.mark.parametrize("then", ["unlabeled", "deleted", "labeled again"])
+async def test_the_old_key_goes_whatever_the_label_says(house: Household, homekit: HomeKit, hass_storage: dict[str, Any], then: str) -> None:
+    thermostat = await homekit.add()
+    await house.start()
+    await homekit.connect_as(OTHER)
+    await homekit.turn_off(thermostat)
+    await house.confirm(REPLACED)
+    house.label(thermostat, False)
+    await house.keeper.reconcile()
+    assert (list(house.keeper._replaced), house.keeper.problems) == ([thermostat], {thermostat: NOT_CONNECTED})
+    if then == "deleted":
+        # This server cannot reach it any more, so there is nothing to wait for.
+        await house.hass.config_entries.async_remove(homekit.entry(thermostat).entry_id)
+    else:
+        house.label(thermostat, then == "labeled again")
+        await house.keeper.reconcile()
+        assert list(house.keeper._replaced) == [thermostat]
+        await homekit.turn_on(thermostat)
+        assert homekit.knows_standby(thermostat) == "regular"
+    await house.keeper.reconcile()
+    assert (house.keeper._replaced, hass_storage[STORE]["data"]["replaced"], house.keeper.problems) == ({}, {}, {})
+    if then != "deleted":
+        assert homekit.knows_standby(thermostat) is None
+    assert homekit.knows_standby(thermostat, OTHER) == ("regular" if then == "labeled again" else None)
+    assert list(house.keeper.adopted) == ([thermostat] if then == "labeled again" else [])
+
+
+async def test_an_old_key_that_is_already_gone(house: Household, homekit: HomeKit) -> None:
+    """Somebody else has removed it, or the accessory was reset."""
+    thermostat = await homekit.add()
+    await house.start()
+    await homekit.connect_as(OTHER)
+    homekit.accessories[thermostat].drop(STANDBY)
+    before = homekit.accessories[thermostat].controllers()
+    await house.confirm(REPLACED)
+    assert homekit.accessories[thermostat].controllers() == {**before, OTHER: "regular"}
+    assert (house.keeper.adopted, house.keeper._replaced, house.keeper.problems) == ({thermostat: finished("e-2", controller=OTHER)}, {}, {})
+
+
+async def test_an_accessory_that_the_previous_standby_never_got_to_know(house: Household, homekit: HomeKit) -> None:
+    """The key can be there without an entry on record."""
+    thermostat = await homekit.add()
+    house.server.replies["lifeboat/adopt_homekit"] = "homekit_failed"
+    await house.start()
+    assert house.keeper.adopted == {thermostat: UNFINISHED}
+    house.server.replies["lifeboat/adopt_homekit"] = homekit.adopt
+    await homekit.connect_as(OTHER)
+    assert asked_about(house) is not None
+    await house.confirm(REPLACED)
+    assert (homekit.knows_standby(thermostat), homekit.knows_standby(thermostat, OTHER)) == (None, "regular")
+    assert house.keeper.adopted == {thermostat: finished("e-1", controller=OTHER)}
+
+
+async def test_each_key_is_replaced_right_before_the_standby_hears_of_it(house: Household, homekit: HomeKit) -> None:
+    """If the standby has only lost its identity, it still has entries with the old key. Rejected by an accessory, it would connect again and again until it gets the new one, and sharing the others can take minutes."""
+    accessories = [await homekit.add() for _ in range(3)]
+    await house.start()
+    entries = dict(homekit.entries)
+    await homekit.connect_as(OTHER)
+    homekit.entries.update(entries)
+    house.label(accessories[1], False)
+    seen = []
+
+    def adopt(message: dict[str, Any]) -> dict[str, Any] | str:
+        seen.append([device_id for device_id in accessories if homekit.knows_standby(device_id)])
+        return homekit.adopt(message)
+
+    house.server.replies["lifeboat/adopt_homekit"] = adopt
+    await house.confirm(REPLACED)
+    # The one without the label is last, because only the description says that nobody wants it.
+    assert [len(left) for left in seen[:2]] == [2, 1]
+    assert seen[1] == [accessories[1]]
+    assert homekit.knows_standby(accessories[1]) is None
+    assert accessories[1] not in house.keeper.adopted
+    assert homekit.unique_id(accessories[1]) not in house.sent("describe")[-1]["wanted"]
+
+
+async def test_a_restart_before_the_old_keys_are_gone(house: Household, homekit: HomeKit, hass_storage: dict[str, Any]) -> None:
+    thermostat, lock = await homekit.add(), house.add()
+    await house.start()
+    records = dict(hass_storage[STORE]["data"]["adopted"])
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    await homekit.turn_off(thermostat)
+    house.node(lock).available = False
+    await house.confirm(REPLACED)
+    data = hass_storage[STORE]["data"]
+    assert (data["adopted"], data["replaced"]) == ({}, records)
+    # What is said about Matter pairings is not said about keys, and the other way around.
+    assert house.issue(f"pairing_may_remain_{thermostat}") is None
+    assert (house.keeper.problems[thermostat], house.keeper.problems[lock]) == (NOT_CONNECTED, "The device cannot be reached")
+
+    assert await house.hass.config_entries.async_unload(house.entry.entry_id)
+    await homekit.turn_on(thermostat)
+    house.node(lock).available = True
+    await house.start()
+    assert (homekit.knows_standby(thermostat), homekit.knows_standby(thermostat, OTHER)) == (None, "regular")
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert house.keeper.adopted == {thermostat: finished("e-2", controller=OTHER), lock: house.record(lock, "7", 2)}
+    assert (hass_storage[STORE]["data"]["replaced"], house.issue(REPLACED)) == ({}, None)
+
+
+async def test_what_the_version_before_has_left_to_remove(house: Household, homekit: HomeKit, hass_storage: dict[str, Any]) -> None:
+    """It only knew of Matter there, and its records do not have the field for the controller ID."""
+    thermostat, lock = await homekit.add(), house.add()
+    house.labels(lock)[2] = "Lifeboat"
+    store(hass_storage, {}, replaced={lock: {"kind": "matter", "standby_ref": ["7"], "fabric_index": 2, "fabric_label": "Lifeboat", "identity": house.identity(lock), "releasing": False}})
+    await house.start()
+    assert house.client.made("remove_matter_fabric") == [(15, 2)]
+    assert house.keeper.adopted == {thermostat: finished(), lock: house.record(lock, "7", 2)}
+    assert (house.keeper._replaced, house.issue(REPLACED)) == ({}, None)
+
+
+async def test_old_keys_are_no_reason_to_ask_about_matter(house: Household, homekit: HomeKit) -> None:
+    thermostat = await homekit.add()
+    await house.start()
+    await homekit.connect_as(OTHER)
+    await homekit.turn_off(thermostat)
+    await house.confirm(REPLACED)
+    house.server.received.clear()
+    await house.keeper.reconcile()
+    assert list(house.keeper._replaced) == [thermostat]
+    assert house.sent("hello") == []
+
+
+@pytest.mark.parametrize(("controller", "holds_back"), [(OTHER, True), (STANDBY, False), ({"added_later": 1}, False)], ids=["of another standby", "of this one", "of nobody knows whom"])
+async def test_a_record_that_cannot_be_read(house: Household, homekit: HomeKit, hass_storage: dict[str, Any], controller: Any, holds_back: bool) -> None:
+    """A later version has written it. It still says that another standby had this accessory, so a new one is not to get any key without a confirmation."""
+    old, new = await homekit.add("The hall"), await homekit.add()
+    before = homekit.accessories[old].controllers()
+    record = {"kind": "homekit_controller", "standby_ref": {"added_later": "e-1"}, "controller": controller}
+    store(hass_storage, {old: record})
+    await house.start()
+    assert (homekit.knows_standby(new) is None) == holds_back
+    assert asked_about(house) == (("The hall", None, STANDBY) if holds_back else None)
+    if holds_back:
+        assert house.keeper.problems == {new: REASON_REPLACED}
+        await house.confirm(REPLACED)
+        assert house.issue(REPLACED) is None
+        assert homekit.knows_standby(new) == "regular"
+    data = hass_storage[STORE]["data"]
+    # Whichever version can read it finds it where it belongs, and nobody touches the accessory until then.
+    assert data["replaced" if holds_back else "adopted"][old] == record
+    assert (list(house.keeper.adopted), homekit.accessories[old].controllers()) == ([new], before)
 
 
 async def test_a_disabled_accessory_is_still_wanted_from_a_replaced_standby(house: Household, homekit: HomeKit) -> None:
@@ -1028,3 +1502,91 @@ async def test_an_identity_that_turns_out_to_be_another_one(house: Household, ho
     assert house.keeper.problems == dict.fromkeys((thermostat, new), REASON_REPLACED)
     assert (homekit.knows_standby(thermostat, OTHER), homekit.knows_standby(new, OTHER)) == (None, None)
     assert set(house.keeper.adopted) == {thermostat}
+
+
+# Removing a key without the standby.
+
+
+async def refused(house: Household, device_id: str) -> tuple[str, str | None]:
+    """Run the action, which is to fail, and return why it did."""
+    with pytest.raises(HomeAssistantError) as error:
+        await house.remove_orphaned(device_id)
+    return error.value.translation_key, error.value.translation_placeholders.get("reason")
+
+
+async def test_the_orphan_action(house: Household, homekit: HomeKit, hass_storage: dict[str, Any]) -> None:
+    thermostat, other = await homekit.add(), await homekit.add(labeled=False)
+    before = homekit.accessories[thermostat].controllers()
+    await house.start()
+    await go_offline(house)
+    assert await refused(house, other) == ("no_pairing", None)
+
+    await homekit.turn_off(thermostat)
+    assert await refused(house, thermostat) == ("pairing_not_removed", NOT_CONNECTED)
+    assert house.keeper.adopted == {thermostat: finished()}
+    assert stored(hass_storage) == {thermostat: (["e-1"], STANDBY, False)}
+
+    await homekit.turn_on(thermostat)
+    await house.remove_orphaned(thermostat)
+    assert homekit.accessories[thermostat].controllers() == before
+    assert (house.keeper.adopted, stored(hass_storage)) == ({}, {})
+    assert await refused(house, thermostat) == ("no_pairing", None)
+
+
+async def test_the_orphan_action_after_the_key_is_gone(house: Household, homekit: HomeKit) -> None:
+    """Taking the label off has removed the key. The record waits for the standby, which will never be back."""
+    thermostat = await homekit.add()
+    await house.start()
+    await go_offline(house)
+    house.label(thermostat, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {thermostat: finished(releasing=True)}
+    await house.remove_orphaned(thermostat)
+    assert house.keeper.adopted == {}
+
+
+@pytest.mark.parametrize("lets_go", [True, False])
+async def test_the_orphan_action_while_the_standby_is_there(house: Household, homekit: HomeKit, lets_go: bool) -> None:
+    """It lets go first, as in any release. If it does not, that changes nothing about the rest."""
+    thermostat = await homekit.add()
+    await house.start()
+    seen = []
+
+    def release(message: dict[str, Any]) -> dict[str, Any] | str:
+        seen.append((message["entry_id"], homekit.knows_standby(thermostat)))
+        return homekit.release(message) if lets_go else "homekit_failed"
+
+    house.server.replies["lifeboat/release_entry"] = release
+    await house.remove_orphaned(thermostat)
+    assert seen == [("e-1", "regular")]
+    assert (homekit.knows_standby(thermostat), house.keeper.adopted) == (None, {})
+
+
+async def test_an_orphan_action_that_fails_changes_nothing(house: Household, homekit: HomeKit) -> None:
+    """The standby has not heard of it either, so it can still control the accessory once that is on again."""
+    thermostat = await homekit.add()
+    await house.start()
+    await homekit.turn_off(thermostat)
+    assert await refused(house, thermostat) == ("pairing_not_removed", NOT_CONNECTED)
+    assert (house.sent("release_entry"), house.keeper.adopted) == ([], {thermostat: finished()})
+
+
+@pytest.mark.parametrize("since", ["not confirmed", "confirmed", "the previous one is back"])
+async def test_the_orphan_action_with_another_standby(house: Household, homekit: HomeKit, since: str) -> None:
+    thermostat = await homekit.add()
+    await house.start()
+    await homekit.connect_as(OTHER)
+    if since != "not confirmed":
+        await homekit.turn_off(thermostat)
+        await house.confirm(REPLACED)
+        if since == "the previous one is back":
+            await homekit.connect_as(STANDBY)
+        await homekit.turn_on(thermostat)
+        assert list(house.keeper._replaced) == [thermostat]
+    await house.remove_orphaned(thermostat)
+    assert (homekit.knows_standby(thermostat), homekit.knows_standby(thermostat, OTHER)) == (None, None)
+    assert (house.keeper.adopted, house.keeper._replaced) == ({}, {})
+    # Only the previous one has the entry on record.
+    assert house.sent("release_entry") == ([{"entry_id": "e-1"}] if since == "the previous one is back" else [])
+    await house.keeper.reconcile()
+    assert house.issue(REPLACED) is None

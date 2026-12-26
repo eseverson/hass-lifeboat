@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import label_registry as lr
+from homeassistant.helpers.selector import validate_selector
 from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.lifeboat import config_flow
@@ -309,6 +310,13 @@ def test_every_issue_action_and_exception_has_a_string() -> None:
     assert set(strings["exceptions"]) == {"no_pairing", "no_takeover", "not_primary", "not_standby", "pairing_not_removed", "takeover_not_due", "takeover_test_failed", "takeover_test_not_now", "test_alert_failed"}
     actions = yaml.safe_load((component / "services.yaml").read_text())
     assert {name: set((action or {}).get("fields", ())) for name, action in actions.items()} == {name: set(text.get("fields", ())) for name, text in strings["services"].items()}
+
+
+def test_the_orphan_action_offers_the_devices_that_have_pairings() -> None:
+    """The user can only pick what the selector lets through."""
+    actions = yaml.safe_load((Path(config_flow.__file__).parent / "services.yaml").read_text())
+    selector = validate_selector(actions["remove_orphaned_pairing"]["fields"]["device_id"]["selector"])
+    assert [offered["integration"] for offered in selector["device"]["filter"]] == ["matter", "homekit_controller"]
 
 
 def test_the_strings_are_exactly_the_steps_errors_and_abort_reasons() -> None:

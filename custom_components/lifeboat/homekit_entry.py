@@ -230,7 +230,7 @@ async def async_release_accessory(hass: HomeAssistant, entry_id: str) -> None:
 
 
 async def async_release_other_accessories(hass: HomeAssistant, held: Collection[str], wanted: Collection[str]) -> None:
-    """Delete what Lifeboat created and the primary neither has on record, by entry ID, nor is still trying to share, by unique ID."""
+    """Delete what Lifeboat created, unless the primary has it on record, by entry ID, or wants it to be here, by unique ID. It names every accessory that it wants, because its record can be of an older entry."""
 
     async def delete() -> None:
         for entry in hass.config_entries.async_entries(HOMEKIT):

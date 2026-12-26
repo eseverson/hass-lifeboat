@@ -1228,7 +1228,7 @@ async def test_no_device_is_taken_back_from_this_servers_matter_server(house: Ho
     assert house.keeper.problems == {lock: OWN_SERVER}
     # Confirming would not help, and the record is still needed.
     assert house.issue("standby_replaced") is None
-    assert not await house.keeper.async_confirm_replaced()
+    assert not await house.keeper.async_confirm_replaced(OWN_FABRIC, None)
     assert hass_storage[STORE]["data"]["adopted"] == {lock: record}
     # Nor are the standby's names and page changed by what another server's node IDs say.
     assert held(house) == []
