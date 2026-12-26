@@ -298,9 +298,14 @@ class StandbyLink:
         """Run a command on the standby."""
         if self._stopped or not self.connected:
             raise StandbyUnavailable("Not connected to the standby")
-        if command not in _ANY_PROTOCOL and self.info.protocol != PROTOCOL:
-            raise StandbyError("protocol", "The standby runs an incompatible version of Lifeboat")
+        if command not in _ANY_PROTOCOL:
+            self.check_protocol()
         return await self._connection.call(command, timeout, fields)
+
+    def check_protocol(self) -> None:
+        """Raise StandbyError if the standby would not understand what this server asks of it."""
+        if self.info.protocol != PROTOCOL:
+            raise StandbyError("protocol", "The standby runs an incompatible version of Lifeboat")
 
     async def refresh(self) -> HelloInfo:
         """Ask again who the standby is: its Matter server can start, or be replaced, while we stay connected."""

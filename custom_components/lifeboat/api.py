@@ -392,7 +392,7 @@ async def ws_test_zigbee_takeover(hass: HomeAssistant, connection: websocket_api
             vol.Required("devices"): list,
             # What the primary holds on to without having anything to say about it.
             vol.Optional("held", default=list): list,
-            # The unique IDs of WLED, ESPHome and HomeKit devices that it could not share yet.
+            # The unique IDs of the WLED and ESPHome devices that it could not share yet, and of all HomeKit accessories that are to be here.
             vol.Optional("wanted", default=list): list,
         }
     )

@@ -547,7 +547,7 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
         message = {
             "devices": [item for group in described.values() for item in group],
             "held": [*({"kind": held.kind.value, "standby_ref": held.standby_ref} for held in others), *unreadable],
-            "wanted": [*self._wanted(targets), *self._wanted_accessories(targets, records)],
+            "wanted": [*self._wanted(targets), *self._wanted_accessories(targets)],
         }
         if message != self._described:
             self._asked_again = 0

@@ -2,7 +2,8 @@
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any
 
@@ -12,7 +13,7 @@ from homeassistant.helpers import device_registry as dr
 from .const import ENTRY_TIMEOUT, REASON_UPDATE, RELEASE_TIMEOUT
 from .entry_sharing import REASON_NOT_CONNECTED, REASON_NOT_SEEN
 from .homekit import HomeKitRefused, async_add_controller, async_controllers, async_remove_controller, async_shared_accessory, async_standby_unique_id
-from .link import StandbyLink
+from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import REASON_REPLACED, Refused
 from .plan import Adopted, Kind, Target
 
@@ -52,19 +53,33 @@ class HomeKitSharing(ABC):
 
     async def _share_homekit(self, targets: list[Target], release: list[str]) -> None:
         """Release first, then go through all others in every run: an accessory can have lost the key, and its address can be new to the standby."""
-        for device_id in release:
-            # This does not wait for the standby: this server can remove the key alone.
-            if device_id in self.adopted and self.adopted[device_id].kind is Kind.HOMEKIT and await self._failed(device_id, self._release_accessory):
-                self._follow_up()
-        for target in targets:
-            held = self.adopted.get(target.device_id)
+        wanted = [target.device_id for target in targets if target.kind is Kind.HOMEKIT]
+        leaving = [device_id for device_id in release if device_id in self.adopted and self.adopted[device_id].kind is Kind.HOMEKIT]
+        if wanted and self.link.connected and self.link.info.homekit_error is not None:
+            # Whoever puts that right does not have to restart the standby, and nothing announces it.
+            self._follow_up()
+            # Without an answer, what it said before still holds.
+            with suppress(StandbyUnavailable, StandbyError):
+                await self.link.refresh()
+        # The standby may have an entry for these whose ID was lost, and hears only from the description after this that nobody wants it. It would try the rejected key for as long as the others take.
+        last = [device_id for device_id in leaving if self.adopted[device_id].is_unfinished and device_id not in wanted]
+        await self._release_accessories([device_id for device_id in leaving if device_id not in last])
+        for device_id in wanted:
+            held = self.adopted.get(device_id)
             # A record of another kind stays as it is, and what is left of an old one has to go first.
-            if target.kind is not Kind.HOMEKIT or (held is not None and (held.kind is not Kind.HOMEKIT or held.releasing)):
+            if held is not None and (held.kind is not Kind.HOMEKIT or held.releasing):
                 continue
             if not self.link.connected:
                 # Connecting starts another run.
-                self.problems[target.device_id] = REASON_NOT_CONNECTED
-            elif await self._failed(target.device_id, self._adopt_accessory):
+                self.problems[device_id] = REASON_NOT_CONNECTED
+            elif await self._failed(device_id, self._adopt_accessory):
+                self._follow_up()
+        await self._release_accessories(last)
+
+    async def _release_accessories(self, device_ids: list[str]) -> None:
+        """This does not wait for the standby: this server can remove the keys alone."""
+        for device_id in device_ids:
+            if await self._failed(device_id, self._release_accessory):
                 self._follow_up()
 
     def _refuse_if_replaced(self) -> None:
@@ -73,10 +88,8 @@ class HomeKitSharing(ABC):
             raise Refused(REASON_REPLACED)
 
     async def _adopt_accessory(self, device_id: str) -> None:
-        if self.link.info.homekit_error is not None:
-            # Whoever puts that right does not have to restart the standby, and nothing announces it.
-            self._follow_up()
-            await self.link.refresh()
+        # The command after adding the key would find out too late.
+        self.link.check_protocol()
         self._refuse_if_replaced()
         info = self.link.info
         if (controller := info.homekit_controller) is None:
@@ -128,15 +141,15 @@ class HomeKitSharing(ABC):
             return Refused(REASON_NOT_CONNECTED)
         try:
             await self._call_entry("lifeboat/release_entry", RELEASE_TIMEOUT, entry_id=held.standby_ref[0])
-        except Exception as err:
+        except (Refused, StandbyUnavailable, StandbyError) as err:
             _LOGGER.debug("The standby did not let go of %s: %r", device_id, err)
             # This is tried again even if the accessory refuses, which alone would not be.
             self._follow_up()
             return err
         return None
 
-    def _wanted_accessories(self, targets: list[Target], usable: Collection[str]) -> list[str]:
-        """The unique IDs of the accessories that the standby is to have or keep, but that have no usable record: none, one of another standby, or one whose sharing was cut off. The standby may have an entry for them already."""
+    def _wanted_accessories(self, targets: list[Target]) -> list[str]:
+        """The unique IDs of all accessories that the standby is to have or keep. The entry ID on record is not enough: it can be the one of an older entry, if the standby has a new one and this server never heard of it."""
         wanted = {target.device_id for target in targets if target.kind is Kind.HOMEKIT}
         wanted |= {device_id for device_id, held in self.adopted.items() if held.kind is Kind.HOMEKIT and device_id not in self._leaving}
-        return [unique_id for device_id in sorted(wanted.difference(usable)) if (unique_id := async_standby_unique_id(self.hass, device_id))]
+        return [unique_id for device_id in sorted(wanted) if (unique_id := async_standby_unique_id(self.hass, device_id))]

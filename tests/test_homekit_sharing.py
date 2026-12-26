@@ -4,6 +4,7 @@ import asyncio
 import logging
 from contextlib import suppress
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -14,10 +15,11 @@ from homeassistant.helpers import label_registry as lr
 from pyhap.hap_handler import HAPServerHandler
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.const import CHANGE_LIMIT, REASON_UPDATE
+from custom_components.lifeboat.const import CHANGE_LIMIT, PROTOCOL, REASON_UPDATE
 from custom_components.lifeboat.entry_sharing import REASON_NOT_CONNECTED, REASON_NOT_SEEN
 from custom_components.lifeboat.homekit import REASON_NO_ROOM, REASON_NOT_ADMIN
-from custom_components.lifeboat.matter_sharing import REASON_REPLACED
+from custom_components.lifeboat.link import StandbyLink
+from custom_components.lifeboat.matter_sharing import REASON_REPLACED, REASON_UNEXPECTED
 from custom_components.lifeboat.plan import KEPT_NO_LABEL, KEPT_NOT_RUNNING, Adopted, Kind
 
 from .fake_accessory import FakeAccessory, is_connected, set_up_entry, without_room
@@ -69,6 +71,10 @@ class HomeKit:
     def knows_standby(self, device_id: str, controller_id: str = STANDBY) -> str | None:
         """What the accessory takes the standby for, or None if it does not know it."""
         return self.accessories[device_id].controllers().get(controller_id)
+
+    def unique_id(self, device_id: str) -> str:
+        """The unique ID of the entry that the standby has for the accessory."""
+        return self.accessories[device_id].driver.state.mac.lower()
 
     async def turn_off(self, device_id: str) -> None:
         await self.accessories[device_id].stop()
@@ -171,7 +177,7 @@ async def test_sharing(house: Household, homekit: HomeKit, hass_storage: dict[st
     described = house.sent("describe")[-1]
     [device] = described["devices"]
     assert (device["kind"], device["standby_ref"], [entity["entity_id"] for entity in device["entities"] if entity["show"]]) == ("homekit_controller", ["e-1"], ["climate.thermostat"])
-    assert (described["held"], described["wanted"]) == ([], [])
+    assert (described["held"], described["wanted"]) == ([], [homekit.unique_id(thermostat)])
     # Only the commands made for it are used.
     assert house.sent("adopt_entry") == []
 
@@ -306,6 +312,17 @@ async def test_an_older_standby_without_the_command(house: Household, homekit: H
     assert house.keeper.adopted == {}
 
 
+async def test_a_standby_that_speaks_another_protocol(house: Household, homekit: HomeKit, hass_storage: dict[str, Any]) -> None:
+    """It takes no commands, so the key would be of no use there."""
+    thermostat = await homekit.add()
+    before = homekit.accessories[thermostat].controllers()
+    house.hello(protocol=PROTOCOL + 1)
+    await house.start()
+    assert house.keeper.problems == {thermostat: "The standby runs an incompatible version of Lifeboat"}
+    assert homekit.accessories[thermostat].controllers() == before
+    assert (house.keeper.adopted, stored(hass_storage)) == ({}, {})
+
+
 async def test_a_standby_without_an_identity_says_why(house: Household, homekit: HomeKit) -> None:
     """An update of Lifeboat would not help. Once that is put right there, nobody has to restart anything."""
     thermostat = await homekit.add()
@@ -322,6 +339,28 @@ async def test_a_standby_without_an_identity_says_why(house: Household, homekit:
     await house.later(11 * MINUTES)
     await until(lambda: house.keeper.adopted == {thermostat: finished()})
     assert house.keeper.problems == {}
+
+
+async def test_a_standby_without_an_identity_is_asked_once_in_each_run(house: Household, homekit: HomeKit) -> None:
+    accessories = [await homekit.add(), await homekit.add()]
+    house.hello(homekit_controller=None, homekit_key=None, homekit_error="The disk is full")
+    await house.start()
+    house.server.received.clear()
+    await house.keeper.reconcile()
+    assert len(house.sent("hello")) == 1
+
+    # What it said before still holds if it does not answer that, also for a new accessory.
+    house.server.replies["lifeboat/hello"] = "unknown_error"
+    accessories.append(await homekit.add())
+    await house.keeper.reconcile()
+    assert house.keeper.problems == dict.fromkeys(accessories, "The disk is full")
+
+    # Without any accessory, nobody needs to know.
+    for device_id in accessories:
+        house.label(device_id, False)
+    house.server.received.clear()
+    await house.keeper.reconcile()
+    assert house.sent("hello") == []
 
 
 async def test_nothing_is_added_without_the_standby(house: Household, homekit: HomeKit, caplog: pytest.LogCaptureFixture) -> None:
@@ -351,7 +390,6 @@ async def test_an_accessory_this_server_is_not_connected_to_waits(house: Househo
     await homekit.turn_on(thermostat)
     await house.later(11 * MINUTES)
     await until(lambda: house.keeper.adopted == {thermostat: finished()})
-    await until(lambda: house.sent("describe")[-1]["wanted"] == [])
 
     # What the standby has stays as it is.
     await homekit.turn_off(thermostat)
@@ -476,7 +514,7 @@ async def test_cut_off_after_adding(house: Household, homekit: HomeKit) -> None:
     await house.keeper.reconcile()
     assert house.keeper.adopted == {thermostat: finished()}
     described = house.sent("describe")[-1]
-    assert ([item["standby_ref"] for item in described["devices"]], described["held"], described["wanted"]) == ([["e-1"]], [], [])
+    assert ([item["standby_ref"] for item in described["devices"]], described["held"], described["wanted"]) == ([["e-1"]], [], [accessory_id])
 
 
 async def test_an_unfinished_accessory_that_is_disabled_here_is_still_wanted(house: Household, homekit: HomeKit) -> None:
@@ -490,6 +528,29 @@ async def test_an_unfinished_accessory_that_is_disabled_here_is_still_wanted(hou
     await house.keeper.reconcile()
     assert house.keeper.adopted == {thermostat: UNFINISHED}
     assert house.sent("describe")[-1] == {"devices": [], "held": [], "wanted": [entry.data["AccessoryPairingID"].lower()]}
+
+
+@pytest.mark.parametrize("then", ["connected", "off", "disabled"])
+async def test_an_entry_that_the_record_does_not_name_is_still_wanted(house: Household, homekit: HomeKit, then: str) -> None:
+    """Somebody has deleted the first one on the standby, and the reply about the second was lost. The standby would delete that one too, and until this server reaches the accessory again, it would have none."""
+    thermostat = await homekit.add()
+    unique_id = homekit.unique_id(thermostat)
+    await house.start()
+    homekit.entries.clear()
+    house.server.replies["lifeboat/adopt_homekit"] = lose_reply(homekit)
+    house.server.received.clear()
+    await house.keeper.reconcile()
+    assert list(homekit.entries) == ["e-2"]
+    if then == "off":
+        await homekit.turn_off(thermostat)
+    elif then == "disabled":
+        await house.hass.config_entries.async_set_disabled_by(homekit.entry(thermostat).entry_id, ConfigEntryDisabler.USER)
+    # Something else is news, so the standby gets a description in any case.
+    house.add()
+    await house.keeper.reconcile()
+    assert house.keeper.adopted[thermostat] == finished("e-1")
+    assert (descriptions := house.sent("describe"))
+    assert [described["wanted"] for described in descriptions] == [[unique_id]] * len(descriptions)
 
 
 async def test_an_unfinished_accessory_that_goes_off_waits(house: Household, homekit: HomeKit) -> None:
@@ -531,6 +592,43 @@ async def test_label_taken_off_while_unfinished_and_off(house: Household, homeki
     await house.keeper.reconcile()
     assert house.keeper.adopted == {thermostat: Adopted(Kind.HOMEKIT, [], controller=STANDBY, releasing=True)}
     assert house.sent("describe")[-1] == {"devices": [], "held": [], "wanted": []}
+
+
+async def test_an_unfinished_accessory_is_released_last(house: Household, homekit: HomeKit) -> None:
+    """The standby may have an entry for it, and hears only from the description that nobody wants that. Sharing the others can take minutes, and it would try a rejected key all that time."""
+    unlabeled, other = await homekit.add(), await homekit.add()
+    house.server.replies["lifeboat/adopt_homekit"] = lose_reply(homekit)
+    await house.start()
+    assert house.keeper.adopted == {unlabeled: UNFINISHED, other: UNFINISHED}
+    seen = []
+
+    def adopt(message: dict[str, Any]) -> dict[str, Any]:
+        seen.append(homekit.knows_standby(unlabeled))
+        return homekit.adopt(message)
+
+    house.server.replies["lifeboat/adopt_homekit"] = adopt
+    house.label(unlabeled, False)
+    await house.keeper.reconcile()
+    assert seen == ["regular"]
+    assert homekit.knows_standby(unlabeled) is None
+    assert list(house.keeper.adopted) == [other]
+    assert house.sent("describe")[-1]["wanted"] == [homekit.unique_id(other)]
+
+
+async def test_a_label_put_back_on_an_unfinished_accessory(house: Household, homekit: HomeKit) -> None:
+    """One run is enough to finish the release and share it again."""
+    thermostat = await homekit.add()
+    house.server.replies["lifeboat/adopt_homekit"] = lose_reply(homekit)
+    await house.start()
+    await homekit.turn_off(thermostat)
+    house.label(thermostat, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted[thermostat].releasing
+    await homekit.turn_on(thermostat)
+    house.label(thermostat, True)
+    house.server.replies["lifeboat/adopt_homekit"] = homekit.adopt
+    await house.keeper.reconcile()
+    assert (homekit.knows_standby(thermostat), house.keeper.adopted) == ("regular", {thermostat: finished()})
 
 
 def never_answer(monkeypatch: pytest.MonkeyPatch, request: str) -> asyncio.Event:
@@ -660,6 +758,26 @@ async def test_neither_the_standby_nor_the_accessory_lets_go(house: Household, h
     assert (homekit.knows_standby(thermostat), house.keeper.adopted, homekit.entries, house.keeper.problems) == (None, {}, {}, {})
 
 
+async def test_a_bug_in_a_release_is_not_hidden(house: Household, homekit: HomeKit, caplog: pytest.LogCaptureFixture) -> None:
+    """The accessory is off too, and that would be all the user hears of."""
+    thermostat = await homekit.add()
+    await house.start()
+    await homekit.turn_off(thermostat)
+    call = StandbyLink.call
+
+    async def fail(link: StandbyLink, command: str, **fields: Any) -> dict[str, Any]:
+        if command == "lifeboat/release_entry":
+            raise TypeError("A bug")
+        return await call(link, command, **fields)
+
+    house.label(thermostat, False)
+    with patch.object(StandbyLink, "call", fail):
+        await house.keeper.reconcile()
+    assert house.keeper.problems == {thermostat: REASON_UNEXPECTED}
+    assert house.keeper.adopted == {thermostat: finished(releasing=True)}
+    assert "TypeError: A bug" in caplog.text
+
+
 async def test_the_standby_is_asked_again_although_the_accessory_refuses(house: Household, homekit: HomeKit) -> None:
     """A refusal of the accessory alone is not tried again before the next run."""
     thermostat = await homekit.add()
@@ -730,6 +848,17 @@ async def test_the_standby_is_off_while_unlabeled(house: Household, homekit: Hom
     assert house.sent("release_entry") == [{"entry_id": "e-1"}]
 
 
+async def test_releases_of_other_kinds_are_left_to_them(house: Household, homekit: HomeKit) -> None:
+    """A Matter device cannot be released without the standby."""
+    lock = house.add()
+    await house.start()
+    records = dict(house.keeper.adopted)
+    await go_offline(house)
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == records
+
+
 @pytest.mark.parametrize("others", ["none", "one that runs", "one that is ignored"])
 @pytest.mark.parametrize("is_off", [False, True])
 async def test_deleting_the_accessory_here(house: Household, homekit: HomeKit, others: str, is_off: bool) -> None:
@@ -783,7 +912,7 @@ async def test_an_accessory_that_is_disabled_here_stays_shared(house: Household,
     await house.keeper.reconcile()
     assert house.keeper.adopted == {thermostat: finished()}
     assert (homekit.knows_standby(thermostat), house.sent("release_entry")) == ("regular", [])
-    assert house.sent("describe")[-1] == {"devices": [], "held": [{"kind": "homekit_controller", "standby_ref": ["e-1"]}], "wanted": []}
+    assert house.sent("describe")[-1] == {"devices": [], "held": [{"kind": "homekit_controller", "standby_ref": ["e-1"]}], "wanted": [homekit.unique_id(thermostat)]}
 
 
 @pytest.mark.parametrize("is_finished", [True, False])
