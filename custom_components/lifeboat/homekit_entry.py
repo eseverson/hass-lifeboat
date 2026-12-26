@@ -18,6 +18,7 @@ from homeassistant.util.hass_dict import HassKey
 from .const import DOMAIN, SETUP_TIMEOUT, TEST_TIMEOUT
 from .entries import REASON_IGNORED
 from .homekit import HOMEKIT, REASON_OWN_ENTRY, HomeKitFailed, SharedAccessory
+from .storage import async_save
 
 if TYPE_CHECKING:
     from homeassistant.components.homekit_controller.connection import HKDevice
@@ -89,7 +90,7 @@ async def async_controller(hass: HomeAssistant) -> Controller:
             if (stored := await store.async_load()) is None:
                 key = Ed25519PrivateKey.generate()
                 stored = {"controller_id": str(uuid4()), "public_key": key.public_key().public_bytes_raw().hex(), "private_key": key.private_bytes_raw().hex()}
-                await store.async_save(stored)
+                await async_save(store, stored)
                 # If it could not be written, Home Assistant only logs that. After the next restart, this would be another standby to the primary.
                 if await store.async_load() is None:
                     raise HomeKitFailed(f"{_NO_KEY}: it could not be stored")

@@ -81,6 +81,13 @@ async def test_hello_says_why_there_is_no_identity(hass: HomeAssistant, primary)
     assert (await primary(HELLO))["result"]["homekit_error"] is None
 
 
+async def test_a_disk_that_cannot_be_written_does_not_turn_the_primary_away(hass: HomeAssistant, primary) -> None:
+    """Home Assistant 2027.1 raises that, and earlier versions only log it."""
+    with patch("homeassistant.helpers.storage.Store.async_save", side_effect=WriteError("No space left on device")):
+        assert (await primary(HELLO))["success"]
+        assert (await primary("lifeboat/heartbeat"))["success"]
+
+
 @pytest.mark.parametrize(
     ("label", "expected"),
     # Having no name is not the same as not being able to say it.

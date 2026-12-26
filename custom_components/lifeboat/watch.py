@@ -21,6 +21,7 @@ from .network import tcp_open
 from .outage import Event, OutageDetector, Probe, Status
 from .outbox import OUTAGE, Outbox, compose
 from .safety import SafetyWatch
+from .storage import async_save
 
 if TYPE_CHECKING:
     from .radio import Radio
@@ -388,7 +389,7 @@ class Watcher:
         }
         if data != self._saved:
             self._saved = data
-            await self._store.async_save(data)
+            await async_save(self._store, data)
 
     @callback
     def _announce(self, event: Event, outage_started: float | None, now: float) -> None:

@@ -21,6 +21,7 @@ from .keeper import Keeper, PrimaryConfigEntry
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .naming import async_name, entity_key
 from .plan import ENTRY_KINDS, Adopted, Kind, Target
+from .storage import async_save
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -186,7 +187,7 @@ class Coverage:
         for issue_id in self._issues:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         # This also cancels a delayed one.
-        await self._store.async_save(self._data())
+        await async_save(self._store, self._data())
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:

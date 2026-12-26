@@ -6,12 +6,13 @@ import signal
 import socket
 from contextlib import suppress
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import aiohttp
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util.file import WriteError
 from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.lifeboat.outbox import OUTAGE, Outbox
@@ -87,6 +88,17 @@ async def test_the_messages_of_a_slot_arrive_in_order(hass: HomeAssistant, stand
     assert push.delivered == ["on", "off"]
     outbox.send("sink", message("on again"))
     assert push.delivered == ["on", "off", "on again"]
+
+
+async def test_a_disk_that_cannot_be_written_holds_up_no_message(hass: HomeAssistant, outbox: Outbox, caplog: pytest.LogCaptureFixture) -> None:
+    """Home Assistant 2027.1 raises that, and earlier versions only log it."""
+    slow = Slow(hass, "phone")
+    outbox.send("sink", message("sink on"))
+    outbox.send("sink", message("sink off"))
+    with patch("homeassistant.helpers.storage.Store.async_save", side_effect=WriteError("No space left on device")):
+        slow.go.set()
+        await until(lambda: slow.accepted == ["sink on", "sink off"])
+    assert "No space left on device" in caplog.text
 
 
 async def test_replacing_drops_all_that_is_pending_in_the_slot(hass: HomeAssistant, outbox: Outbox, world: World) -> None:

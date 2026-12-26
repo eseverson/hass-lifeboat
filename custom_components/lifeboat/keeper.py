@@ -56,6 +56,7 @@ from .plan import (
     paired_entities,
     why_kept,
 )
+from .storage import async_save
 from .zigbee import async_why_not_shared
 from .zigbee_sharing import NetworkRecord, ZigbeeSharing, load_network
 
@@ -688,7 +689,7 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
 
     async def _async_save(self) -> None:
         if (data := self._records()) != self._saved:
-            await self._store.async_save(data)
+            await async_save(self._store, data)
             self._saved = data
             self._notify(False)
 
