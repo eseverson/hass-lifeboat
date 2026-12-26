@@ -6,7 +6,7 @@
 
 | Evidence | Devices | Meaning |
 | --- | --- | --- |
-| `live` | Matter, ESPHome, WLED | The device has answered the standby. |
+| `live` | Matter, ESPHome, WLED, HomeKit | The device has answered the standby. |
 | `mirrored` | MQTT | The standby has the state of the device from the broker. |
 | `prepared` | Zigbee | A [takeover](zigbee.md#test-the-takeover) has worked for the device. |
 
@@ -28,7 +28,7 @@ Lifeboat reports problems under **Settings > System > Repairs** on the main serv
 | *Device* has only one free pairing slot | Confirm that the standby may use it, or remove another controller from the device. |
 | *Device* has no free pairing slot | Remove a controller you no longer use from the device. |
 | The standby may still be paired with *device* | Open **Manage fabrics** on the device's page, remove the standby if it is listed, then confirm. |
-| The standby was replaced | Confirm to pair your devices with the new standby. Do not confirm if the old one is coming back. |
+| The standby was replaced | Confirm to share your devices with the new standby. Do not confirm if the old one is coming back. Devices that are switched off keep the pairing with the old one until they are back. |
 | The standby may still be using the Zigbee radio | Wait a few minutes. Lifeboat asks the standby again every minute. If the issue stays, restart Home Assistant on the standby. |
 | The standby may still have a copy of the Zigbee network | Follow the reason given in the issue. Lifeboat tries again every 10 minutes. |
 
@@ -47,6 +47,18 @@ Lifeboat cannot alert you if:
 ### A Matter device stays at "The standby got no answer from the device"
 
 The standby's pairing may have been removed on the device by hand. Remove the label, wait until the device is gone from **Settings > Devices & services** on the standby, and add the label again.
+
+### The standby has its own HomeKit entry for an accessory
+
+Do not simply delete an entry that Lifeboat did not create. If the standby was made from a backup of the main server, the entry is a copy, and deleting it unpairs the accessory from the main server. Switch the accessory off or disconnect it from the network first. Then delete the entry on the standby and switch the accessory on again. Lifeboat adds an entry of its own within about 10 minutes.
+
+### A HomeKit accessory shows "Failed to unload" on the standby
+
+Restart Home Assistant on the standby. This happens if you reload or disable the entry there by hand while the accessory rejects the standby's pairing.
+
+### The log of the standby shows `TransportNotSupportedError`
+
+Home Assistant logs this error each time Lifeboat removes a HomeKit accessory from the standby. It is harmless.
 
 ### Both servers ask whether encryption was removed from an ESPHome device
 

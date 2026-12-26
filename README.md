@@ -31,6 +31,7 @@ The standby is not a copy of your main server. It has none of its automations, h
 | Matter | A free pairing slot on the device. Thread devices also need a border router that does not depend on the main server. |
 | ESPHome | An encryption key in the device's configuration (`api:` > `encryption:` > `key:`). |
 | WLED | None. |
+| HomeKit | An accessory on the network that the main server controls through the HomeKit Device integration. |
 | MQTT | MQTT discovery, and a broker that keeps running without the main server (see [MQTT failover](docs/mqtt-failover.md)). The same goes for software such as Zigbee2MQTT. |
 | Zigbee (ZHA) | A Silicon Labs radio that is connected over the network, not by USB (see [Zigbee](docs/zigbee.md)). |
 
@@ -79,6 +80,8 @@ To change these settings later, choose **Reconfigure** on the main server or **C
 ### 3. Label your devices
 
 On the main server, add the label `critical` to devices or to individual entities. Labeling a device includes its controls, such as lights, locks and switches, and its safety sensors for water, smoke, gas, carbon monoxide and heat. Other sensors need the label themselves, and cause no alerts. Lifeboat picks up a label within a minute; pairing a Matter device can take a few minutes more.
+
+Sharing the first HomeKit accessory loads Home Assistant's Bluetooth and discovery integrations on the standby, if they are not loaded yet; you can ignore the devices that they discover.
 
 ### 4. Check that it works
 
