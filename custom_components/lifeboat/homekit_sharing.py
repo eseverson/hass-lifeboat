@@ -12,7 +12,7 @@ from homeassistant.helpers import device_registry as dr
 
 from .const import ENTRY_TIMEOUT, REASON_UPDATE, RELEASE_TIMEOUT
 from .entry_sharing import REASON_NOT_CONNECTED, REASON_NOT_SEEN
-from .homekit import HomeKitRefused, async_add_controller, async_controllers, async_remove_controller, async_shared_accessory, async_standby_unique_id
+from .homekit import HomeKitFailed, HomeKitRefused, async_add_controller, async_controllers, async_remove_controller, async_shared_accessory, async_standby_unique_id
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter_sharing import REASON_REPLACED, Refused
 from .plan import Adopted, Kind, Target
@@ -70,6 +70,12 @@ class HomeKitSharing(ABC):
             found += [device_id for device_id in self._unreadable_of(Kind.HOMEKIT) if isinstance(known := self._unreadable[device_id].get("controller"), str) and known != controller]
         return found
 
+    @callback
+    def _ask_about_accessories(self) -> None:
+        """Ask the user about the accessories that are on record with another standby, or no longer, as things are now."""
+        others = self._of_another_standby()
+        self._note_replaced(Kind.HOMEKIT, self.link.info.homekit_controller if others else None, others)
+
     async def _share_homekit(self, targets: list[Target], release: list[str]) -> None:
         """Share every accessory that is wanted, in every run: one can have lost the key, and its address can be new to the standby. Release the others before that, except those that the standby lets go of only after the next description."""
         wanted = [target.device_id for target in targets if target.kind is Kind.HOMEKIT]
@@ -80,8 +86,8 @@ class HomeKitSharing(ABC):
             # Without an answer, what it said before still holds.
             with suppress(StandbyUnavailable, StandbyError):
                 await self.link.refresh()
-        others = self._of_another_standby()
-        self._note_replaced(Kind.HOMEKIT, self.link.info.homekit_controller if others else None, others)
+        # That can have changed who it is.
+        self._ask_about_accessories()
         replaced = [device_id for device_id, held in self._replaced.items() if held.kind is Kind.HOMEKIT]
         # The standby may have an entry for these whose ID was lost, and hears only from the description after this that nobody wants it. It would try the rejected key for as long as the others take.
         last = [device_id for device_id in leaving if self.adopted[device_id].is_unfinished and device_id not in wanted]
@@ -198,6 +204,7 @@ class HomeKitSharing(ABC):
         if controller is None or self.link.info is None or self.link.info.homekit_controller != controller:
             return False
         self._set_aside(self._of_another_standby())
+        self._ask_about_accessories()
         return True
 
     async def _remove_orphaned_accessory(self, device_id: str, records: dict[str, Adopted]) -> None:
@@ -207,4 +214,9 @@ class HomeKitSharing(ABC):
         if self.link.info is not None and self.link.info.homekit_controller in (None, held.controller):
             # Otherwise it would go on trying the key. If that fails, it changes nothing here: the standby may be gone for good.
             await self._release_there(device_id, held)
-        await self._remove_key(device_id, held)
+        try:
+            await self._remove_key(device_id, held)
+        except HomeKitFailed:
+            # The standby may have let go. If the accessory still has the label, it is to get back there.
+            self._follow_up()
+            raise

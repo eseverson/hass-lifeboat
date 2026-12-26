@@ -196,7 +196,7 @@
         },
         "abort": {
           "not_loaded": "Lifeboat is not running. Try again once it is.",
-          "not_replaced": "The previous standby is back, or the new one cannot be identified right now. Nothing was changed."
+          "not_replaced": "The standby has changed again since this question was asked, or it cannot be identified right now. Nothing was changed."
         }
       }
     }

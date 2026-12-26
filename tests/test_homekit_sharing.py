@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 from unittest.mock import patch
@@ -20,7 +21,7 @@ from homeassistant.helpers import label_registry as lr
 from pyhap.hap_handler import HAPServerHandler
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.lifeboat.const import CHANGE_LIMIT, DOMAIN, PROTOCOL, REASON_UPDATE
+from custom_components.lifeboat.const import CHANGE_LIMIT, DOMAIN, PROTOCOL, REASON_UPDATE, RETRY_AFTER
 from custom_components.lifeboat.entry_sharing import REASON_NOT_CONNECTED, REASON_NOT_SEEN
 from custom_components.lifeboat.homekit import REASON_NO_ROOM, REASON_NOT_ADMIN
 from custom_components.lifeboat.link import StandbyLink
@@ -1009,6 +1010,19 @@ async def submit(house: Household, flow_id: str) -> str | None:
     return result.get("reason")
 
 
+def hold_pairing(house: Household) -> Callable[[], None]:
+    """Have the standby take its time with pairing a Matter device, which can be minutes. Returns how to let it finish."""
+    pair, reply = house.server.replies["lifeboat/adopt_matter"], asyncio.get_running_loop().create_future()
+    house.server.replies["lifeboat/adopt_matter"] = reply
+
+    def finish() -> None:
+        [message] = house.sent("adopt_matter")
+        house.server.replies["lifeboat/adopt_matter"] = pair
+        reply.set_result(pair(message))
+
+    return finish
+
+
 def note_controllers(homekit: HomeKit, monkeypatch: pytest.MonkeyPatch) -> list[set[str]]:
     """Whenever a key is added to an accessory, what standbys it knows until then."""
     add, noted = HAPServerHandler._handle_add_pairing, []
@@ -1268,6 +1282,93 @@ async def test_a_confirmation_during_a_run(house: Household, homekit: HomeKit, t
     assert asked_about(house) == (None if then == OTHER else ("The hall", None, THIRD))
 
 
+@pytest.mark.parametrize("fabric", [OTHER_FABRIC, FABRIC], ids=["both changed", "only HomeKit changed"])
+async def test_an_answered_question_stays_answered_while_a_device_is_paired(house: Household, homekit: HomeKit, fabric: str) -> None:
+    """Matter comes before the accessories. The user would take a question that is back for a confirmation that has failed."""
+    thermostat, _ = await homekit.add("The hall"), house.add()
+    await house.start()
+    await homekit.connect_as(OTHER, fabric)
+    if fabric == FABRIC:
+        house.add("door")
+    form, finish = await open_form(house), hold_pairing(house)
+    assert await submit(house, form) is None
+    await until(lambda: house.sent("adopt_matter"))
+    assert homekit.knows_standby(thermostat, OTHER) is None
+    assert asked_about(house) is None
+    finish()
+    await until(lambda: homekit.knows_standby(thermostat, OTHER))
+    await house.keeper.reconcile()
+    assert (asked_about(house), house.keeper.problems) == (None, {})
+
+
+@pytest.mark.parametrize("now", [OTHER, THIRD], ids=["the form did not name it", "it has changed again"])
+async def test_what_was_not_confirmed_is_asked_while_a_device_is_paired(house: Household, homekit: HomeKit, now: str) -> None:
+    """The answer about Matter does not make anybody wait for the question about the accessories, and that is about the standby that there is now."""
+    thermostat, lock = await homekit.add("The hall"), house.add()
+    await house.start()
+    await homekit.connect_as(STANDBY if now == OTHER else OTHER, OTHER_FABRIC)
+    form = await open_form(house)
+    if now == OTHER:
+        await homekit.connect_as(OTHER, OTHER_FABRIC)
+        assert asked_about(house) == ("The hall, The lock", OTHER_FABRIC, OTHER)
+    else:
+        # No run has noticed yet.
+        link = house.entry.runtime_data.link
+        house.hello(homekit_controller=THIRD, homekit_key=KEYS[THIRD])
+        link.info = dataclasses.replace(link.info, homekit_controller=THIRD, homekit_key=KEYS[THIRD])
+    finish = hold_pairing(house)
+    assert await submit(house, form) is None
+    await until(lambda: house.sent("adopt_matter"))
+    assert asked_about(house) == ("The hall", None, now)
+    finish()
+    await until(lambda: lock in house.keeper.adopted)
+    await house.keeper.reconcile()
+    assert asked_about(house) == ("The hall", None, now)
+    assert {controller for controller in KEYS if controller and homekit.knows_standby(thermostat, controller)} == {STANDBY}
+
+
+@pytest.mark.parametrize("confirmed", ["HomeKit", "Matter"])
+async def test_what_was_not_confirmed_is_asked_while_the_standby_is_away(house: Household, homekit: HomeKit, confirmed: str) -> None:
+    """Without the standby, the run after the confirmation hardly waits for anything. Home Assistant deletes the issue when the form is done, which must not take the other question with it."""
+    await homekit.add("The hall"), house.add()
+    await house.start()
+    await homekit.connect_as(*((OTHER, FABRIC) if confirmed == "HomeKit" else (STANDBY, OTHER_FABRIC)))
+    form = await open_form(house)
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    await go_offline(house)
+    assert await submit(house, form) is None
+    await until(lambda: asked_about(house) == (("The lock", OTHER_FABRIC, None) if confirmed == "HomeKit" else ("The hall", None, OTHER)))
+
+
+@pytest.mark.parametrize(
+    ("fabric", "controller", "still_asked"),
+    [(OTHER_FABRIC, OTHER, None), (OTHER_FABRIC, None, ("The hall", None, OTHER)), (None, OTHER, ("The lock", OTHER_FABRIC, None))],
+    ids=["both", "Matter", "HomeKit"],
+)
+async def test_a_confirmation_leaves_only_what_it_does_not_name(house: Household, homekit: HomeKit, fabric: str | None, controller: str | None, still_asked: tuple[str, str | None, str | None] | None) -> None:
+    """At once, not only after the run that follows."""
+    await homekit.add("The hall"), house.add()
+    await house.start()
+    await homekit.connect_as(OTHER, OTHER_FABRIC)
+    assert await house.keeper.async_confirm_replaced(fabric, controller)
+    assert asked_about(house) == still_asked
+
+
+@pytest.mark.parametrize("now", [THIRD, STANDBY], ids=["yet another one", "the previous one"])
+async def test_the_question_is_up_to_date_while_a_device_is_paired(house: Household, homekit: HomeKit, now: str) -> None:
+    """Whoever confirmed the old one would wait for the pairing, only to hear that it does not hold any more."""
+    await homekit.add("The hall")
+    await house.start()
+    await homekit.connect_as(OTHER)
+    house.add()
+    finish = hold_pairing(house)
+    connecting = asyncio.create_task(homekit.connect_as(now))
+    await until(lambda: house.sent("adopt_matter"))
+    assert asked_about(house) == (("The hall", None, THIRD) if now == THIRD else None)
+    finish()
+    await connecting
+
+
 async def test_confirming_while_the_standby_is_away(house: Household, homekit: HomeKit) -> None:
     """The old key can go at once. Whatever takes the new standby waits, and nobody is asked twice."""
     thermostat, lock = await homekit.add("The hall"), house.add()
@@ -1491,7 +1592,7 @@ async def test_a_standby_that_reports_no_identity_is_not_another_one(house: Hous
 
 async def test_an_identity_that_turns_out_to_be_another_one(house: Household, homekit: HomeKit) -> None:
     """The standby could not read its identity at first, and has got a new one since."""
-    thermostat, new = await homekit.add(), await homekit.add(labeled=False)
+    thermostat, new = await homekit.add("The hall"), await homekit.add(labeled=False)
     await house.start()
     house.hello(homekit_controller=None, homekit_key=None, homekit_error="The standby has no key for HomeKit accessories: see the log there")
     await house.reconnect()
@@ -1502,6 +1603,8 @@ async def test_an_identity_that_turns_out_to_be_another_one(house: Household, ho
     assert house.keeper.problems == dict.fromkeys((thermostat, new), REASON_REPLACED)
     assert (homekit.knows_standby(thermostat, OTHER), homekit.knows_standby(new, OTHER)) == (None, None)
     assert set(house.keeper.adopted) == {thermostat}
+    # This run has learned it, so nobody has to wait for the next one.
+    assert asked_about(house) == ("The hall", None, OTHER)
 
 
 # Removing a key without the standby.
@@ -1569,6 +1672,22 @@ async def test_an_orphan_action_that_fails_changes_nothing(house: Household, hom
     await homekit.turn_off(thermostat)
     assert await refused(house, thermostat) == ("pairing_not_removed", NOT_CONNECTED)
     assert (house.sent("release_entry"), house.keeper.adopted) == ([], {thermostat: finished()})
+
+
+async def test_an_orphan_action_that_fails_halfway_is_followed_up(house: Household, homekit: HomeKit, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The standby has let go, and then the accessory keeps the key. As long as it has the label, it is to be shared, and nobody else would see to that before the next change or day."""
+    thermostat = await homekit.add()
+    await house.start()
+    await let_changes_settle(house)
+    house.server.received.clear()
+    with monkeypatch.context() as patched:
+        patched.setattr(HAPServerHandler, "_handle_remove_pairing", lambda handler, _: handler._send_authentication_error_tlv_response(b"\x02"))
+        assert (await refused(house, thermostat))[0] == "pairing_not_removed"
+    assert (homekit.knows_standby(thermostat), homekit.entries, len(house.sent("release_entry"))) == ("regular", {}, 1)
+    assert house.keeper.adopted == {thermostat: finished()}
+    await house.later(RETRY_AFTER + 1)
+    await until(lambda: house.keeper.adopted == {thermostat: finished("e-2")})
+    assert homekit.entries == {"e-2": homekit.accessories[thermostat].driver.state.mac}
 
 
 @pytest.mark.parametrize("since", ["not confirmed", "confirmed", "the previous one is back"])

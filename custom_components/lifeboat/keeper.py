@@ -359,6 +359,8 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
             self._notify(True)
 
     async def _run(self) -> None:
+        # The accessories come last, and pairing the other devices can take minutes. The question must not be out of date for as long.
+        self._ask_about_accessories()
         configured = self.entry.data[CONF_LABEL]
         if (label := choose_label(self.hass, configured, self._label)) is None:
             # Nothing is released: a label deleted by mistake would unpair everything. Only what has been begun is finished.
@@ -632,7 +634,8 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
             if not any(has_changed):
                 return False
             await self._async_save()
-        self.async_request()
+        # Not at once: a run starts right away, and can raise the question about the rest before Home Assistant deletes the issue, which it does when the form is done.
+        self.hass.loop.call_soon(self.async_request)
         return True
 
     async def async_remove_orphaned_pairing(self, device_id: str) -> None:

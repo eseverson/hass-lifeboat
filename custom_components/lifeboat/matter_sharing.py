@@ -350,6 +350,7 @@ class MatterSharing(ABC):
             return False
         self._set_aside([*(device_id for device_id, held in self.adopted.items() if held.kind is Kind.MATTER), *self._unreadable_of(Kind.MATTER)])
         self._fabric = fabric
+        self._note_replaced(Kind.MATTER, None, [])
         return True
 
     async def _remove_orphaned_matter(self, device_id: str, records: dict[str, Adopted]) -> None:
