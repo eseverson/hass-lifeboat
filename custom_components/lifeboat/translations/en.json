@@ -191,7 +191,7 @@
         "step": {
           "confirm": {
             "title": "Share these devices with the new standby?",
-            "description": "The standby has a new identity, as after a reinstallation. The keys or pairings of the previous one are still on these devices: {devices}.\n\nIf you confirm, Lifeboat removes them and shares the devices that have the label with the new standby. The previous one can then no longer control them.\n\nIf the previous standby will be back, do not confirm. Until one of the two happens, none of these devices is shared or taken back."
+            "description": "The standby has a new identity, as after a reinstallation. The keys or pairings of the previous one are still on these devices: {devices}.\n\nIf you confirm, Lifeboat removes them and shares the devices that have the label with the new standby. The previous one can then no longer control them. Switch it off if it is still running, because it would keep trying to connect.\n\nIf the previous standby will be back, do not confirm. Until one of the two happens, none of these devices is shared or taken back."
           }
         },
         "abort": {

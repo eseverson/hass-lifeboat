@@ -2,7 +2,7 @@
 
 Deleting the integration does not remove the standby's pairings from your Matter devices or HomeKit accessories. To remove those as well:
 
-1. Check that all HomeKit accessories that have or had the label are available on the main server. Lifeboat cannot remove the standby's pairing from one that is not, even though it disappears from the standby. If you have to switch one on, wait 15 minutes, because Lifeboat tries again only every 10 minutes.
+1. Check that all HomeKit accessories that have or had the label are available on the main server. Lifeboat cannot remove the standby's pairing from one that is not, even though that accessory still disappears from the standby. If you have to switch one on, wait 15 minutes, because Lifeboat tries again only every 10 minutes.
 2. Remove the label from all devices. Deleting the label itself does not unpair anything.
 3. Wait until the WLED, ESPHome and HomeKit devices that Lifeboat added are gone from **Settings > Devices & services** on the standby, and until **Manage fabrics** on each Matter device's page on the main server no longer lists the standby. Lifeboat needs its records for this, so do not delete it earlier. Other HomeKit entries stay on the standby; [do not simply delete them](troubleshooting.md#the-standby-has-its-own-homekit-entry-for-an-accessory).
 4. Delete Lifeboat on the standby, then on the main server.

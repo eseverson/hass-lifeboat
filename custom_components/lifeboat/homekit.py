@@ -25,7 +25,7 @@ HOMEKIT: Final = "homekit_controller"
 REASON_TRANSPORT: Final = "Only HomeKit accessories on the network can be shared, not those on Bluetooth or Thread"
 REASON_NOT_ADMIN: Final = "The accessory does not let this server add another controller"
 REASON_NO_ROOM: Final = "The accessory has no room for another controller"
-REASON_OWN_ENTRY: Final = "The standby has its own HomeKit entry for this accessory, which Lifeboat did not create"
+REASON_OWN_ENTRY: Final = "The standby has its own HomeKit entry for this accessory, which Lifeboat did not create. Do not simply delete it there: that can unpair the accessory from this server too"
 REASON_CANNOT_SHARE: Final = "Update Lifeboat on this server: it cannot share HomeKit accessories with this Home Assistant"
 
 _NOT_CONNECTED: Final = "This server is not connected to the accessory"
