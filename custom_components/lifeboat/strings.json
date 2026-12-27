@@ -41,7 +41,7 @@
           "router_host": "Router address"
         },
         "data_description": {
-          "url": "The standby's Home Assistant, for example http://standby.local:8123.",
+          "url": "The standby's Home Assistant, for example {example_url}.",
           "token": "A long-lived access token of an administrator on the standby.",
           "label": "Devices with this label are kept controllable from the standby.",
           "address": "The URL at which the standby reaches this server.",
@@ -57,7 +57,7 @@
           "router_host": "Router address"
         },
         "data_description": {
-          "url": "The standby's Home Assistant, for example http://standby.local:8123.",
+          "url": "The standby's Home Assistant, for example {example_url}.",
           "label": "Devices with this label are kept controllable from the standby. After a change, Lifeboat asks before it unpairs devices that only have the old label.",
           "address": "The URL at which the standby reaches this server.",
           "router_host": "Optional, but without it the standby takes a loss of its own network for an outage of this server. With it, no outage is reported while the router does not answer either. An IP address is best, because a name may not resolve during an outage. It has to answer on port 53 (DNS)."

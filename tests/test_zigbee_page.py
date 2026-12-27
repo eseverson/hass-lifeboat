@@ -453,7 +453,7 @@ async def test_which_devices_are_not_in_the_copy(scene: Scene, caplog: pytest.Lo
         assert [entry.unique_id for entry in (*known, unknown, loose) if async_is_missing(hass, entry)] == ["late"]
     # Nor while ZHA does not run, or if it keeps its devices elsewhere one day.
     assert not async_is_missing(hass, unknown)
-    with patch("homeassistant.components.zha.helpers.get_zha_data", return_value=SimpleNamespace(gateway_proxy=object())):
+    with patch.dict(hass.data, {"zha": SimpleNamespace(gateway_proxy=object())}):
         assert not async_is_missing(hass, unknown)
 
 

@@ -156,7 +156,7 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
         schema = _primary_schema(self.hass, with_token=self.source not in (SOURCE_REAUTH, SOURCE_RECONFIGURE))
         # The token is never sent back to the browser.
         suggested = {key: value for key, value in values.items() if key != CONF_TOKEN}
-        return self.async_show_form(step_id=step_id, data_schema=self.add_suggested_values_to_schema(schema, suggested), errors=errors)
+        return self.async_show_form(step_id=step_id, data_schema=self.add_suggested_values_to_schema(schema, suggested), errors=errors, description_placeholders={"example_url": "http://standby.local:8123"})
 
     async def async_step_standby(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}

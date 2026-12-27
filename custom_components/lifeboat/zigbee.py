@@ -33,10 +33,11 @@ from homeassistant.util.hass_dict import HassKey
 from .const import CONF_ADDRESS, DOMAIN, RADIO_FREE_LIMIT, RADIO_PAUSE, RADIO_TAKE_LIMIT, SETUP_TIMEOUT
 from .watch import Watcher, ZigbeeRecord, async_get_watcher
 
-# ZHA and its libraries are only installed where Zigbee is used, so everything from them is imported where it is needed.
+# ZHA's libraries are only installed where Zigbee is used, so everything from them is imported where it is needed. Nothing is imported from the integration itself: hassfest would then want it in the manifest's after_dependencies, and a standby that restarts must not wait for ZHA before it checks whether ZHA may run.
 
 _LOGGER = logging.getLogger(__name__)
 
+# Also the key of hass.data under which ZHA keeps its gateway and its YAML configuration.
 ZHA: Final = "zha"
 
 REASON_OWN_ZHA: Final = "The standby has a Zigbee integration of its own, which Lifeboat leaves alone"
@@ -66,7 +67,7 @@ _TOO_NEW: Final = "The copy of the Zigbee network is from a newer ZHA: update Ho
 _NOT_COPY: Final = "The database that ZHA would use on the standby is not the copy of the main server's Zigbee network"
 _NO_BACKUP: Final = "The copy of the Zigbee network has no backup of the network's settings and key, which ZHA makes on the main server when it starts"
 
-# ZHA's name for its database in the config folder. Its own constant is only there once it is loaded.
+# ZHA's name for its database in the config folder.
 _USUAL: Final = "zigbee.db"
 
 # Names by which an address leads to the server itself. The second one is that of the add-on for radios that also do Thread.
@@ -361,11 +362,9 @@ def _zhas_database(hass: HomeAssistant) -> Path | None:
     """Where ZHA keeps its database here, or None as long as it is not started. The YAML configuration can name another place than the usual one, but ZHA has that only once it is started."""
     if ZHA not in hass.config.components:
         return None
-    from homeassistant.components.zha.const import DEFAULT_DATABASE_NAME  # noqa: PLC0415
-    from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
     from zigpy.config import CONF_DATABASE  # noqa: PLC0415
 
-    return Path(get_zha_data(hass).yaml_config.get(CONF_DATABASE, hass.config.path(DEFAULT_DATABASE_NAME))).absolute()
+    return Path(hass.data[ZHA].yaml_config.get(CONF_DATABASE, hass.config.path(_USUAL))).absolute()
 
 
 # On the primary.
@@ -409,9 +408,7 @@ def async_fingerprint(hass: HomeAssistant) -> str | None:
     if (entry := _running_entry(hass)) is None:
         return None
     try:
-        from homeassistant.components.zha.helpers import get_zha_gateway  # noqa: PLC0415
-
-        network = get_zha_gateway(hass).state.network_info
+        network = hass.data[ZHA].gateway_proxy.gateway.state.network_info
         settings = [str(setting) for setting in (network.channel, network.pan_id, network.extended_pan_id, network.network_key.seq)]
     except Exception:
         # Of any type: a later Home Assistant may keep this elsewhere. A change is then in the next hourly copy.
@@ -892,9 +889,7 @@ def async_is_missing(hass: HomeAssistant, entry: er.RegistryEntry) -> bool:
         # ZHA knows the whole of which this is a part.
         device = devices.async_get(device.parent_device_id)
     try:
-        from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
-
-        if device is None or (gateway := get_zha_data(hass).gateway_proxy) is None:
+        if device is None or (gateway := hass.data[ZHA].gateway_proxy) is None:
             return False
         known = {*map(str, gateway.device_proxies), *(group.device_identifier for group in gateway.group_proxies.values())}
     except Exception:
@@ -927,9 +922,7 @@ def _entries(hass: HomeAssistant, unique_id: str) -> list[er.RegistryEntry]:
 @callback
 def _mains_devices(hass: HomeAssistant, entity_id: str) -> list[Any] | None:
     """The devices behind an entity that are always awake: its own, or the members of its group. None if ZHA does not have the entity, or does not run."""
-    from homeassistant.components.zha.helpers import get_zha_data  # noqa: PLC0415
-
-    if (gateway := get_zha_data(hass).gateway_proxy) is None or (reference := gateway.get_entity_reference(entity_id)) is None:
+    if ZHA not in hass.data or (gateway := hass.data[ZHA].gateway_proxy) is None or (reference := gateway.get_entity_reference(entity_id)) is None:
         return None
     data = reference.entity_data
     devices = [member.device for member in data.group_proxy.group.members] if data.is_group_entity else [data.device_proxy.device]

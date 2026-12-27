@@ -180,6 +180,7 @@ async def test_primary_errors(hass: HomeAssistant, server: FakeStandby, pauses, 
     assert result["errors"] == {"base": error}
     # What was typed stays, except the token, which must not be sent back.
     assert suggestions(result)["address"] == "https://primary.test"
+    assert result["description_placeholders"]["example_url"]
     assert "token" not in suggestions(result)
 
     server.token, server.replies = good
@@ -250,6 +251,7 @@ async def test_reconfigure_changes_everything_but_the_token(hass: HomeAssistant,
     lr.async_get(hass).async_create("Vital")
     result = await primary_entry.start_reconfigure_flow(hass)
     assert [str(key) for key in result["data_schema"].schema] == ["url", "label", "address", "router_host"]
+    assert result["description_placeholders"]["example_url"]
     assert suggestions(result) == {"url": server.url, "label": "critical", "address": "http://primary.test:8123", "router_host": "router.test"}
     # An emptied router field is left out of the input.
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"url": server.url, "label": "vital", "address": "http://moved.test:8123"})
