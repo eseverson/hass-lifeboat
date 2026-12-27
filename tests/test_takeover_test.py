@@ -239,7 +239,7 @@ class Network:
 def zha_devices(stage: Scene, world: World) -> Iterator[Network]:
     """Have ZHA create the entities once it runs, as the real one does."""
     network = Network(stage, world)
-    with patch("homeassistant.components.zha.binary_sensor.async_setup_entry", network.create), patch("custom_components.lifeboat.radio.wall_time", lambda: world.wall), patch("custom_components.lifeboat.api.wall_time", lambda: world.wall):
+    with patch("homeassistant.components.zha.binary_sensor.async_setup_entry", network.create), patch("custom_components.lifeboat.radio.wall_time", lambda: world.wall), patch("custom_components.lifeboat.device_api.wall_time", lambda: world.wall):
         yield network
 
 

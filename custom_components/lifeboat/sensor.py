@@ -9,7 +9,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import COVERAGE_SENSOR, DOMAIN
 from .coverage import Coverage
-from .keeper import PrimaryConfigEntry
+from .primary import PrimaryConfigEntry
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: PrimaryConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:

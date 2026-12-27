@@ -4,13 +4,12 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Callable, Collection, Coroutine
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, fields, replace
 from datetime import timedelta
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 import probatio as vol
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_DEVICE_ID
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -25,12 +24,12 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
-from .const import CHANGE_DELAY, CHANGE_LIMIT, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, TEST_ALERT_TIMEOUT, ZIGBEE_CHANGE_COPIES
+from .const import CHANGE_DELAY, CHANGE_LIMIT, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, ZIGBEE_CHANGE_COPIES
 from .entries import async_does_harm
 from .entry_sharing import EntrySharing
 from .homekit import HomeKitFailed
 from .homekit_sharing import HomeKitSharing
-from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
+from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter import MatterFailed, async_fabric_id
 from .matter_sharing import REASON_OWN_SERVER, REASON_REPLACED, MatterSharing
 from .naming import async_describe, async_name
@@ -56,13 +55,10 @@ from .plan import (
     paired_entities,
     why_kept,
 )
+from .primary import PrimaryConfigEntry, async_get_primary
 from .storage import async_save
 from .zigbee import async_why_not_shared
 from .zigbee_sharing import NetworkRecord, ZigbeeSharing, load_network
-
-# It imports this module.
-if TYPE_CHECKING:
-    from .coverage import Coverage
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,7 +66,6 @@ LABEL_ISSUE: Final = "label_missing"
 LABEL_CHANGED_ISSUE: Final = "label_changed"
 REPLACED_ISSUE: Final = "standby_replaced"
 REMOVE_ORPHANED_PAIRING: Final = "remove_orphaned_pairing"
-SEND_TEST_ALERT: Final = "send_test_alert"
 TEST_ZIGBEE_TAKEOVER: Final = "test_zigbee_takeover"
 
 
@@ -723,35 +718,10 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
         ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
 
-@dataclass
-class PrimaryData:
-    """What runs on the primary."""
-
-    link: StandbyLink
-    keeper: Keeper
-    coverage: Coverage
-
-    async def stop(self) -> None:
-        """Say goodbye and end everything. The goodbye waits for nothing: without it, a restart is soon taken for an outage."""
-        self.coverage.halt()
-        self.keeper.halt()
-        try:
-            await self.link.stop()
-        finally:
-            try:
-                await self.coverage.stop()
-            finally:
-                await self.keeper.stop()
-
-
-type PrimaryConfigEntry = ConfigEntry[PrimaryData]
-
-
 @callback
 def async_get_keeper(hass: HomeAssistant) -> Keeper | None:
-    """The keeper of the running primary role, if this instance has it."""
-    data = next((entry.runtime_data for entry in hass.config_entries.async_loaded_entries(DOMAIN)), None)
-    return data.keeper if isinstance(data, PrimaryData) else None
+    """The keeper of the running primary role, if this instance has it and could start it."""
+    return primary.keeper if (primary := async_get_primary(hass)) else None
 
 
 @callback
@@ -764,15 +734,8 @@ def async_register_actions(hass: HomeAssistant) -> None:
     async def remove_orphaned_pairing(call: ServiceCall) -> None:
         await running_keeper().async_remove_orphaned_pairing(call.data[ATTR_DEVICE_ID])
 
-    async def send_test_alert(_call: ServiceCall) -> None:
-        try:
-            await running_keeper().link.call("lifeboat/test_alert", timeout=TEST_ALERT_TIMEOUT)
-        except (StandbyUnavailable, StandbyError) as err:
-            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="test_alert_failed", translation_placeholders={"reason": describe_error(err)}) from err
-
     async def test_zigbee_takeover(_call: ServiceCall) -> ServiceResponse:
         return await running_keeper().async_test_takeover()
 
     async_register_admin_service(hass, DOMAIN, REMOVE_ORPHANED_PAIRING, remove_orphaned_pairing, vol.Schema({vol.Required(ATTR_DEVICE_ID): cv.string}))
-    async_register_admin_service(hass, DOMAIN, SEND_TEST_ALERT, send_test_alert, vol.Schema({}))
     async_register_admin_service(hass, DOMAIN, TEST_ZIGBEE_TAKEOVER, test_zigbee_takeover, vol.Schema({}), SupportsResponse.OPTIONAL)

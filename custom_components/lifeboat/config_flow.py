@@ -15,8 +15,8 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, TextSelector, TextSelectorConfig, TextSelectorType
 
 from .const import CONF_ADDRESS, CONF_AWAY_HINT, CONF_LABEL, CONF_NOTIFY_ACTIONS, CONF_ROLE, CONF_ROUTER_HOST, DEFAULT_LABEL, DOMAIN, PROTOCOL, ROLE_PRIMARY, ROLE_STANDBY
+from .label import find_label
 from .link import Connection, InvalidAuth, StandbyError, StandbyUnavailable, async_hello
-from .plan import find_label
 from .watch import async_router_answers
 
 _TOKEN_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))

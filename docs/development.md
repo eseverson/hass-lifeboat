@@ -7,6 +7,8 @@ uv sync
 uv run pytest -q
 ```
 
+The outage alert has to survive an update of Home Assistant that breaks anything else in Lifeboat. `CORE` in `tests/test_isolation.py` lists the modules it consists of. They must not import any other module of Lifeboat at the top, and the tests there run an outage without the others.
+
 The end-to-end test runs two complete Home Assistant installations with simulated devices. It needs a disposable Docker host that you can reach over SSH and that has passwordless sudo. `--fast` shortens the waiting times, and `--esphome` and `--homekit` include ESPHome and HomeKit devices:
 
 ```sh

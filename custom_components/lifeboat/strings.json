@@ -121,6 +121,10 @@
       "title": "Outage alerts may not work",
       "description": "The standby has found this wrong with its alerts:\n\n{problems}\n\nUntil that is corrected, you may not be told when this server goes down, or be told so while it is running. This message goes away by itself soon after."
     },
+    "sharing_not_started": {
+      "title": "The standby is no longer kept up to date",
+      "description": "Lifeboat could not start what shares devices with the standby, and the log of this server says why. This can happen after an update of Home Assistant that has changed something Lifeboat is built on. The standby still tells you when this server goes down, but new and changed devices do not reach it, and nothing checks whether it could control the devices it has.\n\nUpdate Lifeboat if there is a newer version, and restart Home Assistant."
+    },
     "protocol_mismatch": {
       "title": "The standby runs an incompatible version",
       "description": "The two instances run incompatible versions of Lifeboat. Outages are still detected, but nothing else is kept up to date. Update the older one."

@@ -1,6 +1,7 @@
 """Lifeboat: keep a standby Home Assistant ready to control critical devices."""
 
 import logging
+from types import ModuleType
 
 import probatio as vol
 from homeassistant.const import Platform
@@ -13,15 +14,11 @@ from homeassistant.helpers.typing import ConfigType
 
 from .api import async_register_commands
 from .const import CONF_NOTIFY_ACTIONS, CONF_ROLE, DOMAIN, RETRY_ZIGBEE_TAKEOVER, ROLE_PRIMARY
-from .coverage import Coverage, coverage_store
-from .homekit_entry import async_forget_controller
-from .keeper import Keeper, PrimaryConfigEntry, PrimaryData, async_register_actions, keeper_store
 from .link import StandbyLink
-from .radio import Radio
-from .updates import async_withhold_updates
-from .versions import Versions, versions_store
+from .primary import PrimaryConfigEntry, PrimaryData, async_register_test_alert
 from .watch import LifeboatConfigEntry, Watcher, async_get_watcher, standby_store
-from .zigbee import ZigbeeFailed, async_release_network
+
+# Only what the outage alert needs is imported here, by these modules and by the config flow, without which Home Assistant does not set up the entry. All else is loaded by _async_load where it can fail: an update of Home Assistant can remove what it is built on.
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,14 +26,24 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 STANDBY_PLATFORMS = [Platform.BINARY_SENSOR]
 PRIMARY_PLATFORMS = [Platform.SENSOR]
 NO_ACTIONS_ISSUE = "no_notify_actions"
+SHARING_ISSUE = "sharing_not_started"
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the commands and actions once; the commands cannot be unregistered with an entry."""
-    async_register_commands(hass)
-    async_register_actions(hass)
+    await async_register_commands(hass)
+    async_register_test_alert(hass)
+    try:
+        (await _async_load(hass, "keeper")).async_register_actions(hass)
+    except Exception:
+        _LOGGER.exception("The actions about devices are not available. Outages are announced all the same")
     _register_retry(hass)
     return True
+
+
+async def _async_load(hass: HomeAssistant, name: str) -> ModuleType:
+    """Import a module that the outage alert does not need. Can raise anything."""
+    return await async_import_module(hass, f"{__package__}.{name}")
 
 
 @callback
@@ -64,16 +71,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | Pr
     await _async_add_radio(hass, entry)
     await _async_add_page(hass, entry)
     _check_notify_actions(hass, entry)
-    entry.async_on_unload(async_withhold_updates(hass))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
-    await hass.config_entries.async_forward_entry_setups(entry, STANDBY_PLATFORMS)
+    await _async_withhold_updates(hass, entry)
+    await _async_add_sensor(hass, entry)
     return True
 
 
 async def _async_add_radio(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
     """Take over the Zigbee radio in an outage, if possible. The alerts have to work without it."""
     try:
-        radio = Radio(hass, entry, entry.runtime_data)
+        radio = (await _async_load(hass, "radio")).Radio(hass, entry, entry.runtime_data)
         await radio.async_start()
     except Exception:
         _LOGGER.exception("The standby will not take over the Zigbee radio. Outages are announced all the same")
@@ -84,24 +91,60 @@ async def _async_add_radio(hass: HomeAssistant, entry: LifeboatConfigEntry) -> N
 async def _async_add_page(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
     """Add the page if possible. It is built on parts of Home Assistant that can change with any update, even so that it cannot be imported, and the alerts have to work without it."""
     try:
-        dashboard = await async_import_module(hass, f"{__package__}.dashboard")
-        dashboard.async_setup_dashboard(hass, entry)
+        (await _async_load(hass, "dashboard")).async_setup_dashboard(hass, entry)
     except Exception:
         _LOGGER.exception("Could not add the page to control the essentials. Outages are announced all the same")
 
 
+async def _async_withhold_updates(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
+    """Leave firmware updates to the primary, if possible."""
+    try:
+        entry.async_on_unload((await _async_load(hass, "updates")).async_withhold_updates(hass))
+    except Exception:
+        _LOGGER.exception("The standby may offer firmware updates, which are up to the main server. Outages are announced all the same")
+
+
+async def _async_add_sensor(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
+    """Show in a sensor whether the primary is reachable, if possible."""
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, STANDBY_PLATFORMS)
+    except Exception:
+        _LOGGER.exception("Could not add the sensor for the main server. Outages are announced all the same")
+        return
+    entry.runtime_data.has_sensor = True
+
+
 async def _async_setup_primary(hass: HomeAssistant, entry: PrimaryConfigEntry) -> bool:
     link = StandbyLink(hass, entry)
-    keeper = Keeper(hass, entry, link)
-    primary = entry.runtime_data = PrimaryData(link, keeper, Coverage(hass, entry, link, keeper))
+    primary = entry.runtime_data = PrimaryData(link)
     # Not on EVENT_HOMEASSISTANT_STOP: Home Assistant cancels background tasks, the connection's among them, before firing it.
     entry.async_on_unload(hass.async_add_shutdown_job(HassJob(primary.stop, f"{DOMAIN} goodbye")))
-    await primary.coverage.async_start()
-    await primary.keeper.async_start()
-    await Versions(hass, entry, link).async_start()
-    await hass.config_entries.async_forward_entry_setups(entry, PRIMARY_PLATFORMS)
+    await _async_start_sharing(hass, entry, primary)
+    await _async_compare_versions(hass, entry, link)
     await link.start()
     return True
+
+
+async def _async_start_sharing(hass: HomeAssistant, entry: PrimaryConfigEntry, primary: PrimaryData) -> None:
+    """Share devices with the standby, if possible. Without heartbeats, the standby could not tell an outage, so the link has to work without this."""
+    try:
+        primary.keeper = (await _async_load(hass, "keeper")).Keeper(hass, entry, primary.link)
+        primary.coverage = (await _async_load(hass, "coverage")).Coverage(hass, entry, primary.link, primary.keeper)
+        await primary.coverage.async_start()
+        await primary.keeper.async_start()
+        await hass.config_entries.async_forward_entry_setups(entry, PRIMARY_PLATFORMS)
+    except Exception:
+        _LOGGER.exception("The devices on the standby are not kept up to date. It announces outages all the same")
+        primary.give_up_sharing()
+        ir.async_create_issue(hass, DOMAIN, SHARING_ISSUE, is_fixable=False, severity=ir.IssueSeverity.ERROR, translation_key=SHARING_ISSUE)
+
+
+async def _async_compare_versions(hass: HomeAssistant, entry: PrimaryConfigEntry, link: StandbyLink) -> None:
+    """Tell the user when the standby runs older versions, if possible."""
+    try:
+        await (await _async_load(hass, "versions")).Versions(hass, entry, link).async_start()
+    except Exception:
+        _LOGGER.exception("Nobody is told when the standby runs older versions. It announces outages all the same")
 
 
 @callback
@@ -120,12 +163,18 @@ async def _async_options_updated(hass: HomeAssistant, entry: LifeboatConfigEntry
 async def async_unload_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> bool:
     """Stop watching and let go of the Zigbee radio, or say goodbye to the standby."""
     if entry.data[CONF_ROLE] == ROLE_PRIMARY:
-        if unloaded := await hass.config_entries.async_unload_platforms(entry, PRIMARY_PLATFORMS):
-            await entry.runtime_data.stop()
-        return unloaded
-    if (unloaded := await hass.config_entries.async_unload_platforms(entry, STANDBY_PLATFORMS)) and (radio := entry.runtime_data.radio) is not None:
-        await radio.async_stop()
-    return unloaded
+        primary = entry.runtime_data
+        if primary.coverage is not None and not await hass.config_entries.async_unload_platforms(entry, PRIMARY_PLATFORMS):
+            return False
+        await primary.stop()
+        ir.async_delete_issue(hass, DOMAIN, SHARING_ISSUE)
+        return True
+    watcher = entry.runtime_data
+    if watcher.has_sensor and not await hass.config_entries.async_unload_platforms(entry, STANDBY_PLATFORMS):
+        return False
+    if watcher.radio is not None:
+        await watcher.radio.async_stop()
+    return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | PrimaryConfigEntry) -> None:
@@ -135,23 +184,25 @@ async def async_remove_entry(hass: HomeAssistant, entry: LifeboatConfigEntry | P
     """
     if entry.data[CONF_ROLE] == ROLE_PRIMARY:
         # The role clears its own issues when unloaded.
-        await keeper_store(hass).async_remove()
-        await coverage_store(hass).async_remove()
-        await versions_store(hass).async_remove()
+        await (await _async_load(hass, "keeper")).keeper_store(hass).async_remove()
+        await (await _async_load(hass, "coverage")).coverage_store(hass).async_remove()
+        await (await _async_load(hass, "versions")).versions_store(hass).async_remove()
         return
     ir.async_delete_issue(hass, DOMAIN, NO_ACTIONS_ISSUE)
     await _async_release_network(hass, entry)
     await standby_store(hass).async_remove()
-    await async_forget_controller(hass)
+    await (await _async_load(hass, "homekit_entry")).async_forget_controller(hass)
 
 
 async def _async_release_network(hass: HomeAssistant, entry: LifeboatConfigEntry) -> None:
     """Delete what the standby holds of the primary's Zigbee network. Home Assistant removes Lifeboat in any case, so this is the last time that something can be said about it."""
     watcher = Watcher(hass, entry)
     try:
+        zigbee = await _async_load(hass, "zigbee")
         await watcher.async_load()
-        await async_release_network(hass, watcher)
-    except ZigbeeFailed as err:
-        _LOGGER.warning("Lifeboat is removed and will not try this again, so please delete it yourself. %s", err)
+        try:
+            await zigbee.async_release_network(hass, watcher)
+        except zigbee.ZigbeeFailed as err:
+            _LOGGER.warning("Lifeboat is removed and will not try this again, so please delete it yourself. %s", err)
     except Exception:
         _LOGGER.exception("Could not delete the copy of the Zigbee network with its network key, which is in zigbee.db unless ZHA's settings name another file. Lifeboat is removed and will not try this again, so please delete it yourself")

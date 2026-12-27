@@ -15,6 +15,7 @@ from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integrat
 from .const import SAFETY_CLASSES
 from .entries import REASON_BLUETOOTH_PROXY, async_why_exclusive
 from .homekit import async_why_not_shareable
+from .label import find_label
 from .matter import Pairings, async_node_of
 
 
@@ -115,13 +116,6 @@ ENTRY_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED, Kind.HOMEKIT})
 
 # Those of them that it sets up with the integration's own flow. For HomeKit, that would take the setup code, and an accessory that nobody is paired with.
 FLOW_KINDS: Final = frozenset({Kind.ESPHOME, Kind.WLED})
-
-
-def find_label(hass: HomeAssistant, configured: str) -> str | None:
-    """The ID of the configured label. The user enters a name; an ID works too, and still finds a label that was renamed."""
-    labels = lr.async_get(hass)
-    label = labels.async_get_label_by_name(configured) or labels.async_get_label(configured)
-    return label.label_id if label else None
 
 
 def choose_label(hass: HomeAssistant, configured: str, known: Label | None) -> Label | None:

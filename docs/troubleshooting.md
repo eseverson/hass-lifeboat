@@ -27,6 +27,7 @@ Lifeboat reports problems under **Settings > System > Repairs** on the main serv
 | Home Assistant on the standby is out of date | Update it. Appears when the standby has been at least one monthly release behind the main server for 14 days. |
 | Lifeboat on the standby is out of date | Update it, then restart the standby. |
 | *Device* may not work from the standby | Follow the reason given in the issue. Appears when a device that was covered has not been for 15 minutes. |
+| The standby is no longer kept up to date | Update Lifeboat if there is a newer version, and restart Home Assistant. Otherwise [report it](https://github.com/eseverson/hass-lifeboat/issues) with the error from the log. Outages are still detected. |
 | The label "critical" does not exist | Create it again and label your devices. Nothing is unpaired in the meantime. |
 | Some shared devices do not have the new label | Label them, or confirm that they should be unpaired. |
 | *Device* has only one free pairing slot | Confirm that the standby may use it, or remove another controller from the device. |

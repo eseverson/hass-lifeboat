@@ -905,6 +905,7 @@ async def test_a_connection_lost_during_a_test_is_no_result(house: Household) ->
     ("reply", "reason", "evidence"),
     [
         ("unknown_command", "Update Lifeboat on the standby", None),
+        ("not_started", "refused: not_started", None),
         ("invalid_format", "The standby could not test the device", None),
         ({}, "The standby could not test the device", None),
         ({"ok": "yes", "evidence": "certain", "reason": 5}, "The standby could not test the device", None),

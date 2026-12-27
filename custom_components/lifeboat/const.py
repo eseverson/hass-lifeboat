@@ -88,6 +88,9 @@ REASON_NO_MATTER: Final = "Matter is not running on the standby"
 REASON_NO_TEST: Final = "The standby could not test the device"
 REASON_NO_ANSWER: Final = "The standby got no answer from the device"
 REASON_UPDATE: Final = "Update Lifeboat on the standby"
+# If what deals with devices could not be loaded there. The first is the code of the error.
+ERROR_NOT_STARTED: Final = "not_started"
+REASON_NOT_STARTED: Final = "Lifeboat could not start what controls devices on the standby: see the log there"
 REASON_STARTING: Final = "Home Assistant is still starting on the standby"
 # These two are also on the standby's page.
 REASON_NO_RADIO: Final = "Lifeboat could not start what takes over the Zigbee radio on the standby: see the log there"

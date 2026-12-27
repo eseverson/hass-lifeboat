@@ -549,10 +549,11 @@ async def test_the_day_is_added_after_a_restart_too(scene: Scene, browser: Brows
 async def test_the_day_is_added_if_the_page_was_slow_to_load(stage: Scene, leak: None, world: World, hass_storage: dict[str, Any], tmp_path: Path) -> None:
     """The standby crashed with the radio, and has it again before it has a page. After that, nothing changes until the copy is a day old."""
 
-    async def load(*args: Any) -> Any:
-        module = await async_import_module(*args)
-        await asyncio.sleep(4.5)
-        assert stage.lifeboat.runtime_data.radio.holding
+    async def load(hass: HomeAssistant, name: str) -> Any:
+        module = await async_import_module(hass, name)
+        if name.endswith(".dashboard"):
+            await asyncio.sleep(4.5)
+            assert stage.lifeboat.runtime_data.radio.holding
         return module
 
     stage.zha.loads = stage.zha.creates = stage.radio.takes = 0

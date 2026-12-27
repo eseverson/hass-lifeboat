@@ -16,11 +16,12 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, LOSS_REPORTED_AFTER, REASON_NO_TEST, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR, ZIGBEE_COPY_VALID_FOR
-from .keeper import Keeper, PrimaryConfigEntry
-from .link import StandbyError, StandbyLink, StandbyUnavailable
+from .const import DOMAIN, ERROR_NOT_STARTED, LOSS_REPORTED_AFTER, REASON_NO_TEST, REASON_UPDATE, RETRY_AFTER, RUN_INTERVAL, TEST_FAILED_RETRY, TEST_VALID_FOR, ZIGBEE_COPY_VALID_FOR
+from .keeper import Keeper
+from .link import StandbyError, StandbyLink, StandbyUnavailable, describe_error
 from .naming import async_name, entity_key
 from .plan import ENTRY_KINDS, Adopted, Kind, Target
+from .primary import PrimaryConfigEntry
 from .storage import async_save
 
 _LOGGER = logging.getLogger(__name__)
@@ -437,7 +438,7 @@ class Coverage:
             if err.code in _NO_ANSWER:
                 self._put_off(device_id, plan)
                 return
-            reply = {"reason": REASON_UPDATE} if err.code == "unknown_command" else {}
+            reply = {"reason": describe_error(err)} if err.code in ("unknown_command", ERROR_NOT_STARTED) else {}
         # The device may have been released meanwhile, or paired anew.
         if reply is not None and self._is_current(device_id, plan):
             self._record(device_id, plan, reply)

@@ -48,7 +48,7 @@ from .plan import Adopted, Kind, Target, safety_class
 from .zigbee import PausedZHA, ZigbeeFailed, async_fingerprint, async_make_copy, async_reload_once_waiting, async_resume_zha, async_why_not_handed_over, async_why_not_shared
 
 if TYPE_CHECKING:
-    from .keeper import PrimaryConfigEntry
+    from .primary import PrimaryConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 

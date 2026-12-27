@@ -13,6 +13,7 @@ import probatio as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.importlib import async_import_module
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -20,17 +21,21 @@ from .const import CONF_AWAY_HINT, CONF_NOTIFY_ACTIONS, DOMAIN, DOWN_AFTER, EVAL
 from .network import tcp_open
 from .outage import Event, OutageDetector, Probe, Status
 from .outbox import OUTAGE, Outbox, compose
-from .safety import SafetyWatch
 from .storage import async_save
 
 if TYPE_CHECKING:
     from .radio import Radio
+    from .safety import SafetyWatch
 
 _LOGGER = logging.getLogger(__name__)
 
 type LifeboatConfigEntry = ConfigEntry[Watcher]
 
 NO_ACTION = "No notify action is chosen on the standby: choose one there in the Lifeboat options"
+
+
+_SAFETY_BROKEN = "The alerts about leaks, smoke and gas do not work"
+NO_SAFETY = "The alerts about leaks, smoke and gas could not be started on the standby: see the log there"
 
 
 class AlertNotAccepted(Exception):
@@ -141,6 +146,8 @@ class Watcher:
         self.created: list[str] = []
         # The copy of the primary's Zigbee network, if there is one.
         self.zigbee: ZigbeeRecord | None = None
+        # Whether the sensor that shows the status could be added.
+        self.has_sensor = False
         # What takes over the Zigbee radio. Nothing here depends on it, and it is None if it could not be started.
         self.radio: Radio | None = None
         # The safety sensors that have turned on since the primary was last heard from: those of which this has not been said yet, and those of which it has, but not that they are off again.
@@ -155,7 +162,8 @@ class Watcher:
         self._heard: float | None = None
         self._store = standby_store(hass)
         self.outbox = Outbox(hass, entry, self._async_save)
-        self.safety = SafetyWatch(hass, entry, self, self.outbox)
+        # What announces leaks, smoke and gas. Nothing here depends on it, and it is None if it could not be loaded.
+        self.safety: SafetyWatch | None = None
         self._saved: dict[str, Any] | None = None
         # What the last look at the network found. None until this primary has been looked for.
         self._probe: Probe | None = None
@@ -199,6 +207,8 @@ class Watcher:
         actions = self.entry.options.get(CONF_NOTIFY_ACTIONS, [])
         problems = [] if actions else [NO_ACTION]
         problems += [f"The action {action} does not exist on the standby: choose another one there in the Lifeboat options" for action in actions if not self.hass.services.has_service(*action.split(".", 1))]
+        if self.safety is None:
+            problems.append(NO_SAFETY)
         if not self._probe.router_ok:
             problems.append(
                 f"The router address {self.primary.router_host} does not answer the standby on port {ROUTER_PORT}, and without that answer the standby takes no silence for an outage: correct it, or leave it empty, by reconfiguring Lifeboat on the main server"
@@ -232,7 +242,7 @@ class Watcher:
         self.entry.async_on_unload(self._stop)
         if data:
             self.outbox.resume(data)
-        self._safely(self.safety.start)
+        await self._async_add_safety()
 
     @callback
     def async_listen(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -250,7 +260,7 @@ class Watcher:
         if primary != self.primary:
             self._probe = None
         self.primary = primary
-        self._safely(self.safety.heard)
+        self._tell_safety(lambda safety: safety.heard())
         # It has a new connection, so nobody waits for the result of a test any more.
         self._end_test()
         self._radio_heard()
@@ -259,7 +269,7 @@ class Watcher:
 
     async def async_set_shown(self, shown: list[str]) -> None:
         self.shown = list(shown)
-        self._safely(self.safety.shown_changed)
+        self._tell_safety(lambda safety: safety.shown_changed())
         self._notify()
         await self._async_save()
 
@@ -293,7 +303,7 @@ class Watcher:
 
     async def async_heartbeat(self) -> None:
         self._heard = monotonic()
-        self._safely(self.safety.heard)
+        self._tell_safety(lambda safety: safety.heard())
         self._radio_heard()
         await self._async_apply(self._detector.heartbeat(self._heard))
 
@@ -301,7 +311,7 @@ class Watcher:
     def async_goodbye(self) -> None:
         self._detector.goodbye(monotonic())
         self._heard = None
-        self._safely(self.safety.heard)
+        self._tell_safety(lambda safety: safety.heard())
         # After a restart, its ZHA wants the radio before Lifeboat says hello.
         self._end_test()
         self._notify()
@@ -338,17 +348,32 @@ class Watcher:
         if event is not None:
             self._announce(event, outage_started, now)
         if event is Event.WENT_DOWN:
-            self._safely(self.safety.went_down)
+            self._tell_safety(lambda safety: safety.went_down())
         self._notify()
         await self._async_save()
 
     @callback
-    def _safely(self, call: Callable[[], None], problem: str = "The alerts about leaks, smoke and gas do not work") -> None:
+    def _safely(self, call: Callable[[], None], problem: str) -> None:
         """Call into what the outage alert has to work without: the safety alerts, and the Zigbee takeover."""
         try:
             call()
         except Exception:
             _LOGGER.exception("%s. Outages are announced all the same", problem)
+
+    async def _async_add_safety(self) -> None:
+        """Follow the safety sensors if possible. That takes what knows the devices, which an update of Home Assistant can break."""
+        try:
+            safety = await async_import_module(self.hass, f"{__package__}.safety")
+            self.safety = safety.SafetyWatch(self.hass, self.entry, self, self.outbox)
+        except Exception:
+            _LOGGER.exception("%s. Outages are announced all the same", _SAFETY_BROKEN)
+            return
+        self._tell_safety(lambda safety: safety.start())
+
+    @callback
+    def _tell_safety(self, news: Callable[[SafetyWatch], None]) -> None:
+        if (safety := self.safety) is not None:
+            self._safely(lambda: news(safety), _SAFETY_BROKEN)
 
     @callback
     def _radio_heard(self) -> None:
