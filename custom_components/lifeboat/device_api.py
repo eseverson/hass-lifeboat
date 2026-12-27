@@ -76,6 +76,11 @@ async def async_identity(hass: HomeAssistant) -> dict[str, str | None]:
     return {"matter_fabric": fabric, "matter_label": label, "homekit_controller": controller and controller.controller_id, "homekit_key": controller and controller.public_key, "homekit_error": error}
 
 
+async def async_forget_network(hass: HomeAssistant, watcher: Watcher) -> None:
+    """Delete the copy of the primary's Zigbee network. Raises ZigbeeFailed."""
+    await async_release_network(hass, watcher)
+
+
 # The field is named token because Home Assistant logs messages at debug level, and leaves out what has that name.
 @websocket_api.websocket_command(schema({vol.Required("type"): "lifeboat/adopt_matter", vol.Required("token"): str}))
 @websocket_api.require_admin

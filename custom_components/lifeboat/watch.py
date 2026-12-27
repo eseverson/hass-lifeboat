@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from time import monotonic
 from time import time as wall_time
@@ -50,9 +50,11 @@ class Primary:
     host: str
     port: int
     router_host: str | None = None
+    # Home Assistant's ID of that instance. A restored backup has the same one, and an older version of Lifeboat does not send it.
+    instance_id: str | None = None
 
 
-_PRIMARY = vol.Schema({vol.Required("name"): str, vol.Required("host"): str, vol.Required("port"): int, vol.Optional("router_host"): vol.Any(str, None)}, extra=vol.REMOVE_EXTRA)
+_PRIMARY = vol.Schema({vol.Required("name"): str, vol.Required("host"): str, vol.Required("port"): int, vol.Optional("router_host"): vol.Any(str, None), vol.Optional("instance_id"): vol.Any(str, None)}, extra=vol.REMOVE_EXTRA)
 
 
 def _load_primary(stored: Any) -> Primary | None:
@@ -160,6 +162,9 @@ class Watcher:
         self._detector = OutageDetector(monotonic())
         # When the primary was last heard from, on the monotonic clock. None since this start or its latest goodbye.
         self._heard: float | None = None
+        # The latest connection that has sent a heartbeat, by number, and when an earlier one last did so after it. The primary only ever uses its latest one, so that must have been another server with the same ID.
+        self._newest = 0
+        self._doubled: float | None = None
         self._store = standby_store(hass)
         self.outbox = Outbox(hass, entry, self._async_save)
         # What announces leaks, smoke and gas. Nothing here depends on it, and it is None if it could not be loaded.
@@ -206,6 +211,10 @@ class Watcher:
             return None
         actions = self.entry.options.get(CONF_NOTIFY_ACTIONS, [])
         problems = [] if actions else [NO_ACTION]
+        if self._doubled is not None and monotonic() - self._doubled < DOWN_AFTER:
+            problems.append(
+                f"Two servers report to the standby as {self.primary.name}, as when a copy of it was restored from a backup and is running too. While one of them runs, the standby does not notice that the other is down: switch the copy off, or disable Lifeboat on it. Do not remove the labels there, because that would unpair your devices"
+            )
         problems += [f"The action {action} does not exist on the standby: choose another one there in the Lifeboat options" for action in actions if not self.hass.services.has_service(*action.split(".", 1))]
         if self.safety is None:
             problems.append(NO_SAFETY)
@@ -256,7 +265,19 @@ class Watcher:
         self._zigbee_listeners.add(listener)
         return lambda: self._zigbee_listeners.discard(listener)
 
+    @callback
+    def is_other(self, instance_id: str | None) -> bool:
+        """Whether this ID is that of another server than the primary. One that does not say its ID has an older version, and may be the primary."""
+        return None not in (instance_id, self.primary and self.primary.instance_id) and instance_id != self.primary.instance_id
+
     async def async_hello(self, primary: Primary) -> None:
+        """Remember the primary. Whether it may be the primary has been decided before."""
+        if self.is_other(primary.instance_id):
+            # Neither an outage of the previous one nor its return is news about this one.
+            self._detector = OutageDetector(monotonic())
+            self.since = self._down_since = self._heard = self._doubled = None
+        elif primary.instance_id is None and self.primary is not None:
+            primary = replace(primary, instance_id=self.primary.instance_id)
         if primary != self.primary:
             self._probe = None
         self.primary = primary
@@ -301,8 +322,12 @@ class Watcher:
         self.noted, self.announced = noted, announced
         self.entry.async_create_task(self.hass, self._async_save(), f"{DOMAIN} save")
 
-    async def async_heartbeat(self) -> None:
+    async def async_heartbeat(self, connection: int = 0) -> None:
+        """Note a sign of life. The connections of the primary are numbered in the order in which they said hello."""
         self._heard = monotonic()
+        if connection < self._newest:
+            self._doubled = self._heard
+        self._newest = max(self._newest, connection)
         self._tell_safety(lambda safety: safety.heard())
         self._radio_heard()
         await self._async_apply(self._detector.heartbeat(self._heard))

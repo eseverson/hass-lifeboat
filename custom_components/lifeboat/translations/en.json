@@ -63,6 +63,10 @@
           "router_host": "Optional, but without it the standby takes a loss of its own network for an outage of this server. With it, no outage is reported while the router does not answer either. An IP address is best, because a name may not resolve during an outage. It has to answer on port 53 (DNS)."
         }
       },
+      "replace_primary": {
+        "title": "Replace the other main server?",
+        "description": "{reason}. It can only watch one.\n\nIf you continue, the standby watches this server instead. It no longer tells you when the other one goes down, and it deletes the devices that Lifeboat added for it.\n\nIf the other server is still running, first take the labels off its devices and delete Lifeboat there. Otherwise the standby stays paired with them."
+      },
       "reauth_confirm": {
         "title": "Sign in to the standby again",
         "description": "The standby no longer accepts the access token.",
@@ -116,6 +120,10 @@
     "standby_unreachable": {
       "title": "The standby cannot be reached",
       "description": "Lifeboat has not reached the standby for 10 minutes. Outage alerts and control from the standby may not work. Check that the standby is running and can be reached from here."
+    },
+    "other_primary": {
+      "title": "The standby watches another server",
+      "description": "{reason}. It can only watch one, so it does not tell you when this server goes down.\n\nIf the standby is to watch this server, open Lifeboat under Settings > Devices & services, choose Reconfigure and confirm that the other one is replaced. If not, delete Lifeboat here."
     },
     "alert_not_ready": {
       "title": "Outage alerts may not work",

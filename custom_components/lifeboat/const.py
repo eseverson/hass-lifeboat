@@ -92,6 +92,8 @@ REASON_UPDATE: Final = "Update Lifeboat on the standby"
 ERROR_NOT_STARTED: Final = "not_started"
 REASON_NOT_STARTED: Final = "Lifeboat could not start what controls devices on the standby: see the log there"
 REASON_STARTING: Final = "Home Assistant is still starting on the standby"
+# The code of the error for a server other than the one that the standby watches.
+ERROR_OTHER_PRIMARY: Final = "other_primary"
 # These two are also on the standby's page.
 REASON_NO_RADIO: Final = "Lifeboat could not start what takes over the Zigbee radio on the standby: see the log there"
 REASON_NO_COPY: Final = "The standby has no usable copy of the Zigbee network"

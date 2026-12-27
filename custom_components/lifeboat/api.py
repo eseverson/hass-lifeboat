@@ -1,6 +1,8 @@
 """The commands the primary sends to the standby for the outage alert. Those about devices are in device_api, which the alert has to work without."""
 
 import logging
+from dataclasses import dataclass
+from itertools import count
 from typing import Any, Final
 
 import probatio as vol
@@ -12,7 +14,7 @@ from homeassistant.helpers.importlib import async_import_module
 from homeassistant.loader import async_get_integration
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DOMAIN, ERROR_NOT_STARTED, PROTOCOL, REASON_NOT_STARTED, REASON_STARTING
+from .const import DOMAIN, ERROR_NOT_STARTED, ERROR_OTHER_PRIMARY, PROTOCOL, REASON_NOT_STARTED, REASON_STARTING
 from .watch import AlertNotAccepted, Primary, Watcher, async_get_watcher
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +38,20 @@ DEVICE_COMMANDS: Final = (
 
 # The connection that has said hello last. The primary does not say it again if only Lifeboat is reloaded here.
 CONNECTION: HassKey[websocket_api.ActiveConnection] = HassKey("lifeboat_connection")
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who said hello over a connection."""
+
+    # Counts the connections in the order of their first hello.
+    number: int
+    instance_id: str | None
+
+
+# By connection, for as long as it is open.
+_CALLERS: HassKey[dict[websocket_api.ActiveConnection, Caller]] = HassKey("lifeboat_callers")
+_NUMBERS = count(1)
 
 
 def schema(fields: dict[Any, Any]) -> vol.All:
@@ -63,11 +79,26 @@ def _ws_not_started(_hass: HomeAssistant, connection: websocket_api.ActiveConnec
 
 
 @callback
-def running_watcher(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> Watcher | None:
-    """The running standby, or an error reply if there is none."""
+def running_watcher(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any], *, replacing: bool = False) -> Watcher | None:
+    """The running standby, or an error reply if there is none, or if it watches another server than the one that asks. With replacing, that one is to be watched from now on."""
     if (watcher := async_get_watcher(hass)) is None:
         connection.send_error(msg["id"], "not_standby", "This instance is not set up as a Lifeboat standby")
+        return None
+    caller = hass.data.get(_CALLERS, {}).get(connection)
+    if caller is not None and not replacing and watcher.is_other(caller.instance_id):
+        connection.send_error(msg["id"], ERROR_OTHER_PRIMARY, f"The standby already watches another main server, {watcher.primary.name}")
+        return None
     return watcher
+
+
+@callback
+def _note_caller(hass: HomeAssistant, connection: websocket_api.ActiveConnection, instance_id: str | None) -> None:
+    """Remember who is at the other end until the connection is closed."""
+    callers = hass.data.setdefault(_CALLERS, {})
+    known = callers.get(connection)
+    callers[connection] = Caller(known.number if known else next(_NUMBERS), instance_id)
+    # Home Assistant calls these when the connection is closed.
+    connection.subscriptions[_CALLERS] = lambda: callers.pop(connection, None)
 
 
 @websocket_api.websocket_command(
@@ -79,19 +110,35 @@ def running_watcher(hass: HomeAssistant, connection: websocket_api.ActiveConnect
             vol.Required("primary_host"): str,
             vol.Required("primary_port"): cv.port,
             vol.Optional("router_host", default=None): vol.Any(str, None),
+            vol.Optional("primary_id", default=None): vol.Any(str, None),
+            # Only once the user has confirmed it.
+            vol.Optional("replace", default=False): bool,
         }
     )
 )
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_hello(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Remember the primary and describe this standby."""
-    if (watcher := running_watcher(hass, connection, msg)) is None:
+    """Remember the primary and describe this standby. A server other than the primary is refused: its heartbeats would hide an outage of the primary, and its first description would delete the primary's devices here."""
+    _note_caller(hass, connection, msg["primary_id"])
+    if (watcher := running_watcher(hass, connection, msg, replacing=msg["replace"])) is None:
         return
     hass.data[CONNECTION] = connection
-    await watcher.async_hello(Primary(msg["primary_name"], msg["primary_host"], msg["primary_port"], msg["router_host"]))
+    is_new = watcher.is_other(msg["primary_id"])
+    await watcher.async_hello(Primary(msg["primary_name"], msg["primary_host"], msg["primary_port"], msg["router_host"], msg["primary_id"]))
+    if is_new:
+        watcher.entry.async_create_background_task(hass, _async_forget_network(hass, watcher), f"{DOMAIN} previous Zigbee network")
     versions = {"ha_version": HA_VERSION, "lifeboat_version": str((await async_get_integration(hass, DOMAIN)).version)}
     connection.send_result(msg["id"], {"protocol": PROTOCOL, **await _async_identity(hass), **versions})
+
+
+async def _async_forget_network(hass: HomeAssistant, watcher: Watcher) -> None:
+    """Delete the previous primary's Zigbee network. The new one may have none and would not ask for it, and in an outage, the standby would take the radio of the previous one."""
+    try:
+        device_api = await async_import_module(hass, DEVICE_API)
+        await device_api.async_forget_network(hass, watcher)
+    except Exception:
+        _LOGGER.exception("The Zigbee network of the previous main server may still be on this standby")
 
 
 async def _async_identity(hass: HomeAssistant) -> dict[str, str | None]:
@@ -115,7 +162,8 @@ async def ws_heartbeat(hass: HomeAssistant, connection: websocket_api.ActiveConn
     if watcher.primary is None:
         connection.send_error(msg["id"], "not_paired", "Send lifeboat/hello first")
         return
-    await watcher.async_heartbeat()
+    caller = hass.data.get(_CALLERS, {}).get(connection)
+    await watcher.async_heartbeat(caller.number if caller else 0)
     problems = watcher.alert_problems
     connection.send_result(msg["id"], {} if problems is None else {"alert_problems": problems})
 

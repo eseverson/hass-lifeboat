@@ -10,6 +10,7 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import instance_id
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, MockUser, async_fire_time_changed
@@ -54,9 +55,10 @@ def reauth_flows(hass: HomeAssistant) -> list[dict[str, Any]]:
     return [flow for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN) if flow["context"]["source"] == "reauth"]
 
 
-async def test_hello_then_a_heartbeat_every_30_s(link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+async def test_hello_then_a_heartbeat_every_30_s(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
     hello = server.received[0]
     del hello["id"]
+    assert hello.pop("primary_id") == await instance_id.async_get(hass)
     assert hello == {"type": "lifeboat/hello", "protocol": 1, "primary_name": "noir", "primary_host": "primary.test", "primary_port": 8123, "router_host": "router.test"}
     assert link.connected
     assert link.info == HelloInfo(protocol=1, matter_fabric="0000000000000ABC", matter_label="Lifeboat", ha_version=HA_VERSION, lifeboat_version=LIFEBOAT_VERSION)
@@ -154,6 +156,47 @@ async def test_unreachable_for_10_minutes_is_an_issue(hass: HomeAssistant, prima
     await until(lambda: not link.connected)
     await later(hass, 601)
     assert issue(hass, "standby_unreachable") is not None
+
+
+async def test_a_standby_that_watches_another_server_is_an_issue(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby, pauses: Pauses) -> None:
+    """It can be reached, so that is not what the user is told."""
+    server.replies["lifeboat/hello"] = "other_primary"
+    link = await set_up(hass, primary_entry)
+    await until(lambda: issue(hass, "other_primary"))
+    assert issue(hass, "other_primary").severity is ir.IssueSeverity.ERROR
+    await later(hass, 601)
+    assert issue(hass, "standby_unreachable") is None
+    assert not link.connected and "heartbeat" not in server.types()
+
+    # Then it cannot be reached any more.
+    server.replies["lifeboat/hello"] = "not_standby"
+    await pauses.end()
+    await until(lambda: len(pauses.lengths) == 2)
+    await later(hass, 601)
+    assert (issue(hass, "other_primary"), issue(hass, "standby_unreachable") is None) == (None, False)
+
+    server.replies["lifeboat/hello"] = "other_primary"
+    await pauses.end()
+    await until(lambda: issue(hass, "other_primary"))
+    assert issue(hass, "standby_unreachable") is None
+    server.replies["lifeboat/hello"] = {"protocol": 1}
+    await pauses.end()
+    await until(lambda: link.connected)
+    assert issue(hass, "other_primary") is None
+
+
+async def test_a_replaced_primary_learns_of_it(hass: HomeAssistant, link: StandbyLink, server: FakeStandby, pauses: Pauses) -> None:
+    server.replies |= {"lifeboat/heartbeat": "other_primary", "lifeboat/hello": "other_primary"}
+    await pauses.end()
+    await until(lambda: issue(hass, "other_primary"))
+    assert not link.connected
+
+
+async def test_without_an_id_the_standby_is_told_the_rest(hass: HomeAssistant, primary_entry: MockConfigEntry, server: FakeStandby) -> None:
+    with patch("custom_components.lifeboat.link.instance_id.async_get", side_effect=OSError):
+        link = await set_up(hass, primary_entry)
+        await until(lambda: link.connected)
+    assert "primary_id" not in server.received[0]
 
 
 async def test_stopping_home_assistant_says_goodbye(hass: HomeAssistant, link: StandbyLink, server: FakeStandby) -> None:

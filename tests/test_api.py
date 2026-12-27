@@ -119,7 +119,7 @@ async def test_hello_persists_across_a_reload(hass: HomeAssistant, standby: Mock
     calls = async_mock_service(hass, "notify", "phone")
     await primary(HELLO)
     await primary("lifeboat/heartbeat")
-    assert hass_storage[STORE]["data"]["primary"] == {"name": "noir", "host": "primary.test", "port": 8123, "router_host": "router.test"}
+    assert hass_storage[STORE]["data"]["primary"] == {"name": "noir", "host": "primary.test", "port": 8123, "router_host": "router.test", "instance_id": None}
     assert await hass.config_entries.async_reload(standby.entry_id)
     await hass.async_block_till_done()
     world.open_hosts.remove("primary.test")

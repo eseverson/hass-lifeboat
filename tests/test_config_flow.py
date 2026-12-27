@@ -4,6 +4,7 @@ import ast
 import json
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import probatio
@@ -260,6 +261,57 @@ async def test_reconfigure_changes_everything_but_the_token(hass: HomeAssistant,
     await hass.async_block_till_done()
 
 
+def watching_another(message: dict[str, Any]) -> dict[str, Any] | str:
+    """The reply to a hello of a standby that has a primary already."""
+    return {"protocol": 1} if message.get("replace") else "other_primary"
+
+
+async def test_setup_asks_before_it_replaces_another_primary(hass: HomeAssistant, server: FakeStandby, pauses) -> None:
+    server.replies["lifeboat/hello"] = watching_another
+    result = await start_primary(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server))
+    assert (result["type"], result["step_id"]) == (FlowResultType.FORM, "replace_primary")
+    assert result["description_placeholders"]["reason"]
+    assert not any("replace" in message for message in server.received)
+    assert not lr.async_get(hass).async_list_labels()
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert (result["data"]["url"], result["data"]["token"]) == (server.url, TOKEN)
+    await hass.async_block_till_done()
+
+
+async def test_a_replacement_that_fails_shows_the_form_again(hass: HomeAssistant, server: FakeStandby, pauses) -> None:
+    server.replies["lifeboat/hello"] = watching_another
+    result = await start_primary(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], primary_input(server))
+    server.token = "another"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert (result["step_id"], result["errors"]) == ("primary", {"base": "invalid_auth"})
+    assert "token" not in suggestions(result)
+
+
+async def test_reconfigure_asks_before_it_replaces_another_primary(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:
+    lr.async_get(hass).async_create("critical")
+    server.replies["lifeboat/hello"] = watching_another
+    before = dict(primary_entry.data)
+    result = await primary_entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"url": server.url, "label": "critical", "address": "http://moved.test:8123"})
+    assert (result["step_id"], dict(primary_entry.data)) == ("replace_primary", before)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["reason"] == "reconfigure_successful"
+    assert primary_entry.data["address"] == "http://moved.test:8123"
+    await hass.async_block_till_done()
+
+
+async def test_reauth_never_replaces_another_primary(hass: HomeAssistant, server: FakeStandby, pauses, primary_entry: MockConfigEntry) -> None:
+    server.replies["lifeboat/hello"] = watching_another
+    result = await primary_entry.start_reauth_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"token": TOKEN})
+    assert result["reason"] == "reauth_successful"
+    await hass.async_block_till_done()
+    assert not any("replace" in message for message in server.received)
+
+
 async def test_setup_creates_the_label_if_it_is_missing(hass: HomeAssistant, server: FakeStandby, pauses) -> None:
     def names() -> list[str]:
         return [label.name for label in lr.async_get(hass).async_list_labels()]
@@ -308,7 +360,7 @@ def test_every_issue_action_and_exception_has_a_string() -> None:
         assert ("description" in issue) != ("fix_flow" in issue), name
     fixable = {name for name, issue in strings["issues"].items() if "fix_flow" in issue}
     assert fixable == {"label_changed", "last_slot", "pairing_may_remain", "standby_replaced"}
-    assert set(strings["issues"]) - fixable == {"alert_not_ready", "coverage_lost", "label_missing", "no_notify_actions", "no_slot", "protocol_mismatch", "sharing_not_started", "standby_home_assistant_outdated", "standby_lifeboat_outdated", "standby_unreachable", "zigbee_not_released", "zigbee_radio_not_free"}
+    assert set(strings["issues"]) - fixable == {"alert_not_ready", "coverage_lost", "label_missing", "no_notify_actions", "no_slot", "other_primary", "protocol_mismatch", "sharing_not_started", "standby_home_assistant_outdated", "standby_lifeboat_outdated", "standby_unreachable", "zigbee_not_released", "zigbee_radio_not_free"}
     assert set(strings["exceptions"]) == {"no_pairing", "no_takeover", "not_primary", "not_standby", "pairing_not_removed", "takeover_not_due", "takeover_test_failed", "takeover_test_not_now", "test_alert_failed"}
     actions = yaml.safe_load((component / "services.yaml").read_text())
     assert {name: set((action or {}).get("fields", ())) for name, action in actions.items()} == {name: set(text.get("fields", ())) for name, text in strings["services"].items()}

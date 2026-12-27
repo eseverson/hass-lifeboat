@@ -16,6 +16,7 @@ import aiohttp
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.const import CONF_TOKEN, CONF_URL
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import instance_id
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
@@ -29,6 +30,7 @@ from .const import (
     CONF_ADDRESS,
     CONF_ROUTER_HOST,
     DOMAIN,
+    ERROR_OTHER_PRIMARY,
     GOODBYE_TIMEOUT,
     HEARTBEAT_INTERVAL,
     PROTOCOL,
@@ -43,6 +45,7 @@ _LOGGER = logging.getLogger(__name__)
 UNREACHABLE_ISSUE = "standby_unreachable"
 PROTOCOL_ISSUE = "protocol_mismatch"
 ALERT_ISSUE = "alert_not_ready"
+OTHER_PRIMARY_ISSUE = "other_primary"
 # What is still sent to a standby that speaks another protocol: outage alerts matter most.
 _ANY_PROTOCOL = ("lifeboat/heartbeat", "lifeboat/goodbye")
 
@@ -190,17 +193,23 @@ async def _close(socket: aiohttp.ClientWebSocketResponse | None) -> None:
             await socket.close()
 
 
-def _hello_fields(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, Any]:
+async def _hello_fields(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, Any]:
     address = URL(data[CONF_ADDRESS])
     message: dict[str, Any] = {"protocol": PROTOCOL, "primary_name": hass.config.location_name, "primary_host": address.host, "primary_port": address.port}
     if router_host := data.get(CONF_ROUTER_HOST):
         message["router_host"] = router_host
+    try:
+        message["primary_id"] = await instance_id.async_get(hass)
+    except Exception:
+        # Of any type, as when a new ID cannot be stored. The standby must hear from us all the same.
+        _LOGGER.exception("Could not get the ID of this Home Assistant")
     return message
 
 
-async def async_hello(hass: HomeAssistant, connection: Connection, data: Mapping[str, Any]) -> HelloInfo:
-    """Tell the standby who we are and learn who it is."""
-    return HelloInfo.from_reply(await connection.call("lifeboat/hello", CALL_TIMEOUT, _hello_fields(hass, data)))
+async def async_hello(hass: HomeAssistant, connection: Connection, data: Mapping[str, Any], *, replace: bool = False) -> HelloInfo:
+    """Tell the standby who we are and learn who it is. With replace, it watches this server from now on even if it has watched another one."""
+    fields = await _hello_fields(hass, data)
+    return HelloInfo.from_reply(await connection.call("lifeboat/hello", CALL_TIMEOUT, {**fields, "replace": True} if replace else fields))
 
 
 class AlertCheck:
@@ -294,7 +303,7 @@ class StandbyLink:
         if self._cancel_unreachable is not None:
             self._cancel_unreachable()
             self._cancel_unreachable = None
-        for issue_id in (UNREACHABLE_ISSUE, PROTOCOL_ISSUE, ALERT_ISSUE):
+        for issue_id in (UNREACHABLE_ISSUE, PROTOCOL_ISSUE, ALERT_ISSUE, OTHER_PRIMARY_ISSUE):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     async def call(self, command: str, *, timeout: float = CALL_TIMEOUT, **fields: Any) -> dict[str, Any]:
@@ -312,7 +321,7 @@ class StandbyLink:
 
     async def refresh(self) -> HelloInfo:
         """Ask again who the standby is: its Matter server can start, or be replaced, while we stay connected."""
-        self.info = HelloInfo.from_reply(await self.call("lifeboat/hello", **_hello_fields(self.hass, self.entry.data)))
+        self.info = HelloInfo.from_reply(await self.call("lifeboat/hello", **await _hello_fields(self.hass, self.entry.data)))
         return self.info
 
     @callback
@@ -332,11 +341,30 @@ class StandbyLink:
                 continue
             except (StandbyUnavailable, StandbyError) as err:
                 _LOGGER.debug("No connection to the standby: %s", err)
+                if isinstance(err, StandbyError) and err.code == ERROR_OTHER_PRIMARY:
+                    self._refused(err.message)
+                else:
+                    self._expect_connection()
             # Losing the standby must never end the link.
             except Exception:
                 _LOGGER.exception("Unexpected error in the link to the standby")
             await sleep(self._delay)
             self._delay = min(self._delay * 2, RECONNECT_MAX)
+
+    @callback
+    def _refused(self, reason: str) -> None:
+        """Tell the user that the standby watches another server. It can be reached, so that is not what is wrong."""
+        self._forget_unreachable()
+        ir.async_create_issue(
+            self.hass, DOMAIN, OTHER_PRIMARY_ISSUE, is_fixable=False, severity=ir.IssueSeverity.ERROR, translation_key=OTHER_PRIMARY_ISSUE, translation_placeholders={"reason": reason}
+        )
+
+    @callback
+    def _forget_unreachable(self) -> None:
+        if self._cancel_unreachable is not None:
+            self._cancel_unreachable()
+            self._cancel_unreachable = None
+        ir.async_delete_issue(self.hass, DOMAIN, UNREACHABLE_ISSUE)
 
     async def _session(self) -> None:
         """Connect once and send heartbeats until the connection is lost."""
@@ -371,10 +399,8 @@ class StandbyLink:
         self.info = await async_hello(self.hass, connection, self.entry.data)
         self._ready = True
         self._delay = RECONNECT_FIRST
-        if self._cancel_unreachable is not None:
-            self._cancel_unreachable()
-            self._cancel_unreachable = None
-        ir.async_delete_issue(self.hass, DOMAIN, UNREACHABLE_ISSUE)
+        self._forget_unreachable()
+        ir.async_delete_issue(self.hass, DOMAIN, OTHER_PRIMARY_ISSUE)
         # The token works again, so there is nothing left to sign in to.
         for flow in list(self.entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})):
             self.hass.config_entries.flow.async_abort(flow["flow_id"])
@@ -396,4 +422,5 @@ class StandbyLink:
 
     @callback
     def _async_unreachable(self, _now: datetime) -> None:
+        ir.async_delete_issue(self.hass, DOMAIN, OTHER_PRIMARY_ISSUE)
         ir.async_create_issue(self.hass, DOMAIN, UNREACHABLE_ISSUE, is_fixable=False, severity=ir.IssueSeverity.WARNING, translation_key=UNREACHABLE_ISSUE)

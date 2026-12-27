@@ -22,6 +22,7 @@
 
 - **Do not share one Matter server between the two.** Lifeboat refuses this, because releasing a device would unpair it from your main server.
 - **Keep the clock of the standby correct.** ESPHome devices can take the time from either server.
-- **Use one main server per standby.** Never start a restored copy of the main server with Lifeboat enabled. The standby would take its reports for those of the real server and miss an outage.
+- **A standby watches one main server.** It refuses any other until you confirm that it replaces the first one.
+- **Never start a restored copy of the main server with Lifeboat enabled.** The standby cannot tell the two apart, so while one of them runs, it does not notice that the other is down. Lifeboat reports this under **Settings > System > Repairs** after 15 minutes.
 - **If the standby was made from a backup of the main server,** never simply delete the HomeKit entries that came with it. This unpairs the accessories from the main server. See [how to delete them safely](troubleshooting.md#the-standby-has-its-own-homekit-entry-for-an-accessory).
 - **After a downgrade,** Lifeboat may be unable to read some of its records. It leaves those devices alone until you update again.

@@ -14,7 +14,7 @@ from homeassistant.helpers import label_registry as lr
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, TextSelector, TextSelectorConfig, TextSelectorType
 
-from .const import CONF_ADDRESS, CONF_AWAY_HINT, CONF_LABEL, CONF_NOTIFY_ACTIONS, CONF_ROLE, CONF_ROUTER_HOST, DEFAULT_LABEL, DOMAIN, PROTOCOL, ROLE_PRIMARY, ROLE_STANDBY
+from .const import CONF_ADDRESS, CONF_AWAY_HINT, CONF_LABEL, CONF_NOTIFY_ACTIONS, CONF_ROLE, CONF_ROUTER_HOST, DEFAULT_LABEL, DOMAIN, ERROR_OTHER_PRIMARY, PROTOCOL, ROLE_PRIMARY, ROLE_STANDBY
 from .label import find_label
 from .link import Connection, InvalidAuth, StandbyError, StandbyUnavailable, async_hello
 from .watch import async_router_answers
@@ -80,12 +80,16 @@ async def _async_validate(user_input: dict[str, Any]) -> tuple[dict[str, Any], d
     return data, errors
 
 
-async def _async_check_standby(hass: HomeAssistant, data: Mapping[str, Any]) -> str | None:
-    """Say hello once, and name what is wrong if it does not work."""
+class OtherPrimary(Exception):
+    """The standby watches another server. The text says which."""
+
+
+async def _async_check_standby(hass: HomeAssistant, data: Mapping[str, Any], *, replace: bool = False) -> str | None:
+    """Say hello once, and name what is wrong if it does not work. Raises OtherPrimary, except with replace."""
     try:
         connection = await Connection.open(hass, data[CONF_URL], data[CONF_TOKEN])
         try:
-            info = await async_hello(hass, connection, data)
+            info = await async_hello(hass, connection, data, replace=replace)
         finally:
             await connection.close()
     except InvalidAuth:
@@ -93,6 +97,8 @@ async def _async_check_standby(hass: HomeAssistant, data: Mapping[str, Any]) -> 
     except StandbyUnavailable:
         return "cannot_connect"
     except StandbyError as err:
+        if err.code == ERROR_OTHER_PRIMARY:
+            raise OtherPrimary(err.message) from None
         return _ERROR_CODES.get(err.code, "cannot_connect")
     return None if info.protocol == PROTOCOL else "protocol"
 
@@ -102,6 +108,11 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    def __init__(self) -> None:
+        # What the user has entered, and which server the standby watches, while they are asked whether to replace that one.
+        self._entered: dict[str, Any] = {}
+        self._other = ""
+
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self.async_show_menu(step_id="user", menu_options=[ROLE_PRIMARY, ROLE_STANDBY])
 
@@ -110,14 +121,32 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             data, errors = await _async_validate(user_input)
             if not errors:
-                if error := await _async_check_standby(self.hass, data):
-                    errors = {"base": error}
-                else:
-                    # So that devices can be given it right away.
-                    if find_label(self.hass, data[CONF_LABEL]) is None:
-                        lr.async_get(self.hass).async_create(data[CONF_LABEL])
-                    return self.async_create_entry(title="Lifeboat primary", data={CONF_ROLE: ROLE_PRIMARY, **data})
+                return await self._async_connect(data)
         return self._show_primary_form("primary", user_input or {}, errors)
+
+    async def _async_connect(self, data: dict[str, Any], *, replace: bool = False) -> ConfigFlowResult:
+        """Finish if the standby accepts this server, and otherwise ask again."""
+        entry = self._get_reconfigure_entry() if self.source == SOURCE_RECONFIGURE else None
+        try:
+            error = await _async_check_standby(self.hass, {**entry.data, **data} if entry else data, replace=replace)
+        except OtherPrimary as err:
+            self._entered, self._other = data, str(err)
+            return await self.async_step_replace_primary()
+        if error:
+            errors = {"base": error}
+            return self._show_primary_form("reconfigure", data, errors) if entry else self._show_primary_form("primary", data, errors)
+        if entry:
+            return self.async_update_reload_and_abort(entry, data_updates=data)
+        # So that devices can be given it right away.
+        if find_label(self.hass, data[CONF_LABEL]) is None:
+            lr.async_get(self.hass).async_create(data[CONF_LABEL])
+        return self.async_create_entry(title="Lifeboat primary", data={CONF_ROLE: ROLE_PRIMARY, **data})
+
+    async def async_step_replace_primary(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Ask before the standby stops watching another server."""
+        if user_input is not None:
+            return await self._async_connect(self._entered, replace=True)
+        return self.async_show_form(step_id="replace_primary", description_placeholders={"reason": self._other})
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         entry = self._get_reconfigure_entry()
@@ -131,10 +160,7 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
             if find_label(self.hass, data[CONF_LABEL]) is None:
                 errors[CONF_LABEL] = "label_not_found"
             if not errors:
-                if error := await _async_check_standby(self.hass, {**entry.data, **data}):
-                    errors = {"base": error}
-                else:
-                    return self.async_update_reload_and_abort(entry, data_updates=data)
+                return await self._async_connect(data)
         return self._show_primary_form("reconfigure", user_input or entry.data, errors)
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
@@ -145,8 +171,11 @@ class LifeboatConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             data = {CONF_TOKEN: user_input[CONF_TOKEN].strip()}
-            error = await _async_check_standby(self.hass, {**entry.data, **data})
-            # A token that works is enough here: heartbeats go on even to an incompatible standby.
+            # A token that works is enough here: heartbeats go on even to an incompatible standby, and Repairs says it if the standby watches another server.
+            try:
+                error = await _async_check_standby(self.hass, {**entry.data, **data})
+            except OtherPrimary:
+                error = None
             if error in (None, "protocol"):
                 return self.async_update_reload_and_abort(entry, data_updates=data)
             errors = {"base": error}

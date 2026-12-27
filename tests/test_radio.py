@@ -69,6 +69,8 @@ class Line:
 
     def __init__(self) -> None:
         self._answers: list[asyncio.Future[dict[str, Any]]] = []
+        # What Home Assistant calls when the connection is closed.
+        self.subscriptions: dict[Any, Any] = {}
 
     def expect(self) -> tuple[int, asyncio.Future[dict[str, Any]]]:
         """The number of the next command, and what will be its answer."""

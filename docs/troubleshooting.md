@@ -22,6 +22,7 @@ Lifeboat reports problems under **Settings > System > Repairs** on the main serv
 | --- | --- |
 | Nobody is told about an outage | Select a notify action under **Configure** on the standby. |
 | The standby cannot be reached | Check that the standby and its Lifeboat integration are running. If Home Assistant also asks you to sign in to the standby again, enter a new token. Appears after 10 minutes. |
+| The standby watches another server | To use the standby for this server, choose **Reconfigure** in Lifeboat and confirm that the other server is replaced. Otherwise delete Lifeboat here. |
 | Outage alerts may not work | Correct the setting named in the issue. Appears after 15 minutes. If you ignore the issue, new problems stay hidden until all are corrected or the main server restarts. |
 | The standby runs an incompatible version | Update the older of the two Lifeboat installations. Outages are still detected. |
 | Home Assistant on the standby is out of date | Update it. Appears when the standby has been at least one monthly release behind the main server for 14 days. |
