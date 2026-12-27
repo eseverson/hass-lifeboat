@@ -1455,72 +1455,6 @@ wheels = [
 ]
 
 [[package]]
-name = "ha-lifeboat"
-version = "0.2.0"
-source = { virtual = "." }
-default-groups = ["test"]
-
-[package.dev-dependencies]
-test = [
-    { name = "aioesphomeapi" },
-    { name = "aiohomekit" },
-    { name = "aiousbwatcher" },
-    { name = "bleak-esphome" },
-    { name = "esphome-dashboard-api" },
-    { name = "gazetteer-matcher" },
-    { name = "ha-ffmpeg" },
-    { name = "ha-silabs-firmware-client" },
-    { name = "hap-python" },
-    { name = "hassil" },
-    { name = "home-assistant-frontend" },
-    { name = "home-assistant-intents" },
-    { name = "matter-python-client" },
-    { name = "mutagen" },
-    { name = "pygbl" },
-    { name = "pymicro-vad" },
-    { name = "pyroute2" },
-    { name = "pyspeex-noise" },
-    { name = "pytest-homeassistant", extra = ["bluetooth"] },
-    { name = "python-otbr-api" },
-    { name = "serialx" },
-    { name = "universal-silabs-flasher" },
-    { name = "wled" },
-    { name = "zha" },
-    { name = "zha-quirks" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-test = [
-    { name = "aioesphomeapi", specifier = "==46.30.0" },
-    { name = "aiohomekit", specifier = "==4.0.1" },
-    { name = "aiousbwatcher", specifier = "==1.1.2" },
-    { name = "bleak-esphome", specifier = "==4.0.0" },
-    { name = "esphome-dashboard-api", specifier = "==1.4.0" },
-    { name = "gazetteer-matcher", specifier = "==1.1.0" },
-    { name = "ha-ffmpeg", specifier = "==3.2.2" },
-    { name = "ha-silabs-firmware-client", specifier = "==0.4.0" },
-    { name = "hap-python", specifier = "==5.2.0" },
-    { name = "hassil", specifier = "==3.13.1" },
-    { name = "home-assistant-frontend", specifier = "==20261125.7" },
-    { name = "home-assistant-intents", specifier = "==2026.12.1" },
-    { name = "matter-python-client", specifier = "==1.6.1" },
-    { name = "mutagen", specifier = "==1.48.1" },
-    { name = "pygbl", specifier = "==1.2.0" },
-    { name = "pymicro-vad", specifier = "==1.0.1" },
-    { name = "pyroute2", specifier = "==0.9.6" },
-    { name = "pyspeex-noise", specifier = "==1.0.2" },
-    { name = "pytest-homeassistant", extras = ["bluetooth"], specifier = "==2026.12.3" },
-    { name = "python-otbr-api", specifier = "==3.1.0" },
-    { name = "serialx", specifier = "==1.15.1" },
-    { name = "universal-silabs-flasher", specifier = "==1.3.0" },
-    { name = "wled", specifier = "==1.1.1" },
-    { name = "zha", specifier = "==2.5.2" },
-    { name = "zha-quirks", specifier = "==2.5.1" },
-]
-
-[[package]]
 name = "ha-silabs-firmware-client"
 version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1598,6 +1532,72 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/d8/44/8bd51fb3e274d9843b4d67937e4fa754e4481f27b27cb907f891fbb31d11/hap_python-5.2.0.tar.gz", hash = "sha256:ede65dbd35ecb075e40483b57ff6f88bbb799a9dfb877dd4f9fcbe84511f57f3", size = 354661, upload-time = "2026-11-07T17:12:13.847Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e0/82/b9e2550463e79adb8f98da1bea1860cb759471fe174edf4509727915331f/hap_python-5.2.0-py3-none-any.whl", hash = "sha256:8dc6e44fda37faa807690c15c8616a6c57592c17339bbe011bdedc0a5b0bd21d", size = 302324, upload-time = "2026-11-07T17:12:12.406Z" },
+]
+
+[[package]]
+name = "hass-lifeboat"
+version = "0.2.0"
+source = { virtual = "." }
+default-groups = ["test"]
+
+[package.dev-dependencies]
+test = [
+    { name = "aioesphomeapi" },
+    { name = "aiohomekit" },
+    { name = "aiousbwatcher" },
+    { name = "bleak-esphome" },
+    { name = "esphome-dashboard-api" },
+    { name = "gazetteer-matcher" },
+    { name = "ha-ffmpeg" },
+    { name = "ha-silabs-firmware-client" },
+    { name = "hap-python" },
+    { name = "hassil" },
+    { name = "home-assistant-frontend" },
+    { name = "home-assistant-intents" },
+    { name = "matter-python-client" },
+    { name = "mutagen" },
+    { name = "pygbl" },
+    { name = "pymicro-vad" },
+    { name = "pyroute2" },
+    { name = "pyspeex-noise" },
+    { name = "pytest-homeassistant", extra = ["bluetooth"] },
+    { name = "python-otbr-api" },
+    { name = "serialx" },
+    { name = "universal-silabs-flasher" },
+    { name = "wled" },
+    { name = "zha" },
+    { name = "zha-quirks" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+test = [
+    { name = "aioesphomeapi", specifier = "==46.30.0" },
+    { name = "aiohomekit", specifier = "==4.0.1" },
+    { name = "aiousbwatcher", specifier = "==1.1.2" },
+    { name = "bleak-esphome", specifier = "==4.0.0" },
+    { name = "esphome-dashboard-api", specifier = "==1.4.0" },
+    { name = "gazetteer-matcher", specifier = "==1.1.0" },
+    { name = "ha-ffmpeg", specifier = "==3.2.2" },
+    { name = "ha-silabs-firmware-client", specifier = "==0.4.0" },
+    { name = "hap-python", specifier = "==5.2.0" },
+    { name = "hassil", specifier = "==3.13.1" },
+    { name = "home-assistant-frontend", specifier = "==20261125.7" },
+    { name = "home-assistant-intents", specifier = "==2026.12.1" },
+    { name = "matter-python-client", specifier = "==1.6.1" },
+    { name = "mutagen", specifier = "==1.48.1" },
+    { name = "pygbl", specifier = "==1.2.0" },
+    { name = "pymicro-vad", specifier = "==1.0.1" },
+    { name = "pyroute2", specifier = "==0.9.6" },
+    { name = "pyspeex-noise", specifier = "==1.0.2" },
+    { name = "pytest-homeassistant", extras = ["bluetooth"], specifier = "==2026.12.3" },
+    { name = "python-otbr-api", specifier = "==3.1.0" },
+    { name = "serialx", specifier = "==1.15.1" },
+    { name = "universal-silabs-flasher", specifier = "==1.3.0" },
+    { name = "wled", specifier = "==1.1.1" },
+    { name = "zha", specifier = "==2.5.2" },
+    { name = "zha-quirks", specifier = "==2.5.1" },
 ]
 
 [[package]]
