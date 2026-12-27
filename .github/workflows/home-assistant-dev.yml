@@ -1,0 +1,43 @@
+name: Home Assistant dev
+
+# Shows what the next Home Assistant release breaks while there is still time to fix it. The tests against the pinned release run on Forgejo.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The runner's own Python can lack the headers that some requirements are compiled with.
+      UV_MANAGED_PYTHON: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: home-assistant/core
+          ref: dev
+          path: core
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Install
+        run: |
+          git -C core log -1 --format='Home Assistant %H, %cd'
+          uv venv
+          uv run --no-project tests/dev_requirements.py core > "$RUNNER_TEMP/requirements.txt"
+          uv pip install --editable core "./core/packages/pytest-homeassistant[bluetooth]" --requirements "$RUNNER_TEMP/requirements.txt"
+
+      # A checkout has no translations, and without them entities get other names.
+      - name: Build translations
+        working-directory: core
+        run: ../.venv/bin/python -m script.translations develop --all
+
+      - name: Test
+        run: uv run --no-sync pytest -q
