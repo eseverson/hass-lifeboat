@@ -16,6 +16,8 @@ permissions:
 jobs:
   hacs:
     name: HACS
+    # HACS can only check a public repository.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
