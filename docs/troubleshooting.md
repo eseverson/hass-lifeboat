@@ -34,6 +34,7 @@ Lifeboat reports problems under **Settings > System > Repairs** on the main serv
 | *Device* has only one free pairing slot | Confirm that the standby may use it, or remove another controller from the device. |
 | *Device* has no free pairing slot | Remove a controller you no longer use from the device. |
 | The standby may still be paired with *device* | Open **Manage fabrics** on the device's page, remove the standby if it is listed, then confirm. |
+| The standby still has access to some devices | Switch on the devices named in the issue, and check that the standby is running. Lifeboat tries again every 10 minutes. Appears when a device could not be taken back for 15 minutes after its label was removed. |
 | The standby was replaced | Confirm to share your devices with the new standby, and switch the old one off if it is still running. Do not confirm if the old one is coming back. Devices that are switched off keep the pairing with the old one until they are back. |
 | The standby may still be using the Zigbee radio | Wait a few minutes. Lifeboat asks the standby again every minute. If the issue stays, restart Home Assistant on the standby. |
 | The standby may still have a copy of the Zigbee network | Follow the reason given in the issue. Lifeboat tries again every 10 minutes. |

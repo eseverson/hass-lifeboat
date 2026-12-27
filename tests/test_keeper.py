@@ -647,6 +647,100 @@ async def test_a_release_the_standby_refuses_stays_pending(house: Household, cap
     assert house.keeper.problems == {}
 
 
+UNRELEASED = "devices_not_released"
+
+
+async def test_a_release_that_does_not_work_for_a_while_is_an_issue(house: Household) -> None:
+    """Without the label, the device is not in the coverage any more."""
+    lock, door = house.add(), house.add("door")
+    await house.start()
+    house.server.replies["lifeboat/release_matter"], release = "matter_failed", house.server.replies["lifeboat/release_matter"]
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    await house.later(14 * MINUTES)
+    assert house.issue(UNRELEASED) is None
+    await house.later(16 * MINUTES)
+    assert house.issue(UNRELEASED).translation_placeholders == {"devices": f"- The lock: {house.keeper.problems[lock]}"}
+
+    # Each device has its own time.
+    house.label(door, False)
+    await house.keeper.reconcile()
+    assert "The door" not in house.issue(UNRELEASED).translation_placeholders["devices"]
+    await house.later(16 * MINUTES)
+    assert [line.partition(":")[0] for line in house.issue(UNRELEASED).translation_placeholders["devices"].splitlines()] == ["- The door", "- The lock"]
+
+    house.server.replies["lifeboat/release_matter"] = release
+    await house.keeper.reconcile()
+    assert house.keeper.adopted == {}
+    assert house.issue(UNRELEASED) is None
+
+
+async def test_a_release_that_works_in_time_is_no_issue(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.label(lock, False)
+    house.node(lock).available = False
+    await house.keeper.reconcile()
+    house.node(lock).available = True
+    await house.later(11 * MINUTES)
+    await until(lambda: house.keeper.adopted == {})
+    await house.later(16 * MINUTES)
+    assert house.issue(UNRELEASED) is None
+
+
+async def test_a_release_that_could_not_begin_is_an_issue_too(house: Household) -> None:
+    """The standby is away, and nothing runs again before it is back."""
+    lock = house.add()
+    await house.start()
+    house.server.replies["lifeboat/hello"] = "not_standby"
+    await house.server.drop()
+    await until(lambda: house.pauses.lengths[-1:] == [5])
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    assert not house.keeper.adopted[lock].releasing
+    await house.later(16 * MINUTES)
+    assert house.issue(UNRELEASED).translation_placeholders == {"devices": "- The lock: Not connected to the standby"}
+    # It is wanted again.
+    house.label(lock, True)
+    await house.keeper.reconcile()
+    assert house.issue(UNRELEASED) is None
+
+
+async def test_the_issue_about_releases_ends_with_the_orphan_action_and_with_the_entry(hass: HomeAssistant, house: Household) -> None:
+    lock, door = house.add(), house.add("door")
+    await house.start()
+    house.server.replies["lifeboat/release_matter"] = "matter_failed"
+    for device_id in (lock, door):
+        house.label(device_id, False)
+    await house.keeper.reconcile()
+    await house.later(16 * MINUTES)
+    await house.remove_orphaned(lock)
+    assert house.issue(UNRELEASED).translation_placeholders["devices"].startswith("- The door: ")
+    await hass.config_entries.async_unload(house.entry.entry_id)
+    assert house.issue(UNRELEASED) is None
+
+
+async def test_a_pairing_that_a_previous_standby_keeps_is_an_issue(house: Household) -> None:
+    lock = house.add()
+    await house.start()
+    house.hello(matter_fabric="0000000000000DEF")
+    await house.reconnect()
+    house.label(lock, False)
+    await house.keeper.reconcile()
+    await house.later(16 * MINUTES)
+    # Until the user has answered, that question is all there is to say.
+    assert house.issue("standby_replaced") is not None and house.issue(UNRELEASED) is None
+
+    house.node(lock).available = False
+    await house.confirm("standby_replaced")
+    await house.later(16 * MINUTES)
+    assert house.issue(UNRELEASED).translation_placeholders["devices"].startswith("- The lock: ")
+    house.node(lock).available = True
+    await house.keeper.reconcile()
+    assert house.issue(UNRELEASED) is None
+    assert house.labels(lock) == {1: "Google", 3: "noir"}
+
+
 async def test_the_primary_removes_a_pairing_the_standby_left_behind(house: Household) -> None:
     lock = house.add()
     await house.start()

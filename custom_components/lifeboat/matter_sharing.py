@@ -99,7 +99,7 @@ class MatterSharing(ABC):
                 return
         if (problem := await self._matter_problem(bound)) is not None:
             # A device waiting to be paired again keeps the reason for that.
-            self.problems.update({device_id: problem for device_id in (*release, *adopt) if device_id not in self._waiting})
+            self.problems.update({device_id: problem for device_id in (*release, *adopt, *replaced) if device_id not in self._waiting})
             return
         for device_id in held:
             if (label := self.link.info.matter_label) and self.adopted[device_id].fabric_label not in (None, label):

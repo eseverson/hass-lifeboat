@@ -197,6 +197,10 @@
         }
       }
     },
+    "devices_not_released": {
+      "title": "The standby still has access to some devices",
+      "description": "These devices are to be taken back from the standby, or from a previous one, but that has not worked yet:\n\n{devices}\n\nUntil then, that standby may still be able to control them. Switch on the devices, and check that they are available on this server and that the standby is running. Lifeboat keeps trying, and this message goes away once it has worked.\n\nDo not delete Lifeboat before that, because it would forget what it has to remove. If the standby no longer exists, open Settings > Tools > Actions, and run \"Remove orphaned pairing\" for each of these devices that uses Matter or HomeKit."
+    },
     "zigbee_not_released": {
       "title": "The standby may still have a copy of the Zigbee network",
       "description": "No Zigbee device has the label any more, so the standby is to delete its copy of the Zigbee network. That has not worked yet: {reason}.\n\nA copy contains the network key. Whoever has it can join the network and control its devices.\n\nLifeboat keeps trying, and this message goes away once no copy is left there."

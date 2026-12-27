@@ -869,6 +869,22 @@ async def test_the_accessory_is_off_while_unlabeled(house: Household, homekit: H
     assert house.keeper.problems == {}
 
 
+async def test_an_accessory_that_keeps_the_key_is_an_issue(house: Household, homekit: HomeKit) -> None:
+    """It is gone from the standby, so nothing there shows it either."""
+    device_id = await homekit.add("The thermostat")
+    await house.start()
+    await homekit.turn_off(device_id)
+    house.label(device_id, False)
+    await house.keeper.reconcile()
+    assert not homekit.entries
+    await house.later(16 * MINUTES)
+    assert house.issue("devices_not_released").translation_placeholders == {"devices": f"- The thermostat: {house.keeper.problems[device_id]}"}
+    await homekit.turn_on(device_id)
+    await house.keeper.reconcile()
+    assert homekit.knows_standby(device_id) is None
+    assert house.issue("devices_not_released") is None
+
+
 async def test_a_label_put_back_during_a_release(house: Household, homekit: HomeKit) -> None:
     """The standby can have lost the accessory by then, so the release is finished first."""
     thermostat = await homekit.add()

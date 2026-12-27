@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Coroutine
 from dataclasses import asdict, fields, replace
 from datetime import timedelta
+from functools import partial
 from time import monotonic
 from typing import Any, Final
 
@@ -24,14 +25,14 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
-from .const import CHANGE_DELAY, CHANGE_LIMIT, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RETRY_AFTER, RUN_INTERVAL, ZIGBEE_CHANGE_COPIES
+from .const import CHANGE_DELAY, CHANGE_LIMIT, CONF_LABEL, DOMAIN, MISSING_QUICK_RETRIES, MISSING_RETRY, RELEASE_REPORTED_AFTER, RETRY_AFTER, RUN_INTERVAL, ZIGBEE_CHANGE_COPIES
 from .entries import async_does_harm
 from .entry_sharing import EntrySharing
 from .homekit import HomeKitFailed
 from .homekit_sharing import HomeKitSharing
 from .link import StandbyError, StandbyLink, StandbyUnavailable
 from .matter import MatterFailed, async_fabric_id
-from .matter_sharing import REASON_OWN_SERVER, REASON_REPLACED, MatterSharing
+from .matter_sharing import REASON_OWN_SERVER, REASON_REPLACED, REASON_UNEXPECTED, MatterSharing
 from .naming import async_describe, async_name
 from .plan import (
     FLOW_KINDS,
@@ -65,6 +66,7 @@ _LOGGER = logging.getLogger(__name__)
 LABEL_ISSUE: Final = "label_missing"
 LABEL_CHANGED_ISSUE: Final = "label_changed"
 REPLACED_ISSUE: Final = "standby_replaced"
+UNRELEASED_ISSUE: Final = "devices_not_released"
 REMOVE_ORPHANED_PAIRING: Final = "remove_orphaned_pairing"
 TEST_ZIGBEE_TAKEOVER: Final = "test_zigbee_takeover"
 
@@ -181,6 +183,8 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
         self._kept: dict[str, str] = {}
         # The devices to be released, begun or not. The standby is to stop showing them.
         self._leaving: list[str] = []
+        # The devices that could not be released yet, with what cancels the wait until the user is told, or None once that is over.
+        self._unreleased: dict[str, CALLBACK_TYPE | None] = {}
         # The devices whose last free slot the user lets the standby take.
         self._last_slot: set[str] = set()
         self._store = keeper_store(hass)
@@ -245,7 +249,7 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
     def halt(self) -> None:
         """Start nothing any more, and cancel what is running. A pairing in flight goes on at the standby, and is found there the next time."""
         self._stopped = True
-        for cancel in (*self._waiting.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe, self._cancel_copy, self._cancel_retry, self._cancel_ask, self._cancel_reload):
+        for cancel in (*self._waiting.values(), *self._unreleased.values(), self._cancel_change, self._cancel_follow_up, self._cancel_describe, self._cancel_copy, self._cancel_retry, self._cancel_ask, self._cancel_reload):
             if cancel is not None:
                 cancel()
         for task in self._tasks:
@@ -353,6 +357,7 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
                 await self._run()
             except Exception:
                 _LOGGER.exception("Could not bring the standby up to date")
+            self._watch_releases()
             self._notify(True)
 
     async def _run(self) -> None:
@@ -446,6 +451,34 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
                 del self.problems[device_id]
         self._kept = kept
         self.problems |= kept
+
+    @callback
+    def _watch_releases(self) -> None:
+        """Tell the user what could not be released for a while. These devices have no label any more, so nothing else shows them."""
+        counted = {target.device_id for target in self.targets or ()}
+        pending = {device_id for device_id, held in self.adopted.items() if held.releasing or (device_id in self._leaving and device_id not in counted)} | self._replaced.keys()
+        # The user is being asked about these already.
+        pending -= {device_id for device_id in pending if self.problems.get(device_id) == REASON_REPLACED}
+        for device_id in self._unreleased.keys() - pending:
+            if (cancel := self._unreleased.pop(device_id)) is not None:
+                cancel()
+        if not self._stopped:
+            for device_id in pending - self._unreleased.keys():
+                self._unreleased[device_id] = async_call_later(self.hass, RELEASE_REPORTED_AFTER, partial(self._async_overdue, device_id))
+        self._show_unreleased()
+
+    @callback
+    def _async_overdue(self, device_id: str, _now: Any) -> None:
+        self._unreleased[device_id] = None
+        self._show_unreleased()
+
+    @callback
+    def _show_unreleased(self) -> None:
+        if overdue := [device_id for device_id, cancel in self._unreleased.items() if cancel is None]:
+            lines = sorted(f"- {self._name(device_id)}: {self.problems.get(device_id, REASON_UNEXPECTED)}" for device_id in overdue)
+            self._raise_issue(UNRELEASED_ISSUE, UNRELEASED_ISSUE, {"devices": "\n".join(lines)})
+        else:
+            self._clear_issue(UNRELEASED_ISSUE)
 
     @callback
     def _note_carriers(self, label: Label, targets: list[Target]) -> None:
@@ -648,6 +681,7 @@ class Keeper(MatterSharing, EntrySharing, HomeKitSharing, ZigbeeSharing):
             except (MatterFailed, HomeKitFailed) as err:
                 raise HomeAssistantError(translation_domain=DOMAIN, translation_key="pairing_not_removed", translation_placeholders={"device": name, "reason": str(err)}) from err
             del records[device_id]
+            self._watch_releases()
             await self._async_save()
 
     async def async_confirm_label(self, label_id: str, created_at: str, devices: str) -> bool:
